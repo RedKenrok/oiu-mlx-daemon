@@ -97,7 +97,8 @@ jobs:
 
   formula:
     needs: [resolve, publish]
-    if: ${{ !failure() && !cancelled() && !github.event.repository.private }}
+    # A run by hand skips the publish job, so a skipped job alone must not stop this one. After a tag, the release must really be published: a build that got no runner counts as cancelled, not as failed.
+    if: ${{ !failure() && !cancelled() && (github.event_name == 'workflow_dispatch' || needs.publish.result == 'success') && !github.event.repository.private }}
     runs-on: macos-26
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
@@ -119,7 +120,7 @@ jobs:
 
   tap:
     needs: [resolve, formula]
-    if: ${{ !failure() && !cancelled() && needs.resolve.outputs.prerelease == 'false' && !github.event.repository.private }}
+    if: ${{ !cancelled() && needs.formula.result == 'success' && needs.resolve.outputs.prerelease == 'false' && !github.event.repository.private }}
     runs-on: ubuntu-24.04
     env:
       TAG: ${{ needs.resolve.outputs.tag }}
