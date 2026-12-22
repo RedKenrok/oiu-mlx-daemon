@@ -51,35 +51,16 @@ jobs:
             echo "prerelease=$prerelease"
           } >> "$GITHUB_OUTPUT"
 
-  build:
+  # The same checks as on main, now with the tag's version. They leave the packaged archive as an artifact for the publish job.
+  ci:
     needs: resolve
     if: github.event_name == 'push'
-    runs-on: macos-26
-    env:
-      TAG: ${{ needs.resolve.outputs.tag }}
-      VERSION: ${{ needs.resolve.outputs.version }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: xcodebuild -downloadComponent MetalToolchain
-      - run: make lint
-      - run: make test
-      - run: make test-vendor
-      - name: Build, smoke test, and package Release archive
-        env:
-          EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}
-          EXPECTED_REVISION: ${{ github.sha }}
-        run: |
-          set -eu
-          make build VERSION="$VERSION" REVISION="$GITHUB_SHA"
-          make smoke
-          make package VERSION="$VERSION" REVISION="$GITHUB_SHA" BASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: oiu-release
-          path: dist
+    uses: ./.github/workflows/ci.yml
+    with:
+      version: ${{ needs.resolve.outputs.version }}
 
   publish:
-    needs: [resolve, build]
+    needs: [resolve, ci]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:

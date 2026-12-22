@@ -1,35 +1,57 @@
 name: CI
 # CI runs only on main, to keep the number of macOS runs low. Other branches are checked locally before they are merged.
 on:
+  # Tags are left out: the release workflow runs these checks for a tag itself.
   push:
     branches: [main]
   workflow_dispatch:
-# A new push to main makes the older run useless, so that run stops. A run by hand is never cancelled.
+  # The release workflow passes the tag's version, so a release publishes the program that passed these checks.
+  workflow_call:
+    inputs:
+      version:
+        description: Version recorded in the program, without the leading v.
+        type: string
+        required: true
+# A new push to main makes the older run useless, so that run stops. Every other run gets a group of its own, so a run by hand or a release is never cancelled or held back.
 concurrency:
-  group: ci-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'push' && !inputs.version && github.ref || github.run_id }}
   cancel-in-progress: true
 permissions:
   contents: read
 jobs:
-  test:
+  # Everything runs in one job, because macOS runners are scarce and every job would build MLX again.
+  native:
+    name: Lint, test, build and package (Apple silicon)
     # Package.swift needs Swift tools 6.2, which comes with Xcode 26.
     runs-on: macos-26
+    env:
+      VERSION: ${{ inputs.version || 'dev' }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
+      - name: Check out the source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Xcode ships the Metal compiler as a separate component, and xcodebuild needs it for MLX's shaders.
-      - run: xcodebuild -downloadComponent MetalToolchain
-      - run: make lint
+      - name: Install the Metal toolchain
+        run: xcodebuild -downloadComponent MetalToolchain
+      - name: Lint the Swift sources
+        run: make lint
       # A fresh checkout has no submodules and no patches yet, so there would be nothing to verify.
-      - run: make vendor
-      - run: make verify-vendor
-      - run: make test
-      - run: make test-vendor
-      - name: Build Release binaries and run smoke checks
-        env:
-          EXPECTED_VERSION: dev
-          EXPECTED_REVISION: ${{ github.sha }}
-        run: |
-          make build VERSION="$EXPECTED_VERSION" REVISION="$EXPECTED_REVISION"
-          make smoke
+      - name: Check out and patch the vendor submodules
+        run: make vendor
+      - name: Verify the vendor patches
+        run: make verify-vendor
+      - name: Run the unit tests
+        run: make test
+      - name: Run the vendor tests
+        run: make test-vendor
+      - name: Build the Release program
+        run: make build VERSION="$VERSION" REVISION="$GITHUB_SHA"
+      - name: Run the smoke checks
+        run: EXPECTED_VERSION="$VERSION" EXPECTED_REVISION="$GITHUB_SHA" make smoke
+      - name: Package the release archive
+        run: make package VERSION="$VERSION" REVISION="$GITHUB_SHA" BASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/v$VERSION"
+      - name: Upload the release archive
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oiu-release
+          path: dist
+          if-no-files-found: error
