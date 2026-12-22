@@ -15,12 +15,14 @@ jobs:
     # Package.swift needs Swift tools 6.2, which comes with Xcode 26.
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # Xcode ships the Metal compiler as a separate component, and xcodebuild needs it for MLX's shaders.
       - run: xcodebuild -downloadComponent MetalToolchain
       - run: make lint
+      # A fresh checkout has no submodules and no patches yet, so there would be nothing to verify.
+      - run: make vendor
       - run: make verify-vendor
       - run: make test
       - run: make test-vendor

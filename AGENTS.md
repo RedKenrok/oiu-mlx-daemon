@@ -11,8 +11,6 @@ Update user guides for visible behaviour, reference pages for public contracts, 
 
 Rules:
 - Only use Python in `comparisons/`, where it is the reference side of comparisons with mlx-lm and `transformers`. For everything else, use the built-in tools you have access to.
-- Comments explain why, for a junior reading the code months later. No change history, dates or names in comments.
-- Do not commit or push unless explicitly asked.
 - Never create or push a tag, or publish a release, unless explicitly asked.
 - Build and test with `make`, never with `swift build` alone: it does not compile MLX's Metal shaders, and the program then fails at run time. Use `make smoke` after `make build` to verify the Release binary.
 - Never log prompt or answer text, and never write it anywhere except the cache directory.
