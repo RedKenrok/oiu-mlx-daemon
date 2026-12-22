@@ -1,0 +1,404 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import OIUConfig
+import OIUPrompt
+import OIUProtocol
+
+/// Minimal interface an engine provides to ModelHost so lifecycle, memory limits, stop flags,
+/// and tracked disk writes can be tested with a fake engine loader.
+public protocol HostedEngine: AnyObject, Sendable {
+    var backedTableBytes: Int { get }
+    var hasDiskCache: Bool { get }
+    var renderer: PromptRenderer { get }
+    /// The facts the memory check before admission reads. It must not wait for the model lock.
+    var currentMemoryFacts: MemoryFacts { get }
+    func memoryPlan(for prompt: RenderedPrompt, key: String?) async -> PromptCache.Plan
+    func checkMemory(for prompt: RenderedPrompt, key: String?, memoryGuard: MemoryGuard) async throws
+    func generate(
+        prompt: RenderedPrompt, request: ChatRequest, maxTokens: Int,
+        onEvent: @escaping @Sendable (EngineEvent) async -> Void
+    ) async throws -> GenerationSummary
+    func requestStop(reason: EngineStopReason)
+    func stopPendingWrites()
+    func stopKeepingWarm()
+    func persist(until deadline: ContinuousClock.Instant?) async
+    func shed(includingLatest: Bool, reason: String?) async -> Int
+    func writePendingToDisk() async
+    func takeDiskIOStats() async -> DiskIOStats
+}
+
+extension HostedEngine {
+    /// Default SSD byte counter drain for engines without a disk cache.
+    public func takeDiskIOStats() async -> DiskIOStats { DiskIOStats() }
+    /// Default exact memory check for test doubles using `memoryPlan` and `shed`.
+    public func checkMemory(for prompt: RenderedPrompt, key: String?, memoryGuard: MemoryGuard) async throws {
+        for attempt in 0..<3 {
+            let plan = await memoryPlan(for: prompt, key: key)
+            guard let bytesPerToken = plan.bytesPerToken else { return }
+            guard let available = MemoryBudget.availableBytes(memoryGuard: memoryGuard) else { return }
+            let neededBytes = plan.newTokens * bytesPerToken + plan.extraBytes
+            if MemoryBudget.fits(neededBytes: neededBytes, available: available) { return }
+            let reusesTheLatest = plan.decision == .hit || plan.decision == .branch
+            if attempt == 0 || (attempt == 1 && !reusesTheLatest) {
+                let reason = String(
+                    format: "to fit a request (needed %.1f GB, available %.1f GB)",
+                    Double(neededBytes + MemoryBudget.margin) / 1e9, Double(available) / 1e9)
+                _ = await shed(includingLatest: attempt == 1, reason: reason)
+                continue
+            }
+            throw APIError.insufficientMemory(
+                neededMB: (neededBytes + MemoryBudget.margin) >> 20, availableMB: available >> 20)
+        }
+    }
+}
+
+/// Conforms Engine to HostedEngine for ModelHost lifecycle management.
+extension Engine: HostedEngine {
+    /// A copy of the facts, taken without the model lock.
+    public var currentMemoryFacts: MemoryFacts { memoryFacts.withLockedValue { $0 } }
+
+    /// Runs the exact memory check inside `EngineActor` through `EngineMemoryGovernor`.
+    public func checkMemory(for prompt: RenderedPrompt, key: String?, memoryGuard: MemoryGuard) async throws {
+        try await checkMemory(for: prompt, key: key)
+    }
+}
+
+/// Keep only one set of weights. The scheduler grants exclusive access before generation or a switch.
+public actor ModelHost {
+    public typealias EngineLoader = @Sendable (Configuration, PromptRenderer?, Int) async throws -> any HostedEngine
+    public typealias EmbeddingLoader = @Sendable (Configuration) async throws -> any HostedEmbeddingEngine
+    /// Default time allowed for SSD cache writes when switching away from a loaded model.
+    public static let defaultSwitchWriteBudget: Duration = .seconds(15)
+
+    private var current: (any HostedEngine)?
+    private var identifier: String?
+    private var loadedConfiguration: Configuration?
+    /// One embedding model may stay co-resident alongside the chat model when memory allows.
+    private var currentEmbedding: (any HostedEmbeddingEngine)?
+    private var embeddingIdentifier: String?
+    private var embeddingConfiguration: Configuration?
+    private var embeddingLastActive: ContinuousClock.Instant?
+    private var prepared: (identifier: String, renderer: PromptRenderer)?
+    private var loading: [String: Task<PromptRenderer, Error>] = [:]
+    /// Sole owner of process-wide MLX limits (`Memory.memoryLimit`, `Memory.cacheLimit`, wired ticket).
+    private let mlxSettings: MLXProcessSettings
+    private let engineLoader: EngineLoader
+    private let embeddingLoader: EmbeddingLoader
+    private let availableMemoryBytes: @Sendable (MemoryGuard) -> Int?
+    private let switchWriteBudget: Duration
+    /// Set under critical memory pressure or a cut-short stop so a load in progress stops before serving a request.
+    private var stopReason: EngineStopReason?
+    /// Tracks the background SSD write of evicted caches so unloads and exits wait for it.
+    private var pendingDiskWriteTask: Task<Void, Never>?
+
+    /// Creates a ModelHost backed by `MLXProcessSettings.shared`, `Engine.load`, and `EmbeddingEngine.load`.
+    public init(
+        mlxSettings: MLXProcessSettings = .shared,
+        switchWriteBudget: Duration = ModelHost.defaultSwitchWriteBudget,
+        engineLoader: EngineLoader? = nil,
+        embeddingLoader: EmbeddingLoader? = nil,
+        availableMemoryBytes: (@Sendable (MemoryGuard) -> Int?)? = nil
+    ) {
+        self.mlxSettings = mlxSettings
+        self.switchWriteBudget = switchWriteBudget
+        self.engineLoader =
+            engineLoader ?? { configuration, renderer, _ in
+                try await Engine.load(configuration, renderer: renderer, settings: mlxSettings)
+            }
+        self.embeddingLoader =
+            embeddingLoader ?? { configuration in
+                try await EmbeddingEngine.load(configuration)
+            }
+        self.availableMemoryBytes = availableMemoryBytes ?? { MemoryBudget.availableBytes(memoryGuard: $0) }
+    }
+
+    /// Creates a ModelHost with injectable process-limit hooks for unit tests.
+    public init(
+        readMemoryLimit: @escaping @Sendable () -> Int = { Memory.memoryLimit },
+        writeMemoryLimit: @escaping @Sendable (Int) -> Void = { Memory.memoryLimit = $0 },
+        clearMLXCache: @escaping @Sendable () -> Void = { Memory.clearCache() },
+        resetBufferCacheLimit: (@Sendable () -> Void)? = nil,
+        releaseWiredBuffers: (@Sendable () async -> Void)? = nil,
+        switchWriteBudget: Duration = ModelHost.defaultSwitchWriteBudget,
+        engineLoader: @escaping EngineLoader,
+        embeddingLoader: EmbeddingLoader? = nil,
+        availableMemoryBytes: (@Sendable (MemoryGuard) -> Int?)? = nil
+    ) {
+        let settings = MLXProcessSettings(
+            readMemoryLimit: readMemoryLimit,
+            readBufferCacheLimit: { 0 },
+            writeMemoryLimit: writeMemoryLimit,
+            writeBufferCacheLimit: { _ in resetBufferCacheLimit?() },
+            clearCache: clearMLXCache,
+            releaseWired: releaseWiredBuffers)
+        self.mlxSettings = settings
+        self.switchWriteBudget = switchWriteBudget
+        self.engineLoader = engineLoader
+        self.embeddingLoader =
+            embeddingLoader ?? { configuration in
+                try await EmbeddingEngine.load(configuration)
+            }
+        self.availableMemoryBytes = availableMemoryBytes ?? { MemoryBudget.availableBytes(memoryGuard: $0) }
+    }
+
+    /// The chat model that is loaded now, for `oiu status` and `/health`.
+    public var loadedModel: String? { identifier }
+
+    /// The embedding model that is loaded now, if any.
+    public var loadedEmbeddingModel: String? { embeddingIdentifier }
+
+    /// True when either a chat model or an embedding model currently holds weights in memory.
+    public var hasAnyLoadedModel: Bool { current != nil || currentEmbedding != nil }
+
+    /// The idle duration before the currently loaded model(s) should unload, or nil when none is loaded
+    /// or `model_idle_seconds` is 0.
+    public func loadedModelIdleDuration(override: Duration? = nil) -> Duration? {
+        guard current != nil || currentEmbedding != nil else { return nil }
+        if let override { return override > .zero ? override : nil }
+        let chatSeconds = current != nil ? (loadedConfiguration?.modelIdleSeconds ?? 0) : 0
+        let embedSeconds = currentEmbedding != nil ? (embeddingConfiguration?.modelIdleSeconds ?? 0) : 0
+        let positives = [chatSeconds, embedSeconds].filter { $0 > 0 }
+        guard let shortest = positives.min() else { return nil }
+        return .seconds(shortest)
+    }
+
+    /// Produces a safe, non-sensitive summary of a model load error for `daemon.json` and `oiu status`.
+    public static func safeLoadErrorMessage(_ error: Error) -> String {
+        if let configError = error as? ConfigurationError { return configError.message }
+        if let apiError = error as? APIError { return apiError.message }
+        return "model load failed (\(type(of: error)))"
+    }
+
+    /// Puts MLX's limits back to where the daemon started, before a load and after a failed one.
+    private func restoreLimits() async {
+        await mlxSettings.resetForModelSwitch()
+    }
+
+    /// Preparing a waiting request must never evict a running model.
+    public func renderer(for model: Configuration) async throws -> PromptRenderer {
+        if identifier == model.resolvedModelID, let current { return current.renderer }
+        if let prepared, prepared.identifier == model.resolvedModelID { return prepared.renderer }
+        // Parallel clients often request the same new model before its tokenizer has finished loading.
+        if let pending = loading[model.resolvedModelID] { return try await pending.value }
+        let pending = Task {
+            let directory = URL(fileURLWithPath: model.model)
+            let cacheDirectory = URL(fileURLWithPath: model.cacheDirectory)
+            let upstream = try await TiktokenTokenizer.load(from: directory, cacheDirectory: cacheDirectory)
+            let tokenizer = UpstreamPromptTokenizer(upstream: upstream)
+            return try PromptRenderer(
+                modelDirectory: directory, tokenizer: tokenizer, chatTemplate: model.chatTemplate,
+                modelName: model.resolvedModelID, cacheDirectory: cacheDirectory)
+        }
+        loading[model.resolvedModelID] = pending
+        defer { loading[model.resolvedModelID] = nil }
+        let renderer = try await pending.value
+        prepared = (model.resolvedModelID, renderer)
+        return renderer
+    }
+
+    /// Only the request holding the scheduler reservation may replace the engine.
+    public func loadHosted(for model: Configuration) async throws -> any HostedEngine {
+        try Task.checkCancellation()
+        if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
+        if identifier == model.resolvedModelID, let current { return current }
+        if current != nil {
+            current?.stopKeepingWarm()
+            let deadline = ContinuousClock.now.advanced(by: switchWriteBudget)
+            await persist(until: deadline)
+            current = nil
+            identifier = nil
+            loadedConfiguration = nil
+            // A background read of a file-backed table keeps the table mapped until the read
+            // ends. Waiting for it means the next model loads without the old table in memory.
+            await waitForPagePrefetchesIfAvailable()
+            await restoreLimits()
+        }
+        try Task.checkCancellation()
+        if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
+        let started: ContinuousClock.Instant = .now
+        let renderer = prepared?.identifier == model.resolvedModelID ? prepared?.renderer : nil
+        let baseline = mlxSettings.baselineMemoryLimit
+        let loaded: any HostedEngine
+        do {
+            loaded = try await engineLoader(model, renderer, baseline)
+        } catch {
+            await restoreLimits()
+            throw error
+        }
+        if let reason = stopReason {
+            loaded.requestStop(reason: reason)
+            await restoreLimits()
+            throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure
+        }
+        await mlxSettings.applyBackedTablesLimit(backedTableBytes: loaded.backedTableBytes)
+        if prepared?.identifier == model.resolvedModelID { prepared = nil }
+        identifier = model.resolvedModelID
+        loadedConfiguration = model
+        current = loaded
+        log(
+            String(format: "model loaded in %.1f s", started.duration(to: .now).secondsDouble)
+                + " (\(model.resolvedModelID))")
+        return loaded
+    }
+
+    /// Loads or reuses one embedding model under the scheduler reservation.
+    ///
+    /// Keeps the loaded chat model co-resident when available memory covers the embedding weights plus
+    /// margin; otherwise unloads the chat model first just like a regular model switch.
+    public func loadEmbedding(for model: Configuration) async throws -> any HostedEmbeddingEngine {
+        try Task.checkCancellation()
+        if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
+        if embeddingIdentifier == model.resolvedModelID, let currentEmbedding {
+            embeddingLastActive = .now
+            return currentEmbedding
+        }
+        // Replace any previously loaded embedding model first.
+        if currentEmbedding != nil {
+            currentEmbedding = nil
+            embeddingIdentifier = nil
+            embeddingConfiguration = nil
+            embeddingLastActive = nil
+            await mlxSettings.clearBufferCache()
+        }
+        // Check whether the embedding model fits next to a loaded chat model.
+        if current != nil {
+            let estimatedWeightBytes = EmbeddingEngine.estimateWeightBytes(
+                in: URL(fileURLWithPath: model.model))
+            if let available = availableMemoryBytes(model.memoryGuard),
+                !MemoryBudget.fits(neededBytes: estimatedWeightBytes, available: available)
+            {
+                _ = await unloadChatModelOnly(until: ContinuousClock.now.advanced(by: switchWriteBudget))
+            }
+        }
+        try Task.checkCancellation()
+        if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
+        let started: ContinuousClock.Instant = .now
+        let loaded = try await embeddingLoader(model)
+        if let reason = stopReason {
+            throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure
+        }
+        embeddingIdentifier = model.resolvedModelID
+        embeddingConfiguration = model
+        currentEmbedding = loaded
+        embeddingLastActive = .now
+        log(
+            String(format: "embedding model loaded in %.1f s", started.duration(to: .now).secondsDouble)
+                + " (\(model.resolvedModelID))")
+        return loaded
+    }
+
+    /// Unloads only the chat model (leaving any co-resident embedding model intact) when switching away.
+    @discardableResult
+    private func unloadChatModelOnly(until deadline: ContinuousClock.Instant) async -> String? {
+        guard let loadedID = identifier, let engine = current else { return nil }
+        engine.stopKeepingWarm()
+        await persist(until: deadline)
+        current = nil
+        identifier = nil
+        loadedConfiguration = nil
+        await waitForPagePrefetchesIfAvailable()
+        await restoreLimits()
+        return loadedID
+    }
+
+    /// Persists prompt caches and drops all loaded models (chat and embedding) so weights and wired
+    /// buffers return to macOS. Must only be called while holding the scheduler slot.
+    @discardableResult
+    public func unload(until deadline: ContinuousClock.Instant? = nil) async -> String? {
+        let hadChat = identifier
+        let hadEmbedding = embeddingIdentifier
+        guard hadChat != nil || hadEmbedding != nil else { return nil }
+        if let engine = current {
+            engine.stopKeepingWarm()
+            let writeDeadline = deadline ?? ContinuousClock.now.advanced(by: switchWriteBudget)
+            await persist(until: writeDeadline)
+            current = nil
+            identifier = nil
+            loadedConfiguration = nil
+            await waitForPagePrefetchesIfAvailable()
+        }
+        if currentEmbedding != nil {
+            currentEmbedding = nil
+            embeddingIdentifier = nil
+            embeddingConfiguration = nil
+            embeddingLastActive = nil
+        }
+        await mlxSettings.releaseAllForUnload()
+        return hadChat ?? hadEmbedding
+    }
+
+    /// Schedules a tracked SSD write for evicted prompt caches after a request completes.
+    public func schedulePendingDiskWrite(
+        for hosted: any HostedEngine,
+        onStart: (@Sendable () -> Void)? = nil,
+        onFinish: (@Sendable () -> Void)? = nil
+    ) {
+        guard hosted.hasDiskCache else { return }
+        onStart?()
+        let previous = pendingDiskWriteTask
+        pendingDiskWriteTask = Task {
+            defer { onFinish?() }
+            await previous?.value
+            await hosted.writePendingToDisk()
+        }
+    }
+
+    /// Waits for any in-flight background SSD write to finish and clears its reference.
+    public func waitForPendingDiskWrite() async {
+        let task = pendingDiskWriteTask
+        pendingDiskWriteTask = nil
+        await task?.value
+    }
+
+    /// Asks any in-flight background write of cold prompt caches to finish its current entry and stop.
+    public func stopPendingDiskWrites() {
+        current?.stopPendingWrites()
+    }
+
+    /// Writes the loaded model's prompt caches to the SSD, newest first, until `deadline` expires.
+    public func persist(until deadline: ContinuousClock.Instant? = nil) async {
+        current?.stopPendingWrites()
+        await waitForPendingDiskWrite()
+        await current?.persist(until: deadline)
+    }
+
+    /// Under a memory warning, keep only the prompt cache the next request most likely needs.
+    public func shed(includingLatest: Bool = false, reason: String? = nil) async -> Int {
+        await current?.shed(includingLatest: includingLatest, reason: reason) ?? 0
+    }
+
+    /// Under critical memory pressure or a cut-short stop, stop the running request and any load in progress.
+    public func requestStop(reason: EngineStopReason = .memoryPressure) {
+        if stopReason == nil { stopReason = reason }
+        current?.requestStop(reason: reason)
+    }
+
+    /// Runs the exact memory check for `prompt` when `model` is currently loaded.
+    public func checkMemory(for model: Configuration, prompt: RenderedPrompt, key: String?, memoryGuard: MemoryGuard)
+        async throws
+    {
+        guard identifier == model.resolvedModelID, let current else { return }
+        try await current.checkMemory(for: prompt, key: key, memoryGuard: memoryGuard)
+    }
+
+    /// Computes the cache reuse and memory plan for `prompt` when `model` is currently loaded.
+    public func memoryPlan(for model: Configuration, prompt: RenderedPrompt, key: String?) async -> PromptCache.Plan? {
+        guard identifier == model.resolvedModelID, let current else { return nil }
+        return await current.memoryPlan(for: prompt, key: key)
+    }
+
+    /// Waits for any background n-gram page prefetch batch to finish before releasing a model,
+    /// when built with the optional speed patches that add `waitForPagePrefetches()`.
+    private func waitForPagePrefetchesIfAvailable() async {
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            await Task.detached { waitForPagePrefetches() }.value
+        #endif
+    }
+
+    /// The memory estimate inputs of the loaded model, or nil when another model is loaded.
+    public func memoryFacts(for model: Configuration) -> MemoryFacts? {
+        guard identifier == model.resolvedModelID, let current else { return nil }
+        return current.currentMemoryFacts
+    }
+}

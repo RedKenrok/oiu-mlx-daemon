@@ -1,0 +1,179 @@
+name: Release
+# Pushing a version tag such as v0.1.0 builds, tests, packages, and publishes a GitHub release
+# and updates RedKenrok/homebrew-tap. Running workflow_dispatch with an existing tag repeats
+# only the Homebrew formula audit and tap update so transient failures can be retried cleanly.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: An existing release tag, such as v0.1.0.
+        type: string
+        required: true
+permissions:
+  contents: read
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - id: tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          tag=${INPUT_TAG:-$GITHUB_REF_NAME}
+          version=${tag#v}
+          if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.]+)?$' <<< "$version"; then
+            echo "::error::$tag is not a version tag such as v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$tag" origin/main; then
+            echo "::error::$tag is not on main"
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ] && ! gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            echo "::error::$tag has no release to check again; push the tag instead"
+            exit 1
+          fi
+          case "$version" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          {
+            echo "tag=$tag"
+            echo "version=$version"
+            echo "prerelease=$prerelease"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: resolve
+    if: github.event_name == 'push'
+    runs-on: macos-26
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - run: xcodebuild -downloadComponent MetalToolchain
+      - run: make lint
+      - run: make test
+      - run: make test-vendor
+      - name: Build, smoke test, and package Release archive
+        env:
+          EXPECTED_VERSION: ${{ needs.resolve.outputs.version }}
+          EXPECTED_REVISION: ${{ github.sha }}
+        run: |
+          set -eu
+          make build VERSION="$VERSION" REVISION="$GITHUB_SHA"
+          make smoke
+          make package VERSION="$VERSION" REVISION="$GITHUB_SHA" BASE_URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: oiu-release
+          path: dist
+
+  publish:
+    needs: [resolve, build]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: oiu-release
+          path: dist
+      - name: Write release notes
+        run: sh scripts/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          set -- dist/*.tar.gz dist/*.manifest.json dist/SHA256SUMS dist/oiu.rb
+          if [ "${{ needs.resolve.outputs.prerelease }}" = true ]; then
+            set -- "$@" --prerelease
+          fi
+          gh release create "$TAG" "$@" --verify-tag --title "oiu $VERSION" --notes-file "$RUNNER_TEMP/notes.md"
+
+  formula:
+    needs: [resolve, publish]
+    if: ${{ !failure() && !cancelled() && !github.event.repository.private }}
+    runs-on: macos-26
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+      VERSION: ${{ needs.resolve.outputs.version }}
+    steps:
+      - name: Audit and install the published Homebrew formula
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern oiu.rb --dir "$RUNNER_TEMP"
+          brew tap-new --no-git oiu/release-check
+          cp "$RUNNER_TEMP/oiu.rb" "$(brew --repository oiu/release-check)/Formula/oiu.rb"
+          brew trust oiu/release-check 2>/dev/null || true
+          brew audit --strict --formula oiu/release-check/oiu
+          brew install oiu/release-check/oiu
+          brew test oiu/release-check/oiu
+          oiu --version --json | jq -e '.version == env.VERSION'
+
+  tap:
+    needs: [resolve, formula]
+    if: ${{ !failure() && !cancelled() && needs.resolve.outputs.prerelease == 'false' && !github.event.repository.private }}
+    runs-on: ubuntu-24.04
+    env:
+      TAG: ${{ needs.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          repository: RedKenrok/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+      - name: Commit the formula to the tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if [ -f tap/Formula/oiu.rb ]; then
+            current=$(sed -n 's/^  url ".*\/oiu-\([0-9.]*\)-darwin-arm64\.tar\.gz"$/\1/p' tap/Formula/oiu.rb)
+            if [ -z "$current" ]; then
+              current=$(sed -n 's/^  version "\([0-9.]*\)"$/\1/p' tap/Formula/oiu.rb)
+            fi
+            if ! grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$current"; then
+              echo "::error::Cannot read the current tap version"
+              exit 1
+            fi
+            if [ "$(printf '%s\n' "$current" "${TAG#v}" | sort -V | tail -n 1)" != "${TAG#v}" ]; then
+              echo "Keeping newer tap version $current instead of $TAG."
+              exit 0
+            fi
+          fi
+          mkdir -p tap/Formula
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --pattern oiu.rb --dir tap/Formula --clobber
+          cd tap
+          git add Formula/oiu.rb
+          if git diff --cached --quiet; then
+            echo "The tap already holds the formula of $TAG."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "oiu ${TAG#v}"
+          git push

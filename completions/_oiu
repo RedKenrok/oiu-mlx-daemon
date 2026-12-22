@@ -1,0 +1,48 @@
+#compdef oiu
+# Generated from Commands and Configuration; verified by OIUCoreTests.
+
+_oiu() {
+    local -a commands
+    commands=(
+        'bench:bench [MODEL] [--prompt-tokens N] [--output-tokens N] [--runs N]  Benchmark cold prefill, cached prefill, and decode speed over the Unix socket.'
+        'cache:cache list | clear  Inspect disk usage or remove prompt caches, recorded requests and cached tokenizers while the daemon is idle.'
+        'calibrate:calibrate [MODEL] [--config FILE] [--dry-run] [--thorough]  Find how many tokens fit in GPU memory and save 95% as the model'\''s context_window.'
+        'doctor:doctor [--live]  Check checkpoints, Metal toolchain, disk space and calibrations offline. --live probes the socket and network listeners.'
+        'env:env  Print shell exports (OIU_SOCKET and loopback HTTP base URLs) for eval.'
+        'help:help [COMMAND]  Show commands or explain one command.'
+        'install:install [SETTINGS]  Install or replace the on-demand LaunchAgent.'
+        'load:load [MODEL]  Load a configured model into memory through the daemon'\''s Unix socket.'
+        'logs:logs [--follow]  Show recent unified log lines (subsystem local.oiu) and optionally stream new ones.'
+        'models:models [template NAME [--from REPO] [--yes]]  List models offline, or download a pinned Jinja chat template for NAME.'
+        'reload:reload [--config FILE]  Validate settings and send SIGHUP so a running daemon applies keys, certificates, models and live settings.'
+        'remote:remote enable (--tailscale | --lan | --local) [--port PORT] [--bonjour] | disable | status | renew | keys (list | add LABEL | revoke LABEL)  Manage HTTPS, network listeners, and device keys.'
+        'serve:serve [SETTINGS]  Run in the foreground.'
+        'settings:settings [describe | get KEY | set KEY VALUE ... | unset KEY ...]  Inspect settings or edit TOML.'
+        'status:status [--watch [--interval SECONDS]]  Show the LaunchAgent state, and the memory and requests of a running daemon, without waking it.'
+        'uninstall:uninstall  Remove the service and keep its caches.'
+        'unload:unload [--timeout SECONDS | --weights-only [--if-idle]]  Stop a running daemon, or drop loaded weights without stopping it.'
+    )
+    if (( CURRENT == 2 )); then
+        _describe 'command' commands
+        return
+    fi
+    case "$words[2]" in
+        serve|install)
+            compadd -- --config --cache-directory --cache-memory-mb --context-window --copy-drafts --embedding-storage --http-api-key-file --http-insecure-address --http-port --idle-seconds --int8-prefill --keep-warm-on-battery --keep-warm-seconds --kv-bits --max-output-tokens --memory-guard --model --model-id --model-idle-seconds --models-directory --mtp --mtp-drafts --prefill-step-size --preload --prompt-kernels --queue-size --record-requests --snapshot-interval --socket --ssd-cache-gb --temperature --tls-address --tls-api-key-file --tls-bonjour --tls-certificate --tls-key --tls-port --wire-memory
+            ;;
+        unload)
+            compadd -- --timeout --weights-only --if-idle --config --json
+            ;;
+        load)
+            compadd -- --config --json
+            ;;
+        bench)
+            compadd -- --prompt-tokens --output-tokens --runs --config --json
+            ;;
+        status)
+            compadd -- --watch --interval --config --json
+            ;;
+    esac
+}
+
+_oiu "$@"

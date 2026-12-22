@@ -1,0 +1,13 @@
+diff --git a/Libraries/MLXLMCommon/Tool/RejectedToolCall.swift b/Libraries/MLXLMCommon/Tool/RejectedToolCall.swift
+index 9a784a0..bc830e9 100644
+--- a/Libraries/MLXLMCommon/Tool/RejectedToolCall.swift
++++ b/Libraries/MLXLMCommon/Tool/RejectedToolCall.swift
+@@ -34,7 +34,7 @@ public struct RejectedToolCall: Hashable, Codable, Sendable {
+     }
+ 
+     /// The default maximum number of UTF-8 bytes retained in ``rawTextPreview``.
+-    public static let defaultPreviewByteLimit = 32_768
++    public static let defaultPreviewByteLimit = 16 * 1024 * 1024
+ 
+     /// The semantic reason the output was rejected.
+     public let reason: Reason

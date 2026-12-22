@@ -1,0 +1,33 @@
+name: CI
+# CI runs only on main, to keep the number of macOS runs low. Other branches are checked locally before they are merged.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+# A new push to main makes the older run useless, so that run stops. A run by hand is never cancelled.
+concurrency:
+  group: ci-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  test:
+    # Package.swift needs Swift tools 6.2, which comes with Xcode 26.
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+      # Xcode ships the Metal compiler as a separate component, and xcodebuild needs it for MLX's shaders.
+      - run: xcodebuild -downloadComponent MetalToolchain
+      - run: make lint
+      - run: make verify-vendor
+      - run: make test
+      - run: make test-vendor
+      - name: Build Release binaries and run smoke checks
+        env:
+          EXPECTED_VERSION: dev
+          EXPECTED_REVISION: ${{ github.sha }}
+        run: |
+          make build VERSION="$EXPECTED_VERSION" REVISION="$EXPECTED_REVISION"
+          make smoke

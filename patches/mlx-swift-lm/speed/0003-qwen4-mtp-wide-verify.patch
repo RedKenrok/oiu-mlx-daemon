@@ -1,0 +1,616 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4Exp.swift b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+index c752d20..ee8fdd1 100644
+--- a/Libraries/MLXLLM/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLLM/Models/Qwen4Exp.swift
+@@ -136,9 +136,11 @@ extension Qwen4ExpModel: LoRAModel {
+ 
+ // MARK: - MTP
+ 
+-/// One verify step rewinds by its rejected draft: the recurrent caches keep a checkpoint.
++/// A verify step rewinds by its rejected drafts: the recurrent caches keep a checkpoint after
++/// each of its tokens. Fifteen drafts and the token before them are the widest step the decode
++/// kernels run.
+ extension Qwen4ExpModel: SpeculativeCacheRewindModel {
+-    public var maximumNativeTargetCacheRewind: Int { 1 }
++    public var maximumNativeTargetCacheRewind: Int { 15 }
+ }
+ 
+ /// ``Qwen4ExpModel/prepare(_:cache:state:prefill:)`` collects the streams of every prompt chunk for an MTP drafter.
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift b/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
+index 92c25e5..067ddf2 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
+@@ -5,13 +5,14 @@ import MLX
+ import MLXLMCommon
+ import MLXNN
+ 
+-/// The MTP head of a Qwen4Exp checkpoint, drafting one token a round for a text target.
++/// The MTP head of a Qwen4Exp checkpoint, drafting for a text target: one token a round, or
++/// more with a larger block, each further draft chained on the head's own streams.
+ ///
+-/// The head reads the target's hyper-connection streams. The target rewinds a rejected draft
+-/// with the recurrent checkpoint it keeps in the verify step.
++/// The head reads the target's hyper-connection streams. The target rewinds rejected drafts
++/// with the recurrent checkpoints it keeps in the verify step.
+ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel {
+     let configuration: Qwen4ExpTextConfiguration
+-    public let maximumBlockSize: Int? = 2
++    public let maximumBlockSize: Int? = 8
+     public let requiresSharedTargetKV = false
+     public let requiresPromptPrefill = true
+     private let normsConverted: Bool
+@@ -66,12 +67,12 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel {
+     public func draftBlock(
+         target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
+         sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
+-        queryOffset _: Int, blockSize _: Int, state: inout MTPDrafterState,
++        queryOffset _: Int, blockSize: Int, state: inout MTPDrafterState,
+         sampler: any LogitSampler
+     ) -> MLXArray {
+         mtp.draft(
+             target: target as! any Qwen4ExpMTPTarget, lastToken: lastToken,
+-            lastStreams: lastHidden, state: &state, sampler: sampler)
++            lastStreams: lastHidden, count: max(blockSize - 1, 1), state: &state, sampler: sampler)
+     }
+ 
+     public func commitDrafterState(
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 8c44730..4a1fd9a 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -1013,26 +1013,34 @@ private final class Qwen4ExpAttention: Module {
+ 
+ // MARK: - Gated DeltaNet
+ 
+-/// The cache slots after the first `split` tokens of a speculative verify step, which the cache
+-/// restores when the step's drafts are rejected.
++/// The cache slots after each of the tokens `split ..< tokens` of a speculative verify step of
++/// `tokens` tokens, which the cache restores when the step's last drafts are rejected. Each slot
++/// stacks its checkpoints on the batch axis, one row per kept token count, so a batch of one
++/// only.
+ private final class Qwen4ExpRecurrentCheckpoint {
+     let split: Int
++    let tokens: Int
+     var slots: [Int: MLXArray] = [:]
+ 
+-    init(split: Int) {
++    init(split: Int, tokens: Int) {
+         self.split = split
++        self.tokens = tokens
+     }
+ 
+-    /// The last `n` steps of `x`, the cached steps then the new ones, after `split` new ones.
++    /// The token counts the checkpoints keep.
++    var kept: Range<Int> { split ..< tokens }
++
++    /// For each kept count `k`, the last `n` steps of `x` after `k` new ones, where `x` holds the
++    /// cached steps then the new ones.
+     func window(_ x: MLXArray, n: Int) -> MLXArray {
+-        contiguous(x[0..., split ..< (split + n)])
++        concatenated(kept.map { x[0..., $0 ..< ($0 + n)] }, axis: 0)
+     }
+ 
+     /// Save the slots on `cache`, before it advances over the step.
+     func save(to cache: ArraysCache) {
+         guard let cache = cache as? MambaCache else { return }
+-        cache.saveSpeculativeCheckpoint(
+-            states: slots.keys.sorted().map { slots[$0]! }, advancedBy: split)
++        cache.saveSpeculativeCheckpoints(
++            stacked: slots.keys.sorted().map { slots[$0]! }, firstKept: split, stepTokens: tokens)
+     }
+ }
+ 
+@@ -1207,20 +1215,28 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+         let out: MLXArray
+         let state: MLXArray
+         if let checkpoint {
+-            // Two steps of the recurrence, which runs token by token at verify widths.
+-            let s = checkpoint.split
+-            let (head, middle) = gatedDeltaUpdate(
+-                q: q[0..., ..<s], k: k[0..., ..<s], v: v[0..., ..<s], a: a[0..., ..<s],
+-                b: b[0..., ..<s], aLog: aLog, dtBias: dtBias, state: recurrentState,
+-                useKernel: !training)
+-            let (tail, last) = gatedDeltaUpdate(
+-                q: q[0..., s...], k: k[0..., s...], v: v[0..., s...], a: a[0..., s...],
+-                b: b[0..., s...], aLog: aLog, dtBias: dtBias, state: middle,
+-                useKernel: !training)
++            // The recurrence in pieces that end at each checkpoint, which gives the same numbers
++            // because it runs token by token at verify widths.
++            let ends = Array(checkpoint.kept) + [S]
++            var start = 0
++            var pieces = [MLXArray]()
++            var states = [MLXArray]()
++            var current: MLXArray? = recurrentState
++            for end in ends {
++                let (piece, next) = gatedDeltaUpdate(
++                    q: q[0..., start ..< end], k: k[0..., start ..< end],
++                    v: v[0..., start ..< end], a: a[0..., start ..< end],
++                    b: b[0..., start ..< end], aLog: aLog, dtBias: dtBias, state: current,
++                    useKernel: !training)
++                pieces.append(piece)
++                states.append(next)
++                current = next
++                start = end
++            }
+             checkpoint.slots[0] = checkpoint.window(convInput, n: convKernelSize - 1)
+-            checkpoint.slots[1] = middle
+-            out = concatenated([head, tail], axis: 1)
+-            state = last
++            checkpoint.slots[1] = concatenated(states.dropLast(), axis: 0)
++            out = concatenated(pieces, axis: 1)
++            state = states.last!
+         } else {
+             (out, state) = gatedDeltaUpdate(
+                 q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias,
+@@ -2008,7 +2024,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+                 if let checkpointAfter, checkpointAfter < h.dim(1), convMask == nil,
+                     cache is MambaCache
+                 {
+-                    Qwen4ExpRecurrentCheckpoint(split: checkpointAfter)
++                    Qwen4ExpRecurrentCheckpoint(split: checkpointAfter, tokens: h.dim(1))
+                 } else {
+                     nil
+                 }
+@@ -2067,11 +2083,11 @@ private final class Qwen4ExpDecoderLayer: Module {
+         return [layer.mlpBlock(arguments[0], injecting: out, inject!), convState, recurrentState]
+     }
+ 
+-    /// A verify step: the states after its first token come back too.
++    /// A verify step: the states after each of its tokens but the last come back too.
+     private let compiledLinearCheckpointLayer = CompiledTrace<Qwen4ExpDecoderLayer>(
+         state: { [$0] + $0.fusedModules }
+     ) { layer, arguments in
+-        let checkpoint = Qwen4ExpRecurrentCheckpoint(split: 1)
++        let checkpoint = Qwen4ExpRecurrentCheckpoint(split: 1, tokens: arguments[0].dim(1))
+         let (x, inject) = layer.attnHyperConnection(arguments[0])
+         let (out, convState, recurrentState) = layer.linearAttn!.forward(
+             x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil,
+@@ -2106,7 +2122,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+     }
+ 
+     /// A few tokens through the compiled linear layer, or `nil` for a checkpoint it does not
+-    /// keep: a verify step keeps the states after its first token.
++    /// keep: a verify step keeps the states after each of its tokens from the first on.
+     private func decodeLinearLayer(_ h: MLXArray, cache: ArraysCache, checkpointAfter: Int?)
+         -> MLXArray?
+     {
+@@ -2121,7 +2137,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+         cache[0] = out[1]
+         cache[1] = out[2]
+         if checkpointed, let cache = cache as? MambaCache {
+-            cache.saveSpeculativeCheckpoint(states: [out[3], out[4]], advancedBy: 1)
++            cache.saveSpeculativeCheckpoints(
++                stacked: [out[3], out[4]], firstKept: 1, stepTokens: h.dim(1))
+         }
+         cache.advance(h.dim(1))
+         return out[0]
+@@ -2872,26 +2889,44 @@ package final class Qwen4ExpMTPPredictor: Module {
+         }
+         state.nextPosition = total
+         state.seedToken = sample(streams, target: target, sampler: sampler)
++        state.seedHidden = streams[0..., (-1)..., 0...]
+         state.proposalAppended = 0
+     }
+ 
+-    /// The draft of the round: the token committed with the last round, or one step from
+-    /// `lastToken` and the target streams that predicted it.
++    /// The `count` drafts of the round `[B, count]`. The first is the token committed with the
++    /// last round, or one step from `lastToken` and the target streams that predicted it. Each
++    /// later one chains the head: it reads the draft before it with the head's own streams,
++    /// which stand in for the target's until the target verifies the round.
+     package func draft(
+-        target: any Qwen4ExpMTPTarget, lastToken: MLXArray, lastStreams: MLXArray,
++        target: any Qwen4ExpMTPTarget, lastToken: MLXArray, lastStreams: MLXArray, count: Int = 1,
+         state: inout MTPDrafterState, sampler: any LogitSampler
+     ) -> MLXArray {
++        var tokens = [MLXArray]()
++        var hidden: MLXArray?
+         if let seed = state.seedToken {
+-            state.seedToken = nil
++            tokens.append(seed)
++            hidden = state.seedHidden
+             state.proposalAppended = 0
+-            return seed
++        } else {
++            let streams = self(
++                normalizedMTPColumn(lastToken), streams: lastStreams, target: target,
++                cache: state.cache)
++            state.proposalAppended = 1
++            state.nextPosition += 1
++            tokens.append(sample(streams, target: target, sampler: sampler))
++            hidden = streams[0..., (-1)..., 0...]
+         }
+-        let streams = self(
+-            normalizedMTPColumn(lastToken), streams: lastStreams, target: target,
+-            cache: state.cache)
+-        state.proposalAppended = 1
+-        state.nextPosition += 1
+-        return sample(streams, target: target, sampler: sampler)
++        state.seedToken = nil
++        state.seedHidden = nil
++        state.chainedAppended = 0
++        while tokens.count < count, let previous = hidden {
++            let streams = self(tokens.last!, streams: previous, target: target, cache: state.cache)
++            state.chainedAppended += 1
++            state.nextPosition += 1
++            tokens.append(sample(streams, target: target, sampler: sampler))
++            hidden = streams
++        }
++        return tokens.count == 1 ? tokens[0] : concatenated(tokens, axis: 1)
+     }
+ 
+     /// Keep the head's caches to the tokens the target accepted, add the ones it has not seen,
+@@ -2901,6 +2936,12 @@ package final class Qwen4ExpMTPPredictor: Module {
+         acceptedCount: Int, finalToken: MLXArray, state: inout MTPDrafterState,
+         sampler: any LogitSampler
+     ) {
++        // The chained drafts read the head's own streams, so they never stay.
++        if state.chainedAppended > 0 {
++            trimPromptCache(state.cache, numTokens: state.chainedAppended)
++            state.nextPosition -= state.chainedAppended
++            state.chainedAppended = 0
++        }
+         let kept = min(acceptedCount, state.proposalAppended)
+         let trim = state.proposalAppended - kept
+         if trim > 0 {
+@@ -2916,6 +2957,7 @@ package final class Qwen4ExpMTPPredictor: Module {
+             cache: state.cache)
+         state.nextPosition += tokens.dim(1)
+         state.seedToken = sample(streams, target: target, sampler: sampler)
++        state.seedHidden = streams[0..., (-1)..., 0...]
+         state.proposalAppended = 0
+     }
+ 
+@@ -2949,6 +2991,7 @@ package final class Qwen4ExpMTPPredictor: Module {
+         }
+         state.nextPosition += total
+         state.seedToken = sample(streams, target: target, sampler: sampler)
++        state.seedHidden = streams[0..., (-1)..., 0...]
+         state.proposalAppended = 0
+         return Self.cachedTokens(state.cache) == state.nextPosition
+     }
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+index 79bd65e..6f0bc45 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+@@ -362,9 +362,11 @@ private let hyperConnectionUpSplitSource = """
+         }
+     """
+ 
+-/// The most token rows the decode kernels take: up to it, mlx runs each row through the same
+-/// matrix-vector arithmetic, and its gated delta step runs token by token.
+-let qwen4ExpKernelRows = 8
++/// The most token rows the decode kernels take. Each row runs through the same matrix-vector
++/// arithmetic as mlx, and the gated delta step runs token by token. A
++/// speculative verify step of up to 16 tokens, a copy of 15 tokens and the token before it,
++/// stays on the kernels, which keeps the step's cost per token low.
++let qwen4ExpKernelRows = 16
+ 
+ /// Whether ``qwen4ExpHyperConnection(_:normWeight:eps:down:up:streams:lowrank:)`` runs for
+ /// the rows of `hyper` with these projections.
+@@ -483,7 +485,8 @@ func qwen4ExpHyperConnectionStep(
+ 
+ /// One threadgroup of 1024 threads per value head, over S tokens in order: the depthwise conv
+ /// and its silu, the q and k RMSNorms, the decay and update rate, mlx's gated_delta_seq step
+-/// and the gated RMSNorm. With SPLIT > 0, also the states after the first SPLIT tokens.
++/// and the gated RMSNorm. With SPLIT > 0, also the states after each of the tokens SPLIT ..< S,
++/// one checkpoint after the other.
+ private let gatedDeltaNetSource = """
+         constexpr int C = 2 * HK * DK + HV * DV;
+         constexpr int R = HV / HK;
+@@ -577,8 +580,9 @@ private let gatedDeltaNetSource = """
+                 }
+                 out = simd_sum(out);
+                 if (lane == 0) yt[r] = static_cast<T>(out);
+-                if (t == SPLIT - 1) {
+-                    device float* cs = checkpoint_state + (h * DV + r) * DK;
++                if (SPLIT > 0 && t >= SPLIT - 1 && t < S - 1) {
++                    device float* cs =
++                        checkpoint_state + ((t - (SPLIT - 1)) * HV * DV + h * DV + r) * DK;
+                     for (int n = 0; n < NPT; ++n) cs[NPT * lane + n] = state[i][n];
+                 }
+             }
+@@ -609,15 +613,16 @@ private let gatedDeltaNetSource = """
+             device float* os = state_out + (h * DV + sg + 32 * i) * DK;
+             for (int n = 0; n < NPT; ++n) os[NPT * lane + n] = state[i][n];
+         }
+-        // The last KS - 1 rows of [conv_state, qkv], and those after the first SPLIT tokens.
++        // The last KS - 1 rows of [conv_state, qkv], and those after each of the tokens
++        // SPLIT ..< S.
+         if (stores) {
+             for (int j = 0; j < KS - 1; j++) {
+                 int row = S + j;
+                 new_conv_state[j * C + c] =
+                     row < KS - 1 ? conv_state[row * C + c] : qkv[(row - (KS - 1)) * C + c];
+-                if (SPLIT > 0) {
+-                    row = SPLIT + j;
+-                    checkpoint_conv_state[j * C + c] =
++                for (int kept = SPLIT; SPLIT > 0 && kept < S; kept++) {
++                    row = kept + j;
++                    checkpoint_conv_state[((kept - SPLIT) * (KS - 1) + j) * C + c] =
+                         row < KS - 1 ? conv_state[row * C + c] : qkv[(row - (KS - 1)) * C + c];
+                 }
+             }
+@@ -649,9 +654,11 @@ func qwen4ExpSupportsGatedDeltaNet(
+ /// The Gated DeltaNet step of a few tokens, from the input projections to the input of the
+ /// output projection, in one kernel instead of about a dozen.
+ ///
+-/// - Parameter checkpointAfter: a token count; the states after those tokens come back too.
++/// - Parameter checkpointAfter: a token count; the states after it and after each later token
++///   but the last come back too.
+ /// - Returns: the gated output `[1, tokens, valueHeads * valueHeadDim]`, the conv state and
+-///   the recurrent state, and with `checkpointAfter` the conv and recurrent checkpoint.
++///   the recurrent state, and with `checkpointAfter` the conv and recurrent checkpoints, one row
++///   of their first axis for each kept token count.
+ func qwen4ExpGatedDeltaNet(
+     qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
+     convWeight: MLXArray, aLog: MLXArray, dtBias: MLXArray, state: MLXArray,
+@@ -680,7 +687,8 @@ func qwen4ExpGatedDeltaNet(
+         threadGroup: (1024, 1, 1),
+         outputShapes: [
+             [1, tokens, valueHeads * valueHeadDim], convShape, state.shape,
+-            split > 0 ? convShape : [1], split > 0 ? state.shape : [1],
++            split > 0 ? [tokens - split] + convShape.dropFirst() : [1],
++            split > 0 ? [tokens - split] + state.shape.dropFirst() : [1],
+         ],
+         outputDTypes: [dtype, dtype, .float32, dtype, .float32])
+     return (out[0], out[1], out[2], split > 0 ? (out[3], out[4]) : nil)
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoE.swift b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+index 24745dc..c4c741a 100644
+--- a/Libraries/MLXVLM/Models/Qwen4MoE.swift
++++ b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+@@ -313,9 +313,10 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider,
+ 
+ // MARK: - MTP
+ 
+-/// One verify step rewinds by its rejected draft: the recurrent caches keep a checkpoint.
++/// A verify step rewinds by its rejected drafts: the recurrent caches keep a checkpoint after
++/// each of its tokens.
+ extension Qwen4MoE: SpeculativeCacheRewindModel {
+-    public var maximumNativeTargetCacheRewind: Int { 1 }
++    public var maximumNativeTargetCacheRewind: Int { 15 }
+ }
+ 
+ /// ``Qwen4MoE/prepare(_:cache:state:prefill:)`` collects the streams of every prompt chunk for an MTP drafter.
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+index 58e35b4..05f318e 100644
+--- a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+@@ -12,7 +12,7 @@ import MLXNN
+ /// with the recurrent checkpoint it keeps in the verify step.
+ public final class Qwen4MoEMTPDraftModel: Module, ResumableMTPDrafterModel {
+     let configuration: Qwen4ExpTextConfiguration
+-    public let maximumBlockSize: Int? = 2
++    public let maximumBlockSize: Int? = 8
+     public let requiresSharedTargetKV = false
+     public let requiresPromptPrefill = true
+     private let normsConverted: Bool
+@@ -67,12 +67,12 @@ public final class Qwen4MoEMTPDraftModel: Module, ResumableMTPDrafterModel {
+     public func draftBlock(
+         target: any LanguageModel, lastToken: MLXArray, lastHidden: MLXArray,
+         sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
+-        queryOffset _: Int, blockSize _: Int, state: inout MTPDrafterState,
++        queryOffset _: Int, blockSize: Int, state: inout MTPDrafterState,
+         sampler: any LogitSampler
+     ) -> MLXArray {
+         mtp.draft(
+             target: target as! any Qwen4ExpMTPTarget, lastToken: lastToken,
+-            lastStreams: lastHidden, state: &state, sampler: sampler)
++            lastStreams: lastHidden, count: max(blockSize - 1, 1), state: &state, sampler: sampler)
+     }
+ 
+     public func commitDrafterState(
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index 529d075..8b038bd 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -524,6 +524,40 @@ final class Qwen4MoETests: XCTestCase {
+             "bfloat16")
+     }
+ 
++    /// Verify steps of every width on one cache leave no trace in the model: a verify step of
++    /// two tokens on another cache gives the same logits before and after them, bit for bit.
++    func testWideVerifyStepsLeaveTheModelUnchanged() throws {
++        let model = try quantizedBFloat16Model()
++        try model.prepare()
++        let prompt = MLXArray((0 ..< 9).map { Int32(200 + $0 * 31) }).reshaped(1, -1)
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        state[mtpCacheCheckpointIndexKey] = 1
++        func verify() throws -> [MLXArray] {
++            let cache = try model.newCache(parameters: nil)
++            eval(model(prompt, cache: cache))
++            var outputs = [MLXArray]()
++            for step in 0 ..< 3 {
++                let tokens = MLXArray([Int32(321 + step), Int32(654 + step)]).reshaped(1, 2)
++                let output = model(LMInput.Text(tokens: tokens), cache: cache, state: state)
++                eval(output.logits)
++                outputs.append(output.logits)
++                _ = rewindSpeculativePromptCache(cache, numTokens: 1)
++            }
++            return outputs
++        }
++        let before = try verify()
++        let scratch = try model.newCache(parameters: nil)
++        for width in 2 ... 8 {
++            let tokens = MLXArray((0 ..< width).map { Int32(1000 + $0) }).reshaped(1, -1)
++            eval(model(LMInput.Text(tokens: tokens), cache: scratch, state: state).logits)
++        }
++        let after = try verify()
++        for (index, (x, y)) in zip(before, after).enumerated() {
++            XCTAssertTrue(arrayEqual(x, y).item(Bool.self), "step \(index)")
++        }
++    }
++
+     /// A float32 copy of a bfloat16 router gives the logits of the promoted router, at the
+     /// released router size, for decode and prefill rows.
+     func testFloat32RouterCopyMatchesThePromotedRouter() {
+@@ -617,7 +651,7 @@ final class Qwen4MoETests: XCTestCase {
+                 let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: 4)
+                 let normWeight = (MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d])).asType(
+                     dtype)
+-                for (rows, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1), (8, 2)] {
++                for (rows, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1), (8, 2), (16, 1)] {
+                     let hyper = (MLXRandom.normal([1, rows, streams * d]) * scale).asType(dtype)
+                     XCTAssertTrue(
+                         qwen4ExpSupportsHyperConnection(
+@@ -677,7 +711,7 @@ final class Qwen4MoETests: XCTestCase {
+                 return allClose(actual, expected, rtol: 0, atol: bound).item(Bool.self)
+             }
+             for (tokens, split, scale): (Int, Int?, Float) in [
+-                (1, nil, 0.3), (1, nil, 3), (2, 1, 1), (5, 3, 2), (8, nil, 1),
++                (1, nil, 0.3), (1, nil, 3), (2, 1, 1), (5, 3, 2), (8, nil, 1), (8, 1, 1), (16, 1, 1),
+             ] {
+                 MLXRandom.seed(7)
+                 func random(_ shape: [Int], _ s: Float = 1) -> MLXArray {
+@@ -734,17 +768,26 @@ final class Qwen4MoETests: XCTestCase {
+                     arrayEqual(fused.convState, convInput[0..., tokens...]).item(Bool.self), label)
+                 XCTAssertTrue(close(fused.state, expectedState, steps: 1), label)
+                 if let split {
+-                    let (_, checkpointState) = gatedDeltaUpdate(
+-                        q: q[0..., ..<split], k: k[0..., ..<split], v: v[0..., ..<split],
+-                        a: a[0..., ..<split], b: b[0..., ..<split], aLog: aLog, dtBias: dtBias,
+-                        state: state)
++                    // One checkpoint for each kept token count from `split` on.
+                     let checkpoint = try XCTUnwrap(fused.checkpoint, label)
+-                    XCTAssertTrue(
+-                        arrayEqual(
+-                            checkpoint.0, convInput[0..., split ..< (split + kernelSize - 1)]
+-                        )
+-                        .item(Bool.self), label)
+-                    XCTAssertTrue(close(checkpoint.1, checkpointState, steps: 1), label)
++                    XCTAssertEqual(checkpoint.0.dim(0), tokens - split, label)
++                    XCTAssertEqual(checkpoint.1.dim(0), tokens - split, label)
++                    for kept in split ..< tokens {
++                        let (_, checkpointState) = gatedDeltaUpdate(
++                            q: q[0..., ..<kept], k: k[0..., ..<kept], v: v[0..., ..<kept],
++                            a: a[0..., ..<kept], b: b[0..., ..<kept], aLog: aLog,
++                            dtBias: dtBias, state: state)
++                        let row = kept - split
++                        XCTAssertTrue(
++                            arrayEqual(
++                                checkpoint.0[row ..< (row + 1)],
++                                convInput[0..., kept ..< (kept + kernelSize - 1)]
++                            )
++                            .item(Bool.self), "\(label) kept \(kept)")
++                        XCTAssertTrue(
++                            close(checkpoint.1[row ..< (row + 1)], checkpointState, steps: 1),
++                            "\(label) kept \(kept)")
++                    }
+                 } else {
+                     XCTAssertNil(fused.checkpoint, label)
+                 }
+@@ -921,6 +964,7 @@ final class Qwen4MoETests: XCTestCase {
+         let (hidden, intermediate, experts, streams) = (512, 512, 16, 4)
+         for (dtype, k, tokens) in [
+             (DType.bfloat16, 8, 1), (.float16, 8, 1), (.bfloat16, 4, 1), (.bfloat16, 8, 3),
++            (.bfloat16, 8, 16),
+         ] {
+             MLXRandom.seed(UInt64(k + 11))
+             let switchGLU = SwitchGLU(
+@@ -1209,6 +1253,72 @@ final class Qwen4MoETests: XCTestCase {
+         }
+     }
+ 
++    /// A verify step of six tokens keeps the caches after each of them: rewound to any kept
++    /// count, they match a step of that many tokens alone. A second rewind after the first one
++    /// uses the earlier checkpoints.
++    func testVerifyCheckpointsRewindToEveryToken() throws {
++        let model = try referenceModel()
++        let prompt = MLXArray((0 ..< 9).map { Int32(200 + $0 * 31) }).reshaped(1, -1)
++        let step = MLXArray((0 ..< 6).map { Int32(321 + $0 * 97) }).reshaped(1, -1)
++        let tolerance = MatmulPrecision.tolerance(float32: 1e-5, reduced: 2e-3)
++        func assertSame(_ left: [KVCache], _ right: [KVCache], _ label: String) {
++            let left = KVCacheTree.leaves(in: left, includingAuxiliary: true)
++            let right = KVCacheTree.leaves(in: right, includingAuxiliary: true)
++            XCTAssertEqual(left.count, right.count, label)
++            for (x, y) in zip(left, right) {
++                XCTAssertEqual(
++                    x.cache.state.map(\.shape), y.cache.state.map(\.shape), "\(label) \(x.path)")
++                for (u, v) in zip(x.cache.state, y.cache.state) {
++                    XCTAssertTrue(
++                        allClose(u, v, rtol: tolerance, atol: tolerance).item(Bool.self),
++                        "\(label) \(x.path)")
++                }
++            }
++        }
++        for kept in 1 ..< 6 {
++            let verified = try model.newCache(parameters: nil)
++            eval(model(prompt, cache: verified))
++            let single = verified.map { $0.copy() }
++
++            var state = LMOutput.State()
++            state[mtpEmitFlagKey] = true
++            state[mtpCacheCheckpointIndexKey] = 1
++            eval(model(LMInput.Text(tokens: step), cache: verified, state: state).logits)
++            XCTAssertEqual(rewindSpeculativePromptCache(verified, numTokens: 6 - kept), 6 - kept)
++            eval(model(step[0..., ..<kept], cache: single))
++            assertSame(verified, single, "kept \(kept)")
++
++            if kept > 1 {
++                XCTAssertEqual(rewindSpeculativePromptCache(verified, numTokens: kept - 1), kept - 1)
++                let first = try model.newCache(parameters: nil)
++                eval(model(prompt, cache: first))
++                eval(model(step[0..., ..<1], cache: first))
++                assertSame(verified, first, "kept \(kept), then 1")
++            }
++        }
++    }
++
++    /// Rewinding a MambaCache with non-zero leftPadding and lengths to a middle checkpoint
++    /// moves both by the kept row, not only to firstKept.
++    func testMambaCacheRewindToMiddleCheckpointUpdatesPaddingAndLengths() {
++        let cache = MambaCache(leftPadding: [10])
++        cache.prepare(lengths: [20])
++        let stacked0 = MLXArray(Array(0 ..< 4).map(Float.init)).reshaped(4, 1, 1)
++        let stacked1 = MLXArray(Array(10 ..< 14).map(Float.init)).reshaped(4, 1, 1)
++        cache.saveSpeculativeCheckpoints(stacked: [stacked0, stacked1], firstKept: 1, stepTokens: 5)
++        cache.advance(5)
++
++        // Rewind by 2 -> keep 3 tokens (row = 2).
++        XCTAssertTrue(cache.restoreSpeculativeCheckpoint(rewinding: 2))
++        XCTAssertEqual(cache.leftPaddingValues, [7])
++        XCTAssertEqual(cache.lengthsValues, [17])
++
++        // Rewind again by 1 -> keep 2 tokens (row = 1).
++        XCTAssertTrue(cache.restoreSpeculativeCheckpoint(rewinding: 1))
++        XCTAssertEqual(cache.leftPaddingValues, [8])
++        XCTAssertEqual(cache.lengthsValues, [18])
++    }
++
+     /// Greedy decoding with MTP writes the tokens plain decoding writes, the drafts rejected
+     /// and rewound round after round, for the text and the vision target, and for a prompt
+     /// longer than one prefill chunk of the head.
+@@ -1243,6 +1353,32 @@ final class Qwen4MoETests: XCTestCase {
+         }
+     }
+ 
++    /// Greedy decoding writes the plain tokens with chained drafts of three tokens a round.
++    func testDeepDraftsWriteTheGreedyTokens() throws {
++        let model = try textModel()
++        let parameters = GenerateParameters(maxTokens: 24, temperature: 0)
++        let pattern = (0 ..< 13).map { 200 + $0 * 31 }
++        let prompt = Array((0 ..< 6).map { _ in pattern }.joined())
++
++        var plain = try TokenIterator(
++            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: model,
++            parameters: parameters)
++        var expected = [Int]()
++        while let token = plain.next() { expected.append(token) }
++
++        MLXRandom.seed(9)
++        let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
++        eval(drafter)
++        var speculative = try MTPSpeculativeTokenIterator(
++            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), mainModel: model,
++            drafter: drafter, parameters: parameters, blockSize: 4)
++        var tokens = [Int]()
++        while let token = speculative.next() { tokens.append(token) }
++
++        XCTAssertEqual(tokens, expected)
++        XCTAssertNil(speculative.passthroughReason)
++    }
++
+     /// A drafter's prompt prefill in chunks gives the streams of every row and the logits of
+     /// the last row of one forward, for the text and the vision target.
+     func testDrafterPrefillCollectsTheStreamsOfEveryChunk() throws {

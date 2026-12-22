@@ -1,0 +1,17 @@
+# Each visible checkpoint folder is enabled unless its table disables it.
+models_directory = "~/Models"
+context_window = 32_768
+
+# Quote folder names containing dots. Remove tables for folders you do not have.
+[models."Qwen3.5-0.8B-OptiQ-4bit"]
+model_id = "small"
+
+# A table only holds the settings that differ from the global ones.
+[models."Qwen3.5-4B-OptiQ-4bit"]
+model_id = "coder"
+context_window = 24_576
+temperature = 0.2
+
+# The 9B checkpoint leaves too little room for generation on the MacBook Air (M1, 8 GB).
+[models."Qwen3.5-9B-OptiQ-4bit"]
+enabled = false

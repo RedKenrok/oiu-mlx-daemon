@@ -1,0 +1,98 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 9aa4a3b..5d23f15 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -1406,7 +1406,7 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+ 
+         let projection: Module = lmHead ?? model.embedTokens
+         let projectionInput =
+-            lastTokenOnly && !emitDrafterState
++            lastTokenOnly
+             ? quantizedVocabularyProjectionInput(hiddenStates, projection: projection)
+             : hiddenStates
+         let logits: MLXArray
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 32c98e3..c8447f1 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -552,7 +552,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+ 
+         let promptLength = input.text.tokens.dim(-1)
+         if let targetHidden = mainState?[mtpLastHiddenStatesKey], targetHidden.dim(1) > 0 {
+-            targetBoundaryHidden = targetHidden[0..., (-1)..., 0...]
++            let lastIndex = Int32(targetHidden.dim(1) - 1)
++            targetBoundaryHidden =
++                targetHidden.dim(1) > 1
++                ? targetHidden.take(MLXArray([lastIndex]), axis: 1)
++                : targetHidden
+         }
+ 
+         if let continuation = continuationToResume {
+@@ -620,6 +624,22 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             )
+         }
+ 
++        // Materialize the drafter's prompt state and replace the full-prompt hidden tensor in
++        // `mainState` with the copied single boundary row so long-prompt hidden buffers free
++        // before generation allocates verify buffers.
++        if let state = drafterState {
++            var pendingArrays: [MLXArray] = []
++            if let seedToken = state.seedToken { pendingArrays.append(seedToken) }
++            if let seedHidden = state.seedHidden { pendingArrays.append(seedHidden) }
++            if let targetBoundaryHidden { pendingArrays.append(targetBoundaryHidden) }
++            eval(state.cache, pendingArrays)
++        } else if let targetBoundaryHidden {
++            eval(targetBoundaryHidden)
++        }
++        if let targetBoundaryHidden {
++            mainState?[mtpLastHiddenStatesKey] = targetBoundaryHidden
++        }
++
+         try kvCachePlan.applyAndValidate(to: mainCacheStorage)
+     }
+ 
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 8b653e7..681e999 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -1548,7 +1548,7 @@ public enum Qwen35Language {
+ 
+             let projection: Module = lmHead ?? model.embedTokens
+             var out =
+-                lastTokenOnly && !emitDrafterState
++                lastTokenOnly
+                 ? quantizedVocabularyProjectionInput(hiddenStates, projection: projection)
+                 : hiddenStates
+             if let lmHead {
+@@ -1929,7 +1929,8 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+                 // anchor and restarts positions at zero.
+                 pixelValues: nil,
+                 imageGridTHW: nil,
+-                videoGridTHW: nil
++                videoGridTHW: nil,
++                lastTokenOnly: true
+             )
+             if emitDrafterState, let hidden = output.state?[mtpLastHiddenStatesKey] {
+                 emittedHiddenStates.append(hidden)
+@@ -1940,11 +1941,19 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+         let processed = try prefill.forEachChunk(total: remainderLength) { range in
+             _ = forward(range)
+             if let typedCache {
+-                asyncEval(typedCache)
++                if emitDrafterState, let latest = emittedHiddenStates.last {
++                    asyncEval(typedCache, latest)
++                } else {
++                    asyncEval(typedCache)
++                }
+             }
+         }
+         if processed > 0, let typedCache {
+-            eval(typedCache)
++            if emitDrafterState, !emittedHiddenStates.isEmpty {
++                eval(typedCache, emittedHiddenStates)
++            } else {
++                eval(typedCache)
++            }
+         }
+ 
+         let lastOutput = forward(processed ..< remainderLength)

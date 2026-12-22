@@ -1,0 +1,1 @@
+{"model":"Qwen4-35B-A3B-oQ4e-mtp","temperature":0,"stream":false,"max_tokens":400,"messages":[{"role":"user","content":"Write a 600 word story about a lighthouse keeper."}]}

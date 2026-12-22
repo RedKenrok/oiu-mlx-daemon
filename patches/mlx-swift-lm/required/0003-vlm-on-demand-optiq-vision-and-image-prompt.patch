@@ -1,0 +1,191 @@
+diff --git a/Libraries/MLXLMCommon/ImagePromptPreparing.swift b/Libraries/MLXLMCommon/ImagePromptPreparing.swift
+new file mode 100644
+index 0000000..a235791
+--- /dev/null
++++ b/Libraries/MLXLMCommon/ImagePromptPreparing.swift
+@@ -0,0 +1,30 @@
++// Copyright © 2026 Apple Inc.
++
++import CoreImage
++import Foundation
++
++/// Preprocessed images and expanded prompt tokens produced from a caller-rendered token sequence.
++public struct PreparedImagePrompt {
++    public let tokens: [Int]
++    public let imageRanges: [Range<Int>]
++    public let processedImage: LMInput.ProcessedImage
++    public let pixelRowCounts: [Int]
++
++    public init(
++        tokens: [Int], imageRanges: [Range<Int>], processedImage: LMInput.ProcessedImage,
++        pixelRowCounts: [Int]
++    ) {
++        self.tokens = tokens
++        self.imageRanges = imageRanges
++        self.processedImage = processedImage
++        self.pixelRowCounts = pixelRowCounts
++    }
++}
++
++/// Optional capability for VLM processors that preprocess images and expand each image placeholder
++/// token directly in a caller-rendered token sequence.
++public protocol ImagePromptPreparing: Sendable {
++    func prepareImages(
++        _ images: [CIImage], in tokens: [Int], processing: UserInput.Processing?
++    ) throws -> PreparedImagePrompt
++}
+diff --git a/Libraries/MLXLMCommon/UserInput.swift b/Libraries/MLXLMCommon/UserInput.swift
+index bd639d6..3ae434a 100644
+--- a/Libraries/MLXLMCommon/UserInput.swift
++++ b/Libraries/MLXLMCommon/UserInput.swift
+@@ -695,6 +695,19 @@ public struct MessageGeneratorUserInputProcessor: UserInputProcessor {
+     }
+ }
+ 
++extension MessageGeneratorUserInputProcessor: ImagePromptPreparing {
++    public func prepareImages(
++        _ images: [CIImage], in tokens: [Int], processing: UserInput.Processing?
++    ) throws -> PreparedImagePrompt {
++        guard let preparer = processor as? any ImagePromptPreparing else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Processor \(type(of: processor)) does not support direct image prompt preparation."
++            )
++        }
++        return try preparer.prepareImages(images, in: tokens, processing: processing)
++    }
++}
++
+ internal enum UserInputError: LocalizedError {
+     case notImplemented
+     case unableToLoad(URL)
+diff --git a/Libraries/MLXVLM/Models/Inkling2Vision.swift b/Libraries/MLXVLM/Models/Inkling2Vision.swift
+index 318b12e..2fa23e6 100644
+--- a/Libraries/MLXVLM/Models/Inkling2Vision.swift
++++ b/Libraries/MLXVLM/Models/Inkling2Vision.swift
+@@ -443,3 +443,41 @@ public struct Inkling2Processor: UserInputProcessor {
+                 pixels: concatenated(processed.map(\.0)), frames: processed.map(\.1)))
+     }
+ }
++
++extension Inkling2Processor: ImagePromptPreparing {
++    public func prepareImages(
++        _ images: [CIImage], in tokens: [Int], processing: UserInput.Processing?
++    ) throws -> PreparedImagePrompt {
++        let processed = try images.map {
++            try preprocess(image: $0, processing: processing)
++        }
++        let merge = config.mergeSize * config.mergeSize
++        var expanded = [Int]()
++        var ranges = [Range<Int>]()
++        var imageIndex = 0
++        for token in tokens {
++            guard token == config.imageTokenId else {
++                expanded.append(token)
++                continue
++            }
++            guard imageIndex < processed.count else {
++                throw VLMError.processing("The prompt has more image tokens than images")
++            }
++            let start = expanded.count
++            let count = processed[imageIndex].1.product / merge
++            expanded += Array(repeating: config.imageTokenId, count: count)
++            ranges.append(start ..< expanded.count)
++            imageIndex += 1
++        }
++        guard imageIndex == processed.count else {
++            throw VLMError.processing(
++                "The prompt has \(imageIndex) image tokens for \(processed.count) images")
++        }
++        return PreparedImagePrompt(
++            tokens: expanded,
++            imageRanges: ranges,
++            processedImage: .init(
++                pixels: concatenated(processed.map(\.0)), frames: processed.map(\.1)),
++            pixelRowCounts: processed.map { $0.0.dim(0) })
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 92bff2b..2fe8d48 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -1834,7 +1834,9 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+ 
+         let total = inputIds.dim(-1)
+         prefill.progress?(total, total)
+-        return .logits(output)
++        var cleanedState = output.state
++        cleanedState?[precomputedPositionIdsKey] = nil
++        return .logits(LMOutput(logits: output.logits, state: cleanedState))
+     }
+ 
+     /// Cached token count from a full-attention layer, or a linear layer when no full attention exists.
+@@ -2063,6 +2065,10 @@ public class Qwen35: Module, VLMModel, InputOnlyEmbeddingsProviding {
+     }
+ }
+ 
++extension Qwen35: AdditionalWeightFilesProviding {
++    public var additionalWeightFiles: [String] { ["optiq_vision.safetensors"] }
++}
++
+ extension Qwen35: ModelComponentsProviding {
+     public var modelComponents: [ModelComponent: [CheckpointComponent]] {
+         Qwen35CheckpointPolicy.components
+diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
+index 438e06c..0d18a06 100644
+--- a/Libraries/MLXVLM/Models/Qwen3VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
+@@ -17,7 +17,7 @@ private let ropeDeltasKey = LMOutput.Key<MLXArray>("qwen35vl.ropeDeltas")
+ 
+ // MARK: - Processor
+ 
+-public struct Qwen3VLProcessor: UserInputProcessor {
++public struct Qwen3VLProcessor: UserInputProcessor, ImagePromptPreparing {
+ 
+     private let config: Qwen3VLProcessorConfiguration
+     private let tokenizer: any Tokenizer
+@@ -108,6 +108,45 @@ public struct Qwen3VLProcessor: UserInputProcessor {
+             temporalPatchSize: config.temporalPatchSize)
+     }
+ 
++    public func prepareImages(
++        _ images: [CIImage], in tokens: [Int], processing: UserInput.Processing?
++    ) throws -> PreparedImagePrompt {
++        guard let imagePadId = tokenizer.convertTokenToId("<|image_pad|>") else {
++            throw VLMError.processing("Tokenizer does not define <|image_pad|>.")
++        }
++        let imageFrames = try images.map {
++            try preprocess(images: [$0], processing: processing)
++        }
++        let merge = config.mergeSize * config.mergeSize
++        var expanded = [Int]()
++        var ranges = [Range<Int>]()
++        var imageIndex = 0
++        for token in tokens {
++            guard token == imagePadId else {
++                expanded.append(token)
++                continue
++            }
++            guard imageIndex < imageFrames.count else {
++                throw VLMError.processing("The prompt has more image tokens than images")
++            }
++            let start = expanded.count
++            let count = imageFrames[imageIndex].1.product / merge
++            expanded += Array(repeating: imagePadId, count: count)
++            ranges.append(start ..< expanded.count)
++            imageIndex += 1
++        }
++        guard imageIndex == imageFrames.count else {
++            throw VLMError.processing(
++                "The prompt has \(imageIndex) image tokens for \(imageFrames.count) images")
++        }
++        let pixels = concatenated(imageFrames.map { $0.0 })
++        return PreparedImagePrompt(
++            tokens: expanded,
++            imageRanges: ranges,
++            processedImage: .init(pixels: pixels, frames: imageFrames.map { $0.1 }),
++            pixelRowCounts: imageFrames.map { $0.0.dim(0) })
++    }
++
+     public func prepare(input: UserInput) async throws -> LMInput {
+         let messages = Qwen3VLMessageGenerator().generate(
+             from: input.removingSpecialTokenLabels(using: tokenizer))

@@ -1,0 +1,392 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 7a03c26..2b155ec 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -408,6 +408,61 @@ final class Qwen35GatedDeltaNet: Module {
+ 
+         var (qkv, z, b, a) = projectInputs(x, batch: B, sequence: S)
+ 
++        // Single-sequence decode and wide MTP verify (`S <= 16`) run in one fused Metal kernel
++        // that keeps the recurrent state in registers and writes stacked verify checkpoints in place.
++        if !training, mask == nil, lengths == nil,
++            let recState,
++            qwen4ExpSupportsGatedDeltaNet(
++                qkv: qkv, convState: convState, state: recState, convWeight: conv1d.weight,
++                parameters: [z, b, a], floatParameters: [aLog, dtBias, norm.weight],
++                keyHeads: numKHeads, valueHeads: numVHeads,
++                keyHeadDim: headKDim, valueHeadDim: headVDim, sigmoidGate: false)
++        {
++            let split =
++                if let checkpointAfter, checkpointAfter > 0, checkpointAfter < S {
++                    checkpointAfter
++                } else {
++                    nil as Int?
++                }
++            let step = qwen4ExpGatedDeltaNet(
++                qkv: qkv, z: z.reshaped(1, S, valueDim), b: b, a: a,
++                convState: convState, convWeight: conv1d.weight,
++                aLog: aLog, dtBias: dtBias, state: recState, normWeight: norm.weight,
++                keyHeads: numKHeads, valueHeads: numVHeads,
++                keyHeadDim: headKDim, valueHeadDim: headVDim,
++                normEps: norm.eps, checkpointAfter: split, sigmoidGate: false)
++            return (outProj(step.y), step.convState, step.state, step.checkpoint)
++        }
++
++        if !training, mask == nil, lengths == nil, checkpointAfter == nil,
++            qwenGatedDeltaNetSupportsPrompt(
++                qkv: qkv, z: z, convState: convState, convWeight: conv1d.weight,
++                normWeight: norm.weight, keyHeads: numKHeads, valueHeads: numVHeads,
++                keyHeadDim: headKDim, valueHeadDim: headVDim)
++        {
++            let nKeep = convKernelSize - 1
++            // Copy the tail rows so the cached convState does not pin the full prompt chunk.
++            let newConvState = qkv.take(MLXArray(Int32(S - nKeep) ..< Int32(S)), axis: 1)
++            let (qNormed, kNormed, v) = qwen4ExpGatedDeltaNetPrework(
++                qkv: qkv, convState: convState, convWeight: conv1d.weight, keyHeads: numKHeads,
++                valueHeads: numVHeads, keyHeadDim: headKDim, valueHeadDim: headVDim)
++            let (out, newRecState) = gatedDeltaUpdate(
++                q: qNormed,
++                k: kNormed,
++                v: v,
++                a: a,
++                b: b,
++                aLog: aLog,
++                dtBias: dtBias,
++                state: recState,
++                mask: nil,
++                useKernel: true)
++            let gated = qwen4ExpGatedDeltaNetNormGate(
++                out, z: z.reshaped(1, S, valueDim), normWeight: norm.weight, eps: norm.eps,
++                valueHeads: numVHeads, valueHeadDim: headVDim, sigmoidGate: false)
++            return (outProj(gated), newConvState, newRecState, nil)
++        }
++
+         if let mask {
+             qkv = MLX.where(mask[.ellipsis, .newAxis], qkv, 0)
+         }
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+index c48c5f9..9da6564 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+@@ -676,7 +676,7 @@ private let gatedDeltaNetSource = """
+                 }
+             } else if (sg == 2 && lane == 0) {
+                 T sp = mlx_logaddexp(
+-                    static_cast<T>(a[t * HV + h] + dt_bias[h]), static_cast<T>(0));
++                    static_cast<T>(a[t * HV + h] + static_cast<T>(dt_bias[h])), static_cast<T>(0));
+                 gb[0] = metal::precise::exp(
+                     -metal::precise::exp(static_cast<float>(a_log[h])) * static_cast<float>(sp));
+                 gb[1] = static_cast<float>(mlx_sigmoid(b[t * HV + h]));
+@@ -723,8 +723,9 @@ private let gatedDeltaNetSource = """
+                     simd_sum(lane == 0 ? acc : 0.0f) / DV + params[1]);
+                 for (int i = 0; i < DV / 32; i++) {
+                     int r = lane * (DV / 32) + i;
+-                    T o = norm_w[r] * static_cast<T>(static_cast<float>(yt[r]) * inv);
+-                    float zg = mlx_sigmoid(static_cast<float>(z[(t * HV + h) * DV + r]));
++                    T o = static_cast<T>(norm_w[r]) * static_cast<T>(static_cast<float>(yt[r]) * inv);
++                    float zv = static_cast<float>(z[(t * HV + h) * DV + r]);
++                    float zg = SIGMOID_GATE ? mlx_sigmoid(zv) : (zv * mlx_sigmoid(zv));
+                     y[(t * HV + h) * DV + r] = static_cast<T>(static_cast<float>(o) * zg);
+                 }
+             }
+@@ -751,18 +752,18 @@ private let gatedDeltaNetSource = """
+         }
+     """
+ 
+-/// Whether ``qwen4ExpGatedDeltaNet(qkv:z:b:a:convState:convWeight:aLog:dtBias:state:normWeight:keyHeads:valueHeads:keyHeadDim:valueHeadDim:normEps:checkpointAfter:)``
++/// Whether ``qwen4ExpGatedDeltaNet(qkv:z:b:a:convState:convWeight:aLog:dtBias:state:normWeight:keyHeads:valueHeads:keyHeadDim:valueHeadDim:normEps:checkpointAfter:sigmoidGate:)``
+ /// runs: up to ``qwen4ExpKernelRows`` tokens of one sequence whose unfused step takes mlx's
+ /// fused gated delta kernel.
+-func qwen4ExpSupportsGatedDeltaNet(
++package func qwen4ExpSupportsGatedDeltaNet(
+     qkv: MLXArray, convState: MLXArray, state: MLXArray, convWeight: MLXArray,
+-    parameters: [MLXArray], keyHeads: Int, valueHeads: Int, keyHeadDim: Int,
+-    valueHeadDim: Int, sigmoidGate: Bool
++    parameters: [MLXArray], floatParameters: [MLXArray] = [], keyHeads: Int, valueHeads: Int,
++    keyHeadDim: Int, valueHeadDim: Int, sigmoidGate: Bool = true
+ ) -> Bool {
+     let dtype = qkv.dtype
+     let kernelSize = convWeight.dim(1)
+     return runsDecodeKernels(dtype) && qkv.dim(0) == 1 && qkv.dim(1) <= qwen4ExpKernelRows
+-        && sigmoidGate && valueHeads % keyHeads == 0
++        && valueHeads % keyHeads == 0
+         && hasFastGatedDelta(
+             keyHeads: keyHeads, keyDim: keyHeadDim, valueHeads: valueHeads,
+             valueDim: valueHeadDim)
+@@ -771,21 +772,25 @@ func qwen4ExpSupportsGatedDeltaNet(
+         && convWeight.dtype == dtype && state.dtype == .float32
+         && state.shape == [1, valueHeads, valueHeadDim, keyHeadDim]
+         && parameters.allSatisfy { $0.dtype == dtype }
++        && floatParameters.allSatisfy { $0.dtype == dtype || $0.dtype == .float32 }
+ }
+ 
+ /// The Gated DeltaNet step of a few tokens, from the input projections to the input of the
+ /// output projection, in one kernel instead of about a dozen.
+ ///
+-/// - Parameter checkpointAfter: a token count; the states after it and after each later token
+-///   but the last come back too.
++/// - Parameters:
++///   - checkpointAfter: a token count; the states after it and after each later token
++///     but the last come back too.
++///   - sigmoidGate: true for Qwen4's sigmoid output gate, false for Qwen3.5/3.8's SiLU gate.
+ /// - Returns: the gated output `[1, tokens, valueHeads * valueHeadDim]`, the conv state and
+ ///   the recurrent state, and with `checkpointAfter` the conv and recurrent checkpoints, one row
+ ///   of their first axis for each kept token count.
+-func qwen4ExpGatedDeltaNet(
++package func qwen4ExpGatedDeltaNet(
+     qkv: MLXArray, z: MLXArray, b: MLXArray, a: MLXArray, convState: MLXArray,
+     convWeight: MLXArray, aLog: MLXArray, dtBias: MLXArray, state: MLXArray,
+     normWeight: MLXArray, keyHeads: Int, valueHeads: Int, keyHeadDim: Int,
+-    valueHeadDim: Int, normEps: Float, checkpointAfter: Int? = nil
++    valueHeadDim: Int, normEps: Float, checkpointAfter: Int? = nil,
++    sigmoidGate: Bool = true
+ ) -> (y: MLXArray, convState: MLXArray, state: MLXArray, checkpoint: (MLXArray, MLXArray)?) {
+     let dtype = qkv.dtype
+     let tokens = qkv.dim(1)
+@@ -804,6 +809,7 @@ func qwen4ExpGatedDeltaNet(
+         template: [
+             ("T", dtype), ("HK", keyHeads), ("HV", valueHeads), ("DK", keyHeadDim),
+             ("DV", valueHeadDim), ("KS", kernelSize), ("S", tokens), ("SPLIT", split),
++            ("SIGMOID_GATE", sigmoidGate ? 1 : 0),
+         ],
+         grid: (1024 * valueHeads, 1, 1),
+         threadGroup: (1024, 1, 1),
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 240d46b..94e5a0e 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -983,6 +983,64 @@ public enum Qwen35Language {
+             let S = x.dim(1)
+ 
+             var (mixedQKV, z, b, a) = projectInputs(x, batch: B, sequence: S)
++
++            // Single-sequence decode and wide MTP verify (`S <= 16`) run in one fused Metal kernel
++            // that keeps the recurrent state in registers and writes stacked verify checkpoints in place.
++            if !training, mask == nil, lengths == nil,
++                let recState,
++                qwen4ExpSupportsGatedDeltaNet(
++                    qkv: mixedQKV, convState: convState, state: recState, convWeight: conv1d.weight,
++                    parameters: [z, b, a], floatParameters: [aLog, dtBias, norm.weight],
++                    keyHeads: numKHeads, valueHeads: numVHeads,
++                    keyHeadDim: headKDim, valueHeadDim: headVDim, sigmoidGate: false)
++            {
++                let split =
++                    if let checkpointAfter, checkpointAfter > 0, checkpointAfter < S {
++                        checkpointAfter
++                    } else {
++                        nil as Int?
++                    }
++                let step = qwen4ExpGatedDeltaNet(
++                    qkv: mixedQKV, z: z.reshaped(1, S, valueDim), b: b, a: a,
++                    convState: convState, convWeight: conv1d.weight,
++                    aLog: aLog, dtBias: dtBias, state: recState, normWeight: norm.weight,
++                    keyHeads: numKHeads, valueHeads: numVHeads,
++                    keyHeadDim: headKDim, valueHeadDim: headVDim,
++                    normEps: norm.eps, checkpointAfter: split, sigmoidGate: false)
++                return (outProj(step.y), step.convState, step.state, step.checkpoint)
++            }
++
++            if !training, mask == nil, lengths == nil, checkpointAfter == nil,
++                qwenGatedDeltaNetSupportsPrompt(
++                    qkv: mixedQKV, z: z, convState: convState, convWeight: conv1d.weight,
++                    normWeight: norm.weight, keyHeads: numKHeads, valueHeads: numVHeads,
++                    keyHeadDim: headKDim, valueHeadDim: headVDim)
++            {
++                let nKeep = convKernelSize - 1
++                // Copy the tail rows so the cached convState does not pin the full prompt chunk.
++                let newConvState = mixedQKV.take(
++                    MLXArray(Int32(S - nKeep) ..< Int32(S)), axis: 1)
++                let (qNormed, kNormed, v) = qwen4ExpGatedDeltaNetPrework(
++                    qkv: mixedQKV, convState: convState, convWeight: conv1d.weight,
++                    keyHeads: numKHeads, valueHeads: numVHeads, keyHeadDim: headKDim,
++                    valueHeadDim: headVDim)
++                let (out, newRecState) = gatedDeltaUpdate(
++                    q: qNormed,
++                    k: kNormed,
++                    v: v,
++                    a: a,
++                    b: b,
++                    aLog: aLog,
++                    dtBias: dtBias,
++                    state: recState,
++                    mask: nil,
++                    useKernel: true)
++                let gated = qwen4ExpGatedDeltaNetNormGate(
++                    out, z: z.reshaped(1, S, valueDim), normWeight: norm.weight, eps: norm.eps,
++                    valueHeads: numVHeads, valueHeadDim: headVDim, sigmoidGate: false)
++                return (outProj(gated), newConvState, newRecState, nil)
++            }
++
+             if let mask {
+                 mixedQKV = MLX.where(mask[.ellipsis, .newAxis], mixedQKV, 0)
+             }
+diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+index 742b6ff..c08100c 100644
+--- a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
++++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+@@ -24,6 +24,70 @@ import Testing
+         #expect(mismatches == 0)
+     }
+ 
++    @Test func gatedDeltaNetPromptKernelsMatchUnfusedQwen35() throws {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        let json = """
++            {
++                "model_type": "qwen3_5_text",
++                "hidden_size": 256,
++                "num_hidden_layers": 2,
++                "intermediate_size": 256,
++                "num_attention_heads": 4,
++                "num_key_value_heads": 2,
++                "head_dim": 64,
++                "linear_num_key_heads": 16,
++                "linear_num_value_heads": 16,
++                "linear_key_head_dim": 128,
++                "linear_value_head_dim": 128,
++                "linear_conv_kernel_dim": 4,
++                "vocab_size": 64,
++                "full_attention_interval": 2
++            }
++            """
++        let llmConfig = try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8))
++        let vlmConfig = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8))
++
++        MLXRandom.seed(211)
++        let tokens = 24
++        let input = (MLXRandom.normal([1, tokens, 256]) * 0.2).asType(.bfloat16)
++
++        // LLM GatedDeltaNet: compare fused prompt path (mask == nil, S = 24 > 16) against
++        // general unfused path (forced by an all-true mask).
++        let llmLayer = Qwen35GatedDeltaNet(llmConfig)
++        llmLayer.update(parameters: llmLayer.parameters().mapValues { $0.asType(.bfloat16) })
++        llmLayer.train(false)
++        let zeroConv = llmLayer.zeroStates(batch: 1, dtype: .bfloat16).conv
++        let allTrueMask = MLXArray.ones([1, tokens], dtype: .bool)
++        eval(input, zeroConv, allTrueMask, llmLayer)
++
++        let llmFused = llmLayer.forward(input, convState: zeroConv, recState: nil, mask: nil)
++        let llmRef = llmLayer.forward(input, convState: zeroConv, recState: nil, mask: allTrueMask)
++        eval(llmFused.output, llmFused.convState, llmFused.recurrentState,
++             llmRef.output, llmRef.convState, llmRef.recurrentState)
++        #expect(allClose(llmFused.output, llmRef.output, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++        #expect(arrayEqual(llmFused.convState, llmRef.convState).item(Bool.self))
++        #expect(
++            allClose(llmFused.recurrentState, llmRef.recurrentState, rtol: 2e-2, atol: 2e-2)
++                .item(Bool.self))
++
++        // VLM GatedDeltaNet: same check.
++        let vlmLayer = Qwen35Language.GatedDeltaNet(vlmConfig)
++        vlmLayer.update(parameters: vlmLayer.parameters().mapValues { $0.asType(.bfloat16) })
++        vlmLayer.train(false)
++        eval(vlmLayer)
++
++        let vlmFused = vlmLayer.forward(input, convState: zeroConv, recState: nil, mask: nil)
++        let vlmRef = vlmLayer.forward(input, convState: zeroConv, recState: nil, mask: allTrueMask)
++        eval(vlmFused.output, vlmFused.convState, vlmFused.recurrentState,
++             vlmRef.output, vlmRef.convState, vlmRef.recurrentState)
++        #expect(allClose(vlmFused.output, vlmRef.output, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++        #expect(arrayEqual(vlmFused.convState, vlmRef.convState).item(Bool.self))
++        #expect(
++            allClose(vlmFused.recurrentState, vlmRef.recurrentState, rtol: 2e-2, atol: 2e-2)
++                .item(Bool.self))
++    }
++
+     @Test func fusedMLPAndAttentionProjectionsAreBitIdenticalAndInvalidate() throws {
+         MLXRandom.seed(223)
+         let input = (MLXRandom.normal([1, 5, 64]) * 0.3).asType(.bfloat16)
+@@ -182,6 +246,94 @@ import Testing
+         #expect(eagerCache[1]!.offset == compiledCache[1]!.offset)
+     }
+ 
++    /// Fused SiLU decode and wide-verify Gated DeltaNet kernel matches the unfused MLX path (with float32 `aLog`, bfloat16 `dtBias` and `normWeight`) for both 1-token decode and 8-token verify with stacked checkpoints.
++    @Test func fusedSiLUGatedDeltaNetDecodeAndVerifyMatchesUnfused() throws {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        let (keyHeads, valueHeads, dim, kernelSize) = (16, 32, 128, 4)
++        let channels = 2 * keyHeads * dim + valueHeads * dim
++        let dtype = DType.bfloat16
++        let epsStep = Double(dtype.finfo!.eps)
++
++        func isClose(_ actual: MLXArray, _ expected: MLXArray, steps: Double) -> Bool {
++            let a = actual.asType(.float32).reshaped(-1)
++            let e = expected.asType(.float32).reshaped(-1)
++            let bound = steps * epsStep * Double(abs(e).max().item(Float.self))
++            return allClose(a, e, rtol: 0, atol: bound).item(Bool.self)
++        }
++
++        for (tokens, split): (Int, Int?) in [(1, nil), (4, 1), (8, 1)] {
++            MLXRandom.seed(41)
++            let qkv = MLXRandom.normal([1, tokens, channels]).asType(dtype)
++            let z = MLXRandom.normal([1, tokens, valueHeads * dim]).asType(dtype)
++            let b = MLXRandom.normal([1, tokens, valueHeads]).asType(dtype)
++            let a = MLXRandom.normal([1, tokens, valueHeads]).asType(dtype)
++            let convState = MLXRandom.normal([1, kernelSize - 1, channels]).asType(dtype)
++            let convWeight = (MLXRandom.normal([channels, kernelSize, 1]) * 0.5).asType(dtype)
++            let aLog = (MLXRandom.normal([valueHeads]) * 0.5).asType(.float32)
++            let dtBias = (MLXRandom.normal([valueHeads]) * 0.5).asType(dtype)
++            let normWeight = (MLXRandom.normal([dim]) * 0.2 + 1).asType(dtype)
++            let state = MLXRandom.normal([1, valueHeads, dim, dim]) * 0.1
++
++            #expect(
++                qwen4ExpSupportsGatedDeltaNet(
++                    qkv: qkv, convState: convState, state: state, convWeight: convWeight,
++                    parameters: [z, b, a], floatParameters: [aLog, dtBias, normWeight],
++                    keyHeads: keyHeads, valueHeads: valueHeads, keyHeadDim: dim,
++                    valueHeadDim: dim, sigmoidGate: false))
++
++            let fused = qwen4ExpGatedDeltaNet(
++                qkv: qkv, z: z, b: b, a: a, convState: convState, convWeight: convWeight,
++                aLog: aLog, dtBias: dtBias, state: state, normWeight: normWeight,
++                keyHeads: keyHeads, valueHeads: valueHeads, keyHeadDim: dim, valueHeadDim: dim,
++                normEps: 1e-6, checkpointAfter: split, sigmoidGate: false)
++
++            let convInput = concatenated([convState, qkv], axis: 1)
++            let convOut = silu(conv1d(convInput, convWeight, groups: channels))
++            let parts = MLX.split(convOut, indices: [keyHeads * dim, 2 * keyHeads * dim], axis: -1)
++            let invScale = pow(Float(dim), -0.5)
++            let qkEps = 1e-6 * invScale * invScale
++            let q =
++                MLXArray(invScale * invScale).asType(dtype)
++                * MLXFast.rmsNorm(
++                    parts[0].reshaped(1, tokens, keyHeads, dim), weight: .mlxNone, eps: qkEps)
++            let k =
++                MLXArray(invScale).asType(dtype)
++                * MLXFast.rmsNorm(
++                    parts[1].reshaped(1, tokens, keyHeads, dim), weight: .mlxNone, eps: qkEps)
++            let v = parts[2].reshaped(1, tokens, valueHeads, dim)
++            let (out, expectedState) = gatedDeltaUpdate(
++                q: q, k: k, v: v, a: a, b: b, aLog: aLog, dtBias: dtBias, state: state)
++            let normed = MLXFast.rmsNorm(out, weight: normWeight, eps: 1e-6)
++            let expectedY =
++                (normed.asType(.float32)
++                * silu(z.reshaped(1, tokens, valueHeads, dim).asType(.float32)))
++                .asType(dtype).reshaped(1, tokens, valueHeads * dim)
++
++            #expect(isClose(fused.y, expectedY, steps: 2))
++            #expect(arrayEqual(fused.convState, convInput[0..., tokens...]).item(Bool.self))
++            #expect(isClose(fused.state, expectedState, steps: 1))
++
++            if let split {
++                let checkpoint = try #require(fused.checkpoint)
++                #expect(checkpoint.0.dim(0) == tokens - split)
++                #expect(checkpoint.1.dim(0) == tokens - split)
++                for kept in split ..< tokens {
++                    let (_, checkpointState) = gatedDeltaUpdate(
++                        q: q[0..., ..<kept], k: k[0..., ..<kept], v: v[0..., ..<kept],
++                        a: a[0..., ..<kept], b: b[0..., ..<kept], aLog: aLog, dtBias: dtBias,
++                        state: state)
++                    let row = kept - split
++                    #expect(
++                        arrayEqual(
++                            checkpoint.0[row ..< (row + 1)],
++                            convInput[0..., kept ..< (kept + kernelSize - 1)]
++                        ).item(Bool.self))
++                    #expect(isClose(checkpoint.1[row ..< (row + 1)], checkpointState, steps: 1))
++                }
++            }
++        }
++    }
++
+     /// Quantized KV caches (`kv_bits = 8`) run through compiled `decodeStep` and `verifyStep` on both `MLXVLM.Qwen35` and `MLXLLM.Qwen35` and match eager execution.
+     @Test func quantizedKVCacheCompiledDecodeAndVerifyMatchesEager() throws {
+         let json = """

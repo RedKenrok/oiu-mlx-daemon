@@ -1,0 +1,279 @@
+import Foundation
+import Testing
+
+@testable import OIUCommands
+@testable import OIUConfig
+@testable import OIUEngine
+@testable import OIUPrompt
+@testable import OIUProtocol
+@testable import OIUServer
+
+/// Management and discovery must work on a Mac with no model loaded.
+struct CommandTests {
+    /// Empty weight files prove that model discovery never tries to load the weights.
+    static func checkpoints() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        for name in ["Alpha.1", "Beta", "Ignored"] {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            if name == "Ignored" { continue }
+            for file in ["config.json", "tokenizer.json", "model.safetensors"] {
+                try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+            }
+        }
+        let source = """
+            # keep this comment
+            models_directory = "\(root.path)"
+            context_window = 8192 # global
+            [models."Alpha.1"]
+            model_id = "small"
+            context_window = 4096
+            """
+        try Data(source.utf8).write(to: root.appendingPathComponent("config.toml"))
+        return root
+    }
+
+    /// The HTTP model list must match offline discovery, including each served context limit.
+    @Test func listsCheckpointsWithoutLoading() throws {
+        let root = try Self.checkpoints()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configuration = try Configuration.load(arguments: [], directory: root)
+        let server = try Server(configuration: configuration, sockets: nil)
+        let rows = try #require(server.models["data"]?.array)
+        #expect(rows.compactMap { $0["id"]?.string } == ["small", "Beta"])
+        #expect(rows.compactMap { $0["max_model_len"]?.int } == [4096, 8192])
+        let forced = try Configuration.load(arguments: ["--context-window", "1024"], directory: root)
+        #expect(try ModelCatalog(forced).models.map(\.contextWindow) == [1024, 1024])
+        let single = try Configuration.load(arguments: ["--model", "/legacy"], directory: root)
+        #expect(try ModelCatalog(single).models.map(\.resolvedModelID) == ["legacy"])
+        let file = root.appendingPathComponent("config.toml")
+        let report = try Commands.report(["doctor", "--config", file.path])
+        #expect(report?["status"] as? String == "ok")
+    }
+
+    /// A failed multi-key edit must leave the entire file intact, including comments.
+    @Test func editsProfilesAtomically() throws {
+        let root = try Self.checkpoints()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("config.toml")
+        let before = try Data(contentsOf: file)
+        #expect(throws: ConfigurationError.self) {
+            try Settings.edit(
+                file: file, arguments: ["queue_size", "8", "models.Beta.model_id", "small"], unset: false)
+        }
+        #expect(try Data(contentsOf: file) == before)
+        try Settings.edit(
+            file: file,
+            arguments: [
+                "context_window", "2048", "models.Beta.enabled", "false", "models.Alpha.1.model_id", "tiny",
+            ], unset: false)
+        try Settings.edit(file: file, arguments: ["models.Alpha.1.context_window"], unset: true)
+        let text = try String(contentsOf: file, encoding: .utf8)
+        #expect(text.contains("# keep this comment"))
+        #expect(text.contains("context_window = 2048 # global"))
+        let settings = try Settings(explicit: file.path)
+        let models = try ModelCatalog(settings.configuration).models
+        #expect(models.map(\.resolvedModelID) == ["tiny"])
+        #expect(models.map(\.contextWindow) == [2048])
+        let result = try settings.report(key: "models.Beta.enabled", describe: false)
+        #expect(result.first?["value"] as? Bool == false)
+    }
+
+    /// launchd saves both a working directory and arguments that can mask file edits.
+    @Test func reportsSavedFlags() throws {
+        let root = try Self.checkpoints()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let settings = try Settings(
+            explicit: nil,
+            installed: [
+                "WorkingDirectory": root.path,
+                "ProgramArguments": ["oiu", "serve", "--config", "config.toml", "--context-window", "16384"],
+            ])
+        let result = try settings.report(key: "models.Alpha.1.context_window", describe: false)
+        #expect(result.first?["source"] as? String == "LaunchAgent")
+        #expect(result.first?["value"] as? Int == 16384)
+    }
+
+    /// Clearing caches respects the running daemon's lock and reports/clears prompts, recordings, and tokenizers.
+    @Test func clearsOnlyIdlePromptCaches() throws {
+        let root = try Self.checkpoints()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("prompts/0123456789abcdef")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(count: 98).write(to: folder.appendingPathComponent("segment"))
+        let recording = root.appendingPathComponent("requests")
+        try FileManager.default.createDirectory(at: recording, withIntermediateDirectories: true)
+        let recordedFile = recording.appendingPathComponent("001.json")
+        try Data(count: 42).write(to: recordedFile)
+        let tokenizers = root.appendingPathComponent("tokenizers")
+        try FileManager.default.createDirectory(at: tokenizers, withIntermediateDirectories: true)
+        let tokenizerFile = tokenizers.appendingPathComponent("derived.json")
+        try Data(count: 30).write(to: tokenizerFile)
+        var configuration = Configuration()
+        configuration.cacheDirectory = root.path
+        let listed = try Commands.cache(configuration, clear: false)
+        #expect(listed["bytes"] as? Int == 170)
+        #expect(listed["prompts_bytes"] as? Int == 98)
+        #expect(listed["requests_bytes"] as? Int == 42)
+        #expect(listed["requests_count"] as? Int == 1)
+        #expect(listed["tokenizers_bytes"] as? Int == 30)
+        do {
+            let lock = try CacheLock(directory: root.path)
+            _ = withExtendedLifetime(lock) {
+                #expect(throws: ConfigurationError.self) { try Commands.cache(configuration, clear: true) }
+            }
+        }
+        let cleared = try Commands.cache(configuration, clear: true)
+        #expect(cleared["cleared_bytes"] as? Int == 170)
+        #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(!FileManager.default.fileExists(atPath: recordedFile.path))
+        #expect(!FileManager.default.fileExists(atPath: tokenizerFile.path))
+    }
+}
+
+/// Model discovery, names, context limits and temperatures, without loading weights.
+struct ModelDefaultsTests {
+    /// Writes a fake checkpoint whose config.json and generation_config.json the catalog reads.
+    static func checkpoint(_ root: URL, _ name: String, limit: Int? = nil, temperature: Double? = nil) throws {
+        let folder = root.appendingPathComponent(name)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let config: [String: Any] = limit.map { ["text_config": ["max_position_embeddings": $0]] } ?? [:]
+        try JSONSerialization.data(withJSONObject: config).write(to: folder.appendingPathComponent("config.json"))
+        for file in ["tokenizer.json", "model.safetensors"] {
+            try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+        }
+        if let temperature {
+            try JSONSerialization.data(withJSONObject: ["temperature": temperature]).write(
+                to: folder.appendingPathComponent("generation_config.json"))
+        }
+    }
+
+    /// A temporary directory that each test removes again.
+    static func directory() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        return root
+    }
+
+    /// Writes the TOML file and loads it with optional flags.
+    static func load(_ root: URL, _ toml: String, flags: [String] = []) throws -> Configuration {
+        let file = root.appendingPathComponent("config.toml")
+        try Data(toml.utf8).write(to: file)
+        return try Configuration.load(arguments: ["--config", file.path] + flags)
+    }
+
+    /// Without settings, discovery uses ~/Models, and an empty result names the path and the fix.
+    @Test func defaultsToModelsDirectory() throws {
+        let configuration = try Configuration.resolve(values: [:], flags: [:])
+        #expect(configuration.modelsDirectory == Configuration.expand("~/Models"))
+        let missing = "/nonexistent/\(UUID().uuidString)"
+        let error = #expect(throws: ConfigurationError.self) {
+            try ModelCatalog(Configuration.resolve(values: ["models_directory": missing], flags: [:]))
+        }
+        #expect(error?.message.contains(missing) == true)
+        #expect(error?.message.contains("oiu settings set models_directory") == true)
+        #expect(throws: ConfigurationError.self) {
+            try Configuration.resolve(values: ["model_id": "alias"], flags: [:])
+        }
+    }
+
+    /// The folder name is listed, its old lowercase spelling still routes, and an alias replaces the listed name.
+    @Test func acceptsFolderNamesAndAliases() throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.checkpoint(root, "Qwen-Small")
+        try Self.checkpoint(root, "Qwen-Large")
+        let catalog = try ModelCatalog(
+            Self.load(root, "models_directory = \"\(root.path)\"\n[models.\"Qwen-Large\"]\nmodel_id = \"large\""))
+        #expect(catalog.models.map(\.resolvedModelID) == ["large", "Qwen-Small"])
+        #expect(catalog.model(named: "Qwen-Small")?.folderName == "Qwen-Small")
+        #expect(catalog.model(named: "qwen-small")?.folderName == "Qwen-Small")
+        #expect(catalog.model(named: "large")?.folderName == "Qwen-Large")
+        #expect(catalog.model(named: "Qwen-Large")?.folderName == "Qwen-Large")
+        #expect(catalog.model(named: "QWEN-SMALL") == nil)
+        let single = try ModelCatalog(Self.load(root, "model = \"\(root.path)/Qwen-Small\"\nmodel_id = \"small\""))
+        #expect(single.models.map(\.acceptedNames) == [["small", "Qwen-Small", "qwen-small"]])
+        let ambiguous = "models_directory = \"\(root.path)\"\n[models.\"Qwen-Large\"]\nmodel_id = \"qwen-small\""
+        #expect(throws: ConfigurationError.self) { try ModelCatalog(Self.load(root, ambiguous)) }
+    }
+
+    /// The global value, then the profile, then a flag, and never above the checkpoint's own limit.
+    @Test func layersAndCapsContextWindows() throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.checkpoint(root, "Capped", limit: 4096)
+        try Self.checkpoint(root, "Open")
+        try Self.checkpoint(root, "Tuned", limit: 262_144)
+        let toml = """
+            models_directory = "\(root.path)"
+            context_window = 8192
+            [models."Tuned"]
+            context_window = 16384
+            """
+        let file = try ModelCatalog(Self.load(root, toml)).models
+        #expect(file.map(\.contextWindow) == [4096, 8192, 16384])
+        #expect(file.map { $0.sources["context_window"] } == ["checkpoint", "file", "profile"])
+        let flagged = try ModelCatalog(Self.load(root, toml, flags: ["--context-window", "2048"])).models
+        #expect(flagged.map(\.contextWindow) == [2048, 2048, 2048])
+        #expect(Set(flagged.map { $0.sources["context_window"] }) == ["flag"])
+        let defaults = try ModelCatalog(Self.load(root, "models_directory = \"\(root.path)\"")).models
+        let fallback = Configuration().contextWindow
+        #expect(defaults.map(\.contextWindow) == [4096, fallback, fallback])
+    }
+
+    /// Request zero wins over every default, and each checkpoint keeps its own default after a switch.
+    @Test func resolvesTemperatures() throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.checkpoint(root, "Declared", temperature: 1.0)
+        try Self.checkpoint(root, "Plain")
+        try Self.checkpoint(root, "Profiled", temperature: 1.0)
+        let toml = """
+            models_directory = "\(root.path)"
+            [models."Profiled"]
+            temperature = 0.2
+            """
+        let models = try ModelCatalog(Self.load(root, toml)).models
+        #expect(models.map(\.temperature) == [nil, nil, 0.2])
+        #expect(models.map { $0.sources["temperature"] } == ["generation_config.json", "default", "profile"])
+        let sampling = models.map {
+            SamplingDefaults(modelDirectory: URL(fileURLWithPath: $0.model), temperature: $0.temperature)
+        }
+        let unset = try ChatRequest.parse(Data(#"{"model":"m","messages":[{"role":"user","content":"hi"}]}"#.utf8))
+        var greedy = unset
+        greedy.temperature = 0
+        // Alternate the models as a directory daemon does between requests.
+        for defaults in sampling + sampling.reversed() {
+            #expect(defaults.temperature(for: greedy) == 0)
+        }
+        #expect(sampling.map { $0.temperature(for: unset) } == [1.0, 0.7, 0.2])
+        let global = try ModelCatalog(Self.load(root, "temperature = 0.5\n" + toml)).models
+        #expect(global.map(\.temperature) == [0.5, 0.5, 0.2])
+        let flagged = try ModelCatalog(Self.load(root, "temperature = 0.5\n" + toml, flags: ["--temperature", "0"]))
+        #expect(flagged.models.map(\.temperature) == [0, 0, 0])
+        #expect(throws: ConfigurationError.self) { try Self.load(root, "temperature = -1\n" + toml) }
+    }
+
+    /// `oiu settings get` reports the effective value of every checkpoint with its source.
+    @Test func reportsEffectiveValues() throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.checkpoint(root, "Capped", limit: 4096, temperature: 1.0)
+        let file = root.appendingPathComponent("config.toml")
+        try Data("models_directory = \"\(root.path)\"\ncontext_window = 8192\n".utf8).write(to: file)
+        let settings = try Settings(explicit: file.path)
+        let context = try settings.report(key: "models.Capped.context_window", describe: false)
+        #expect(context.first?["value"] as? Int == 4096)
+        #expect(context.first?["source"] as? String == "checkpoint limit in config.json")
+        let temperature = try settings.report(key: "models.Capped.temperature", describe: false)
+        #expect(temperature.first?["value"] as? Double == 1.0)
+        #expect(temperature.first?["source"] as? String == "generation_config.json")
+        let name = try settings.report(key: "models.Capped.model_id", describe: false)
+        #expect(name.first?["value"] as? String == "Capped")
+        #expect(name.first?["source"] as? String == "folder name")
+        try Settings.edit(file: file, arguments: ["models.Capped.temperature", "0"], unset: false)
+        let edited = try Settings(explicit: file.path).report(key: "models.Capped.temperature", describe: false)
+        #expect(edited.first?["value"] as? Double == 0)
+        #expect((edited.first?["source"] as? String)?.hasSuffix("[models.\"Capped\"]") == true)
+    }
+}

@@ -1,0 +1,67 @@
+diff --git a/mlx/array.cpp b/mlx/array.cpp
+index cf49a0fe5..89b0971ea 100644
+--- a/mlx/array.cpp
++++ b/mlx/array.cpp
+@@ -1,6 +1,10 @@
+ // Copyright © 2023-2024 Apple Inc.
++#include <algorithm>
+ #include <functional>
+ #include <unordered_map>
++#include <vector>
++
++#include <sys/mman.h>
+ 
+ #include "mlx/array.h"
+ #include "mlx/ops.h"
+@@ -111,6 +115,26 @@ array::array(allocator::Data data, Shape shape, Dtype dtype)
+   set_data(std::move(data));
+ }
+ 
++void* array::zeros_after_failure(size_t bytes) {
++  // One read-only anonymous mapping for the whole process. It only reserves
++  // address space: a page costs memory once something reads it, and it reads
++  // as zeros. Nothing is allocated at the moment memory has run out, the
++  // pointer never moves, and every thread can share it. A write into it
++  // faults at once instead of corrupting memory that something else uses.
++  //
++  // The pointer is the middle of the mapping, because a view with a negative
++  // stride or offset reads before its start. 1 TB on each side covers any
++  // array a Mac can hold. A larger request gets a null pointer, which is what
++  // plain MLX gives for an array without a buffer.
++  static constexpr size_t half = size_t(1) << 40;
++  static char* middle = [] {
++    void* region = mmap(
++        nullptr, 2 * half, PROT_READ, MAP_ANON | MAP_PRIVATE, -1, 0);
++    return region == MAP_FAILED ? nullptr : static_cast<char*>(region) + half;
++  }();
++  return bytes <= half ? middle : nullptr;
++}
++
+ void array::detach() {
+   array_desc_->primitive = nullptr;
+   for (auto& s : array_desc_->siblings) {
+diff --git a/mlx/array.h b/mlx/array.h
+index 59ab94194..57c7eb950 100644
+--- a/mlx/array.h
++++ b/mlx/array.h
+@@ -358,8 +358,20 @@ class MLX_API array {
+   // the underlying buffer is not accessible on the CPU. When accessing the
+   // data for GPU kernels, be sure to use the correct method / function for the
+   // given backend to access the GPU pointer.
++  // Read-only zeros, at least `bytes` bytes before and after the pointer, for
++  // readers of an array that an error left without a buffer. Null when
++  // `bytes` is too large or the zeros could not be mapped.
++  static void* zeros_after_failure(size_t bytes);
++
+   template <typename T>
+   T* data() {
++    // An error while evaluating can leave this array without a buffer, for
++    // example when Metal runs out of memory. With an error handler installed,
++    // the caller then goes on and reads it. Zeros let the caller notice the
++    // error and stop, where a null pointer would end the process.
++    if (!array_desc_->data || !array_desc_->data->buffer().ptr()) {
++      return reinterpret_cast<T*>(zeros_after_failure(nbytes()));
++    }
+     return reinterpret_cast<T*>(
+         (static_cast<char*>(buffer().raw_ptr()) + array_desc_->offset));
+   }

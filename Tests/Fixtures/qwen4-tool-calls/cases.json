@@ -1,0 +1,207 @@
+{
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "edit",
+        "description": "Edit a file",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string"
+            },
+            "line": {
+              "type": "integer"
+            },
+            "ratio": {
+              "type": "number"
+            },
+            "force": {
+              "type": "boolean"
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "options": {
+              "type": "object"
+            },
+            "mode": {
+              "enum": [
+                "a",
+                "b"
+              ]
+            },
+            "note": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "count": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "extra": {}
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "run",
+        "description": "Run a command",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "command"
+          ]
+        }
+      }
+    }
+  ],
+  "cases": [
+    {
+      "name": "plain",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "string that looks like JSON",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\n123\n</parameter>\n<parameter=note>\ntrue\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "string that is a JSON object",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\n{\"a\": 1}\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "integer",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=line>\n42\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "integer written as float",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=line>\n42.0\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "integer that is text",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=line>\nforty\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "number",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=ratio>\n0.5\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "number as integer",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=ratio>\n3\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "boolean",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=force>\ntrue\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "boolean in Python case",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=force>\nTrue\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "array",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=items>\n[\"x\", \"y\"]\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "array that is text",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=items>\nx, y\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "object",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=options>\n{\"deep\": {\"k\": [1, 2]}}\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "enum",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=mode>\nb\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "anyOf string or null, given null",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=note>\nnull\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "type list integer or null",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=count>\n7\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "untyped number",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=extra>\n12\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "untyped text",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=extra>\nhello world\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "parameter not in schema",
+      "text": "<tool_call>\n<function=edit>\n<parameter=path>\na\n</parameter>\n<parameter=unknown>\n5\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "multi-line string with blank edges",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\n\nline one\n  line two\n\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "string with a parameter close inside",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\necho \"</parameter>\"\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "string with a call open inside",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\necho \"<tool_call>\"\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "string with a call close inside",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\necho \"</tool_call>\"\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "string with a function open inside",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\necho \"<function=x>\"\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "file with a whole call inside",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\ncat > a.txt <<EOF\n<tool_call>\n<function=run>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\nEOF\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "two calls",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\na\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=run>\n<parameter=command>\nb\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "text before the call",
+      "text": "Let me look.\n\n<tool_call>\n<function=run>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "no parameters",
+      "text": "<tool_call>\n<function=run>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "unicode",
+      "text": "<tool_call>\n<function=run>\n<parameter=command>\necho \"héllo → wörld 😊\"\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "tool not declared",
+      "text": "<tool_call>\n<function=delete>\n<parameter=path>\na\n</parameter>\n</function>\n</tool_call>"
+    },
+    {
+      "name": "crlf",
+      "text": "<tool_call>\r\n<function=run>\r\n<parameter=command>\r\nls\r\n</parameter>\r\n</function>\r\n</tool_call>"
+    }
+  ]
+}

@@ -1,0 +1,387 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35MTP.swift b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+index 9f56c73..0a6199c 100644
+--- a/Libraries/MLXLLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+@@ -77,6 +77,7 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+     private let checkpointPolicy: Qwen35CheckpointPolicy
+     private let mtpFile: String?
+     private let mtpQuantization: BaseConfiguration.Quantization?
++    private let draftHeadCache = Qwen35MTPShared.DraftHeadCache()
+ 
+     @ModuleInfo(key: "mtp") var mtp: Qwen35MTPPredictor
+ 
+@@ -165,6 +166,8 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             promptTokens: promptTokens,
+             targetHidden: targetHidden,
+             firstBonus: firstBonus,
+@@ -206,6 +209,8 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             suffixTokens: suffixTokens,
+             suffixTargetHidden: suffixTargetHidden,
+             targetBoundaryHidden: targetBoundaryHidden,
+@@ -257,6 +262,8 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             lastToken: lastToken,
+             lastHidden: lastHidden,
+             queryOffset: queryOffset,
+@@ -284,6 +291,8 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             targetHidden: targetHidden,
+             draftTokens: draftTokens,
+             acceptedCount: acceptedCount,
+diff --git a/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift b/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
+index db4cbf7..3409abe 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
+@@ -54,6 +54,109 @@ package enum Qwen35MTPShared {
+         return prepared
+     }
+ 
++    /// Caches storage-sharing common and special slices of the target's quantized output head so MTP drafting reads 65,536 common tokens plus special tokens instead of the full 248,320-row vocabulary.
++    package final class DraftHeadCache: @unchecked Sendable {
++        private struct Entry {
++            let source: MLXArray
++            let common: QuantizedLinear
++            let special: QuantizedLinear
++            let skipped: Int
++        }
++
++        private static let commonTokenCount = 65_536
++        private let lock = NSLock()
++        private var cached: Entry?
++
++        /// Creates an empty draft-head cache.
++        package init() {}
++
++        /// Samples one draft token from `hidden` using sliced common and special rows when available, falling back to full-vocabulary `sampleMTPSeed` otherwise.
++        package func sample(
++            hidden: MLXArray,
++            targetEmbedTokens: Embedding,
++            lmHead: Linear?,
++            vocabularySize: Int,
++            specialTokenStart: Int?,
++            sampler: any LogitSampler
++        ) -> MLXArray {
++            guard
++                let head = resolve(
++                    targetEmbedTokens: targetEmbedTokens, lmHead: lmHead,
++                    vocabularySize: vocabularySize, specialTokenStart: specialTokenStart)
++            else {
++                return sampleMTPSeed(
++                    hidden: hidden, targetEmbedTokens: targetEmbedTokens,
++                    lmHead: lmHead, sampler: sampler)
++            }
++            let common = head.common(hidden)
++            let special = head.special(hidden)
++            let skipped = MLXArray.full(
++                Array(common.shape.dropLast()) + [head.skipped],
++                values: MLXArray(-Float.infinity),
++                dtype: common.dtype)
++            let logits = concatenated([common, skipped, special], axis: -1)
++            return normalizedMTPColumn(sampler.sample(logits: logits[0..., -1, 0...]))
++        }
++
++        private func resolve(
++            targetEmbedTokens: Embedding,
++            lmHead: Linear?,
++            vocabularySize: Int,
++            specialTokenStart: Int?
++        ) -> Entry? {
++            let first = Self.commonTokenCount
++            let special = specialTokenStart ?? (vocabularySize == 248_320 ? 248_044 : vocabularySize)
++            guard first < special, special < vocabularySize else { return nil }
++
++            let weight: MLXArray
++            let scales: MLXArray
++            let biases: MLXArray?
++            let groupSize: Int
++            let bits: Int
++            let mode: QuantizationMode
++            if let quantizedHead = lmHead as? QuantizedLinear,
++                type(of: quantizedHead) == QuantizedLinear.self,
++                quantizedHead.bias == nil
++            {
++                weight = quantizedHead.weight
++                scales = quantizedHead.scales
++                biases = quantizedHead.biases
++                groupSize = quantizedHead.groupSize
++                bits = quantizedHead.bits
++                mode = quantizedHead.mode
++            } else if lmHead == nil,
++                let quantizedEmbed = targetEmbedTokens as? QuantizedEmbedding,
++                type(of: quantizedEmbed) == QuantizedEmbedding.self
++            {
++                weight = quantizedEmbed.weight
++                scales = quantizedEmbed.scales
++                biases = quantizedEmbed.biases
++                groupSize = quantizedEmbed.groupSize
++                bits = quantizedEmbed.bits
++                mode = quantizedEmbed.mode
++            } else {
++                return nil
++            }
++            guard weight.dim(0) >= vocabularySize else { return nil }
++
++            return lock.withLock {
++                if let cached, cached.source === weight { return cached }
++                func sliceRows(_ range: Range<Int>) -> QuantizedLinear {
++                    QuantizedLinear(
++                        weight: weight[range], scales: scales[range],
++                        biases: biases?[range], groupSize: groupSize, bits: bits, mode: mode)
++                }
++                let entry = Entry(
++                    source: weight,
++                    common: sliceRows(0 ..< first),
++                    special: sliceRows(special ..< vocabularySize),
++                    skipped: special - first)
++                cached = entry
++                return entry
++            }
++        }
++    }
++
+     /// Prefills the drafter cache over the shifted prompt and first bonus token in 512-token
+     /// chunks, using `asyncEval` between chunks to avoid stalling the GPU pipeline.
+     package static func prepareDrafterState(
+@@ -61,6 +164,9 @@ package enum Qwen35MTPShared {
+         targetEmbedTokens: Embedding,
+         inputEmbedding: Embedding,
+         lmHead: Linear?,
++        vocabularySize: Int = 0,
++        specialTokenStart: Int? = nil,
++        draftHeadCache: DraftHeadCache? = nil,
+         promptTokens: MLXArray,
+         targetHidden: MLXArray,
+         firstBonus: MLXArray,
+@@ -90,9 +196,14 @@ package enum Qwen35MTPShared {
+         }
+         state.nextPosition = total
+         state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead, sampler: sampler)
++        state.seedToken =
++            draftHeadCache?.sample(
++                hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++                lmHead: lmHead, vocabularySize: vocabularySize,
++                specialTokenStart: specialTokenStart, sampler: sampler)
++            ?? sampleMTPSeed(
++                hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++                lmHead: lmHead, sampler: sampler)
+         state.proposalAppended = 0
+         state.chainedAppended = 0
+     }
+@@ -104,6 +215,9 @@ package enum Qwen35MTPShared {
+         targetEmbedTokens: Embedding,
+         inputEmbedding: Embedding,
+         lmHead: Linear?,
++        vocabularySize: Int = 0,
++        specialTokenStart: Int? = nil,
++        draftHeadCache: DraftHeadCache? = nil,
+         suffixTokens: MLXArray,
+         suffixTargetHidden: MLXArray,
+         targetBoundaryHidden: MLXArray,
+@@ -139,9 +253,14 @@ package enum Qwen35MTPShared {
+         }
+         state.nextPosition += total
+         state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead, sampler: sampler)
++        state.seedToken =
++            draftHeadCache?.sample(
++                hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++                lmHead: lmHead, vocabularySize: vocabularySize,
++                specialTokenStart: specialTokenStart, sampler: sampler)
++            ?? sampleMTPSeed(
++                hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++                lmHead: lmHead, sampler: sampler)
+         state.proposalAppended = 0
+         state.chainedAppended = 0
+         return state.cache.allSatisfy { $0.offset == state.nextPosition }
+@@ -153,6 +272,9 @@ package enum Qwen35MTPShared {
+         targetEmbedTokens: Embedding,
+         inputEmbedding: Embedding,
+         lmHead: Linear?,
++        vocabularySize: Int = 0,
++        specialTokenStart: Int? = nil,
++        draftHeadCache: DraftHeadCache? = nil,
+         lastToken: MLXArray,
+         lastHidden: MLXArray,
+         queryOffset: Int,
+@@ -161,6 +283,15 @@ package enum Qwen35MTPShared {
+         sampler: any LogitSampler,
+         predict: (MLXArray, MLXArray, [KVCache], Int) -> MLXArray
+     ) -> MLXArray {
++        func sampleToken(_ hidden: MLXArray) -> MLXArray {
++            draftHeadCache?.sample(
++                hidden: hidden, targetEmbedTokens: targetEmbedTokens, lmHead: lmHead,
++                vocabularySize: vocabularySize, specialTokenStart: specialTokenStart,
++                sampler: sampler)
++                ?? sampleMTPSeed(
++                    hidden: hidden, targetEmbedTokens: targetEmbedTokens,
++                    lmHead: lmHead, sampler: sampler)
++        }
+         let count = Swift.max(blockSize - 1, 1)
+         var tokens = [MLXArray]()
+         var hidden: MLXArray?
+@@ -178,10 +309,7 @@ package enum Qwen35MTPShared {
+             state.proposalAppended = 1
+             state.nextPosition = offset + 1
+             let nextHidden = mtpHidden[0..., (-1)..., 0...]
+-            tokens.append(
+-                sampleMTPSeed(
+-                    hidden: nextHidden, targetEmbedTokens: targetEmbedTokens,
+-                    lmHead: lmHead, sampler: sampler))
++            tokens.append(sampleToken(nextHidden))
+             hidden = nextHidden
+         }
+         state.seedToken = nil
+@@ -197,10 +325,7 @@ package enum Qwen35MTPShared {
+             state.chainedAppended += 1
+             state.nextPosition += 1
+             let nextHidden = mtpHidden[0..., (-1)..., 0...]
+-            tokens.append(
+-                sampleMTPSeed(
+-                    hidden: nextHidden, targetEmbedTokens: targetEmbedTokens,
+-                    lmHead: lmHead, sampler: sampler))
++            tokens.append(sampleToken(nextHidden))
+             hidden = nextHidden
+         }
+         return tokens.count == 1 ? tokens[0] : concatenated(tokens, axis: 1)
+@@ -212,6 +337,9 @@ package enum Qwen35MTPShared {
+         targetEmbedTokens: Embedding,
+         inputEmbedding: Embedding,
+         lmHead: Linear?,
++        vocabularySize: Int = 0,
++        specialTokenStart: Int? = nil,
++        draftHeadCache: DraftHeadCache? = nil,
+         targetHidden: MLXArray,
+         draftTokens: MLXArray,
+         acceptedCount: Int,
+@@ -251,9 +379,14 @@ package enum Qwen35MTPShared {
+             state.nextPosition)
+         state.nextPosition += committedTokens.dim(1)
+         state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead, sampler: sampler)
++        state.seedToken =
++            draftHeadCache?.sample(
++                hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++                lmHead: lmHead, vocabularySize: vocabularySize,
++                specialTokenStart: specialTokenStart, sampler: sampler)
++            ?? sampleMTPSeed(
++                hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++                lmHead: lmHead, sampler: sampler)
+         state.proposalAppended = 0
+     }
+ }
+diff --git a/Libraries/MLXVLM/Models/Qwen35MTP.swift b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+index 8a9b2ba..f5b3b5d 100644
+--- a/Libraries/MLXVLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+@@ -96,6 +96,7 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+     private let checkpointPolicy: Qwen35CheckpointPolicy
+     private let mtpFile: String?
+     private let mtpQuantization: BaseConfiguration.Quantization?
++    private let draftHeadCache = Qwen35MTPShared.DraftHeadCache()
+ 
+     @ModuleInfo(key: "mtp") var mtp: Qwen35VLMNextNPredictor
+ 
+@@ -182,6 +183,8 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: target.languageModel.lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             promptTokens: promptTokens,
+             targetHidden: targetHidden,
+             firstBonus: firstBonus,
+@@ -226,6 +229,8 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: target.languageModel.lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             suffixTokens: suffixTokens,
+             suffixTargetHidden: suffixTargetHidden,
+             targetBoundaryHidden: targetBoundaryHidden,
+@@ -284,6 +289,8 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: target.languageModel.lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             lastToken: lastToken,
+             lastHidden: lastHidden,
+             queryOffset: queryOffset,
+@@ -316,6 +323,8 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+             targetEmbedTokens: targetEmbedTokens,
+             inputEmbedding: inputEmbedding,
+             lmHead: target.languageModel.lmHead,
++            vocabularySize: configuration.vocabularySize,
++            draftHeadCache: draftHeadCache,
+             targetHidden: targetHidden,
+             draftTokens: draftTokens,
+             acceptedCount: acceptedCount,
+diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+index c08100c..201c16a 100644
+--- a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
++++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+@@ -444,4 +444,38 @@ import Testing
+         let maxDiff = abs(out3D - out1D).max().item(Float.self)
+         #expect(maxDiff < 1e-4)
+     }
++
++    /// `Qwen35MTPShared.DraftHeadCache` samples the same argmax token as full-vocabulary projection when the top token lies in the common or special token ranges, for both untied `QuantizedLinear` and tied `QuantizedEmbedding` heads.
++    @Test func draftHeadCacheMatchesQuantizedHeadOnCommonAndSpecialRanges() throws {
++        let vocabSize = 70_000
++        let specialStart = 69_900
++        let hiddenSize = 64
++        MLXRandom.seed(613)
++        let denseHead = Linear(hiddenSize, vocabSize, bias: false)
++        // Bias one common row (42) and one special row (69_950) cleanly above the rest.
++        let weights = (MLXRandom.normal([vocabSize, hiddenSize]) * 0.05).asType(.bfloat16)
++        denseHead.update(parameters: ModuleParameters.unflattened(["weight": weights]))
++        let quantizedHead = QuantizedLinear(denseHead, groupSize: 32, bits: 4)
++        let quantizedEmbed = QuantizedEmbedding(
++            weight: quantizedHead.weight, scales: quantizedHead.scales,
++            biases: quantizedHead.biases, groupSize: 32, bits: 4, mode: .affine)
++        eval(quantizedHead, quantizedEmbed)
++
++        let cache = Qwen35MTPShared.DraftHeadCache()
++        let sampler = ArgMaxSampler()
++        // Use the dequantized weight row of a common token and a special token as queries so
++        // their dot products dominate.
++        for targetRow in [42, 69_950] {
++            let hidden = weights[targetRow ..< (targetRow + 1)].reshaped(1, 1, hiddenSize)
++            let untied = cache.sample(
++                hidden: hidden, targetEmbedTokens: quantizedEmbed, lmHead: quantizedHead,
++                vocabularySize: vocabSize, specialTokenStart: specialStart, sampler: sampler)
++            let tied = cache.sample(
++                hidden: hidden, targetEmbedTokens: quantizedEmbed, lmHead: nil,
++                vocabularySize: vocabSize, specialTokenStart: specialStart, sampler: sampler)
++            eval(untied, tied)
++            #expect(untied.item(Int.self) == targetRow)
++            #expect(tied.item(Int.self) == targetRow)
++        }
++    }
+ }

@@ -1,0 +1,157 @@
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index 812a9db..b714fe9 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -2108,6 +2108,19 @@ public class MambaCache: ArraysCache {
+ 
+     private var speculativeCheckpoint: SpeculativeCheckpoint?
+ 
++    /// The slots after several tokens of one verify step, each stacked on the batch axis: row
++    /// `i` holds the state after `firstKept + i` tokens of a step of `stepTokens` tokens.
++    private struct SpeculativeCheckpoints {
++        var stacked: [MLXArray]
++        var firstKept: Int
++        var stepTokens: Int
++        var offset: Int
++        var leftPadding: MLXArray?
++        var lengths: MLXArray?
++    }
++
++    private var speculativeCheckpoints: SpeculativeCheckpoints?
++
+     public init(leftPadding: [Int]? = nil) {
+         super.init(size: 2, leftPadding: leftPadding)
+     }
+@@ -2130,6 +2143,7 @@ public class MambaCache: ArraysCache {
+     /// Save every slot at the last unconditionally committed token inside a
+     /// speculative verification pass.
+     package func saveSpeculativeCheckpoint(states: [MLXArray], advancedBy tokenCount: Int) {
++        speculativeCheckpoints = nil
+         speculativeCheckpoint = SpeculativeCheckpoint(
+             state: states,
+             offset: offset,
+@@ -2137,13 +2151,58 @@ public class MambaCache: ArraysCache {
+             lengths: lengths.map { $0 - tokenCount })
+     }
+ 
++    /// Save every slot after each of the tokens `firstKept ..< stepTokens` of a verify step of
++    /// `stepTokens` tokens, before the cache advances over the step. Each array of `stacked`
++    /// holds one slot of every checkpoint, one per row of its first axis. A batch of one only.
++    package func saveSpeculativeCheckpoints(
++        stacked: [MLXArray], firstKept: Int, stepTokens: Int
++    ) {
++        speculativeCheckpoint = nil
++        speculativeCheckpoints = SpeculativeCheckpoints(
++            stacked: stacked, firstKept: firstKept, stepTokens: stepTokens, offset: offset,
++            leftPadding: leftPadding.map { $0 - firstKept }, lengths: lengths.map { $0 - firstKept })
++    }
++
+     package var hasSpeculativeCheckpoint: Bool {
+-        speculativeCheckpoint != nil
++        speculativeCheckpoint != nil || speculativeCheckpoints != nil
++    }
++
++    /// Whether a checkpoint keeps the step without its last `tokens` tokens.
++    package func canRewindSpeculativeStep(by tokens: Int) -> Bool {
++        if let checkpoints = speculativeCheckpoints {
++            let kept = checkpoints.stepTokens - tokens
++            return kept >= checkpoints.firstKept && kept < checkpoints.stepTokens
++        }
++        return tokens == 1 && speculativeCheckpoint != nil
+     }
+ 
+     @discardableResult
+     package func restoreSpeculativeCheckpoint() -> Bool {
+-        guard let checkpoint = speculativeCheckpoint else { return false }
++        restoreSpeculativeCheckpoint(rewinding: 1)
++    }
++
++    /// Restore the state of the last verify step without its last `tokens` tokens.
++    @discardableResult
++    package func restoreSpeculativeCheckpoint(rewinding tokens: Int) -> Bool {
++        if let checkpoints = speculativeCheckpoints {
++            guard canRewindSpeculativeStep(by: tokens) else { return false }
++            let row = checkpoints.stepTokens - tokens - checkpoints.firstKept
++            // A copy: a slice would keep every checkpoint of the step alive in the cache. One row
++            // is already contiguous, so contiguous() would keep the view. take() copies.
++            cache = checkpoints.stacked.map { $0.take(MLXArray([Int32(row)]), axis: 0) }
++            offset = checkpoints.offset + row
++            leftPadding = checkpoints.leftPadding.map { $0 - row }
++            lengths = checkpoints.lengths.map { $0 - row }
++            // The earlier checkpoints still describe this shorter step, so the end of a
++            // generation can rewind it further.
++            if row > 0 {
++                speculativeCheckpoints?.stepTokens = checkpoints.firstKept + row
++            } else {
++                speculativeCheckpoints = nil
++            }
++            return true
++        }
++        guard tokens == 1, let checkpoint = speculativeCheckpoint else { return false }
+         cache = checkpoint.state
+         offset = checkpoint.offset
+         leftPadding = checkpoint.leftPadding
+@@ -2154,6 +2213,7 @@ public class MambaCache: ArraysCache {
+ 
+     package func discardSpeculativeCheckpoint() {
+         speculativeCheckpoint = nil
++        speculativeCheckpoints = nil
+     }
+ 
+     public override func copy() -> any KVCache {
+@@ -3233,11 +3293,10 @@ package func rewindSpeculativePromptCache(
+                 return entry.maxTrimCount >= numTokens
+                     && canRewindConvolutionCache(entry, positions: numTokens)
+             }
+-            // A recurrent checkpoint records one atomic verify step. Models
+-            // that support wider rollback use bounded trimmable recurrent
++            // A recurrent checkpoint records one atomic verify step, or every position of it.
++            // Models that support wider rollback otherwise use bounded trimmable recurrent
+             // caches (for example LFM's RewindableConvolutionCache).
+-            return numTokens == 1
+-                && (entry as? MambaCache)?.hasSpeculativeCheckpoint == true
++            return (entry as? MambaCache)?.canRewindSpeculativeStep(by: numTokens) == true
+         })
+     else { return 0 }
+ 
+@@ -3247,7 +3306,8 @@ package func rewindSpeculativePromptCache(
+                 preconditionFailure("Speculative cache validation and rewind diverged")
+             }
+         } else {
+-            guard (entry as? MambaCache)?.restoreSpeculativeCheckpoint() == true else {
++            guard (entry as? MambaCache)?.restoreSpeculativeCheckpoint(rewinding: numTokens) == true
++            else {
+                 preconditionFailure("Missing recurrent speculative checkpoint")
+             }
+         }
+diff --git a/Libraries/MLXLMCommon/MTPDrafterModel.swift b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+index 36f5ea3..b175051 100644
+--- a/Libraries/MLXLMCommon/MTPDrafterModel.swift
++++ b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+@@ -215,18 +215,25 @@ public struct MTPDrafterState {
+     /// Number of tentative cache entries appended by the current proposal.
+     public var proposalAppended: Int
+ 
++    /// Number of cache entries a chained proposal appended after `proposalAppended`. Each pairs
++    /// a draft with the drafter's own hidden state instead of the target's, so a commit always
++    /// removes them.
++    public var chainedAppended: Int
++
+     public init(
+         cache: [KVCache],
+         nextPosition: Int = 0,
+         seedToken: MLXArray? = nil,
+         seedHidden: MLXArray? = nil,
+-        proposalAppended: Int = 0
++        proposalAppended: Int = 0,
++        chainedAppended: Int = 0
+     ) {
+         self.cache = cache
+         self.nextPosition = nextPosition
+         self.seedToken = seedToken
+         self.seedHidden = seedHidden
+         self.proposalAppended = proposalAppended
++        self.chainedAppended = chainedAppended
+     }
+ }
+ 

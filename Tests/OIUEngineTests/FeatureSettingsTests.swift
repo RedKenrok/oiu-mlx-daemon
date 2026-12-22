@@ -1,0 +1,487 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import Testing
+
+@testable import OIUConfig
+@testable import OIUEngine
+@testable import OIUPrompt
+@testable import OIUProtocol
+
+/// Verifies global, per-model, CLI flag, and `oiu settings` handling for every performance and memory feature toggle.
+struct FeatureSettingsTests {
+    /// Creates a temporary directory with two empty checkpoints for configuration and catalog tests.
+    static func makeDirectory() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        for name in ["SmallModel", "LargeModel"] {
+            let folder = root.appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            for file in ["config.json", "tokenizer.json", "model.safetensors"] {
+                try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+            }
+        }
+        return root
+    }
+
+    /// Checks defaults, global TOML values, per-model profile overrides, and CLI flag precedence.
+    @Test func layersGlobalProfileAndFlagFeatureSettings() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let defaults = Configuration()
+        #expect(defaults.embeddingStorage == .auto)
+        #expect(defaults.wireMemory == true)
+        #expect(defaults.keepWarmSeconds == 300)
+        #expect(defaults.ssdCacheGB == 5)
+        #expect(defaults.mtp == true)
+        #expect(defaults.mtpDrafts == 1)
+        #expect(defaults.copyDrafts == true)
+
+        let toml = """
+            models_directory = "\(root.path)"
+            embedding_storage = "backed"
+            wire_memory = false
+            keep_warm_seconds = 120
+            ssd_cache_gb = 0
+            mtp = false
+            mtp_drafts = 3
+            copy_drafts = false
+
+            [models."SmallModel"]
+            embedding_storage = "resident"
+            wire_memory = true
+            keep_warm_seconds = 0
+            ssd_cache_gb = 4
+            mtp = true
+            mtp_drafts = 2
+            copy_drafts = true
+            """
+        let configFile = root.appendingPathComponent("config.toml")
+        try Data(toml.utf8).write(to: configFile)
+
+        let loaded = try Configuration.load(arguments: ["--config", configFile.path])
+        let catalog = try ModelCatalog(loaded)
+        let small = try #require(catalog.model(named: "SmallModel"))
+        let large = try #require(catalog.model(named: "LargeModel"))
+
+        // LargeModel inherits global TOML settings.
+        #expect(large.embeddingStorage == .backed)
+        #expect(large.wireMemory == false)
+        #expect(large.keepWarmSeconds == 120)
+        #expect(large.ssdCacheGB == 0)
+        #expect(large.mtp == false)
+        #expect(large.mtpDrafts == 3)
+        #expect(large.copyDrafts == false)
+
+        // SmallModel overrides every feature setting from its [models."SmallModel"] table.
+        #expect(small.embeddingStorage == .resident)
+        #expect(small.wireMemory == true)
+        #expect(small.keepWarmSeconds == 0)
+        #expect(small.ssdCacheGB == 4)
+        #expect(small.mtp == true)
+        #expect(small.mtpDrafts == 2)
+        #expect(small.copyDrafts == true)
+
+        // Explicit CLI flags override both global TOML and per-model profile values (testing --flag=value too).
+        let withFlags = try Configuration.load(
+            arguments: [
+                "--config=\(configFile.path)",
+                "--embedding-storage=auto",
+                "--wire-memory", "false",
+                "--keep-warm-seconds=45",
+                "--ssd-cache-gb=0",
+                "--mtp", "false",
+                "--mtp-drafts=5",
+                "--copy-drafts", "false",
+            ])
+        let flaggedSmall = try #require(try ModelCatalog(withFlags).model(named: "SmallModel"))
+        #expect(flaggedSmall.embeddingStorage == .auto)
+        #expect(flaggedSmall.wireMemory == false)
+        #expect(flaggedSmall.keepWarmSeconds == 45)
+        #expect(flaggedSmall.ssdCacheGB == 0)
+        #expect(flaggedSmall.mtp == false)
+        #expect(flaggedSmall.mtpDrafts == 5)
+        #expect(flaggedSmall.copyDrafts == false)
+    }
+
+    /// Rejects invalid global and per-model values with ConfigurationError.
+    @Test func rejectsInvalidFeatureSettingValues() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        for bad in [
+            ["embedding_storage": "disk"],
+            ["wire_memory": "yes"],
+            ["keep_warm_seconds": "-5"],
+            ["ssd_cache_gb": "-1"],
+        ] {
+            #expect(throws: ConfigurationError.self) {
+                _ = try Configuration.resolve(values: bad, flags: [:])
+            }
+        }
+
+        for (key, value) in [
+            ("embedding_storage", "invalid"),
+            ("wire_memory", "1"),
+            ("keep_warm_seconds", "-1"),
+            ("ssd_cache_gb", "-2"),
+        ] {
+            let fileValues: [String: Any] = [
+                "models_directory": root.path,
+                "models": ["SmallModel": [key: value]],
+            ]
+            let config = try Configuration.resolve(values: fileValues, flags: [:])
+            #expect(throws: ConfigurationError.self) {
+                _ = try ModelCatalog(config)
+            }
+        }
+    }
+
+    /// Edits and inspects global and per-model feature toggles through `Settings.edit` and `Settings.report`.
+    @Test func settingsCLISetsGetsAndUnsetsPerModelFeatureToggles() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configFile = root.appendingPathComponent("config.toml")
+        try Data("models_directory = \"\(root.path)\"\n".utf8).write(to: configFile)
+
+        try Settings.edit(
+            file: configFile,
+            arguments: [
+                "models.SmallModel.mtp", "false",
+                "models.SmallModel.mtp_drafts", "4",
+                "models.SmallModel.copy_drafts", "false",
+                "models.SmallModel.embedding_storage", "backed",
+                "models.SmallModel.wire_memory", "false",
+                "models.SmallModel.keep_warm_seconds", "0",
+                "models.SmallModel.ssd_cache_gb", "0",
+            ], unset: false)
+
+        let settings = try Settings(explicit: configFile.path)
+        let expected: [(key: String, value: String)] = [
+            ("models.SmallModel.mtp", "false"),
+            ("models.SmallModel.mtp_drafts", "4"),
+            ("models.SmallModel.copy_drafts", "false"),
+            ("models.SmallModel.embedding_storage", "backed"),
+            ("models.SmallModel.wire_memory", "false"),
+            ("models.SmallModel.keep_warm_seconds", "0"),
+            ("models.SmallModel.ssd_cache_gb", "0"),
+        ]
+        for item in expected {
+            let row = try #require(try settings.report(key: item.key, describe: false).first)
+            #expect(String(describing: row["value"] ?? "") == item.value)
+            #expect((row["source"] as? String)?.contains("[models.\"SmallModel\"]") == true)
+        }
+
+        try Settings.edit(file: configFile, arguments: ["models.SmallModel.embedding_storage"], unset: true)
+        let afterUnset = try Settings(explicit: configFile.path)
+        let reverted = try #require(
+            try afterUnset.report(key: "models.SmallModel.embedding_storage", describe: false).first)
+        #expect(reverted["value"] as? String == "auto")
+        #expect(reverted["source"] as? String == "default")
+    }
+
+    /// Resolves `auto`, `backed`, and `resident` lookup-table offloading policies accurately against the working set.
+    @Test func resolvesEmbeddingStoragePolicy() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        // Write 1,000 bytes of fake safetensors weights.
+        try Data(count: 1_000).write(to: root.appendingPathComponent("model.safetensors"))
+
+        // Auto switches to .backed above 75% of working set and .resident below.
+        #expect(Engine.embeddingStorage(for: root, mode: .auto, workingSetBytes: 1_200) == .backed)
+        #expect(Engine.embeddingStorage(for: root, mode: .auto, workingSetBytes: 2_000) == .resident)
+
+        // Explicit overrides win regardless of weight size.
+        #expect(Engine.embeddingStorage(for: root, mode: .backed, workingSetBytes: 100_000) == .backed)
+        #expect(Engine.embeddingStorage(for: root, mode: .resident, workingSetBytes: 100) == .resident)
+    }
+
+    /// Writes a minimal valid safetensors file containing the given tensor names with zero-byte payloads.
+    static func writeMinimalSafetensors(names: [String], to url: URL) throws {
+        var headerObject: [String: Any] = [:]
+        for name in names {
+            headerObject[name] = ["dtype": "F32", "shape": [0], "data_offsets": [0, 0]]
+        }
+        let headerData = try JSONSerialization.data(withJSONObject: headerObject, options: [.sortedKeys])
+        var length = UInt64(headerData.count).littleEndian
+        var fileData = Data(bytes: &length, count: 8)
+        fileData.append(headerData)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fileData.write(to: url)
+    }
+
+    /// Resolves drafter sources (none, embedded, optiq/mtp.safetensors, draft_model, and mtp = false) and reports them through Settings.
+    /// The markers between the reasoning and the answer are not part of the answer's log-probabilities.
+    @Test func answerLogProbabilitiesLeaveOutTheMarkers() {
+        /// The tokens whose entries belong to `text`, out of `tokens`.
+        func kept(_ tokens: [String], of text: String) -> [String] {
+            let entries = tokens.map { TokenLogProbability(token: $0, logprob: 0, bytes: nil) }
+            return Engine.answerEntries(entries, of: text).map(\.token)
+        }
+        #expect(kept(["<|end_message|>", "<|message_model|>", "<|content_text|>", "The"], of: "The") == ["The"])
+        #expect(kept(["</think>", "\n\n", "Hi"], of: "Hi") == ["Hi"])
+        #expect(kept(["c", "d"], of: "cd") == ["c", "d"])
+        #expect(kept(["abc"], of: "ab") == ["abc"])
+        #expect(kept(["\u{FFFD}", "\u{FFFD}"], of: "é") == ["\u{FFFD}", "\u{FFFD}"])
+    }
+
+    /// Inkling 2 drafts only when a setting asks for it, because its head makes decoding slower.
+    @Test func inkling2DraftsOnlyWhenASettingAsks() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("{\"model_type\":\"inkling2\"}".utf8).write(
+            to: root.appendingPathComponent("SmallModel/config.json"))
+
+        /// The configuration of `SmallModel` with `settings` in the file.
+        func model(_ settings: String) throws -> Configuration {
+            let configFile = root.appendingPathComponent("config.toml")
+            try Data("models_directory = \"\(root.path)\"\n\(settings)".utf8).write(to: configFile)
+            let catalog = try ModelCatalog(try Configuration.load(arguments: ["--config", configFile.path]))
+            return try #require(catalog.model(named: "SmallModel"))
+        }
+        #expect(try model("").mtp == false)
+        #expect(try model("").sources["mtp"] == "family")
+        #expect(try model("mtp = true").mtp)
+        #expect(try model("[models.\"SmallModel\"]\nmtp = true").mtp)
+        #expect(try model("[models.\"SmallModel\"]\ndraft_model = \"/drafter\"").mtp)
+    }
+
+    @Test func resolvesAndReportsDrafterSources() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let small = root.appendingPathComponent("SmallModel")
+        let large = root.appendingPathComponent("LargeModel")
+        let externalDrafter = root.appendingPathComponent("ExternalDrafter")
+        try FileManager.default.createDirectory(at: externalDrafter, withIntermediateDirectories: true)
+        try Data("{\"model_type\":\"qwen3_5_mtp\"}".utf8).write(
+            to: externalDrafter.appendingPathComponent("config.json"))
+        try Self.writeMinimalSafetensors(
+            names: ["mtp.fc.weight"], to: externalDrafter.appendingPathComponent("model.safetensors"))
+
+        // Plain checkpoint without MTP tensors resolves to none.
+        try Self.writeMinimalSafetensors(
+            names: ["model.embed_tokens.weight"], to: small.appendingPathComponent("model.safetensors"))
+        #expect(Engine.resolveDrafterSource(for: small, configuredDraftModel: nil, mtpEnabled: true) == .none)
+        #expect(!Engine.hasMTPHead(small))
+
+        // Embedded MTP tensor in a top-level safetensors file resolves to embedded.
+        try Self.writeMinimalSafetensors(
+            names: ["mtp.fc.weight"], to: large.appendingPathComponent("model.safetensors"))
+        #expect(
+            Engine.resolveDrafterSource(for: large, configuredDraftModel: nil, mtpEnabled: true)
+                == .embedded(directory: large))
+        #expect(Engine.hasMTPHead(large))
+
+        // A DSpark drafter beside the weights resolves to embedded, because it loads from the same folder.
+        let dspark = root.appendingPathComponent("DSparkModel")
+        try Self.writeMinimalSafetensors(
+            names: ["markov_head.markov_w1.weight"], to: dspark.appendingPathComponent("mtp.safetensors"))
+        #expect(
+            Engine.resolveDrafterSource(for: dspark, configuredDraftModel: nil, mtpEnabled: true)
+                == .embedded(directory: dspark))
+
+        // OptiQ auxiliary file resolves to auxiliaryFile.
+        try Self.writeMinimalSafetensors(
+            names: ["mtp.fc.weight"], to: small.appendingPathComponent("optiq/mtp.safetensors"))
+        #expect(
+            Engine.resolveDrafterSource(for: small, configuredDraftModel: nil, mtpEnabled: true)
+                == .auxiliaryFile(directory: small, relativePath: "optiq/mtp.safetensors"))
+        #expect(Engine.hasMTPHead(small))
+
+        // Unsafe mtp_file traversal in config.json is ignored in favor of the safe default.
+        try Data("{\"mtp_file\":\"../escape.safetensors\"}".utf8).write(to: small.appendingPathComponent("config.json"))
+        #expect(Engine.auxiliaryMTPFile(in: small) == "optiq/mtp.safetensors")
+
+        // Configured draft_model overrides the checkpoint's own head, and mtp = false disables drafting.
+        let configFile = root.appendingPathComponent("config.toml")
+        try Data("models_directory = \"\(root.path)\"\n".utf8).write(to: configFile)
+
+        let baselineSettings = try Settings(explicit: configFile.path)
+        let optiqRow = try #require(
+            try baselineSettings.report(key: "models.SmallModel.draft_model", describe: false).first)
+        let optiqValue = try #require(optiqRow["value"] as? String)
+        #expect(
+            URL(fileURLWithPath: optiqValue).resolvingSymlinksInPath().path
+                == small.appendingPathComponent("optiq/mtp.safetensors").resolvingSymlinksInPath().path)
+        #expect(optiqRow["source"] as? String == "checkpoint (optiq/mtp.safetensors)")
+
+        let embeddedRow = try #require(
+            try baselineSettings.report(key: "models.LargeModel.draft_model", describe: false).first)
+        let embeddedValue = try #require(embeddedRow["value"] as? String)
+        #expect(
+            URL(fileURLWithPath: embeddedValue).resolvingSymlinksInPath().path
+                == large.resolvingSymlinksInPath().path)
+        #expect(embeddedRow["source"] as? String == "checkpoint (embedded MTP head)")
+
+        try Settings.edit(
+            file: configFile, arguments: ["models.SmallModel.draft_model", externalDrafter.path], unset: false)
+        let configuredSettings = try Settings(explicit: configFile.path)
+        let configuredRow = try #require(
+            try configuredSettings.report(key: "models.SmallModel.draft_model", describe: false).first)
+        #expect(configuredRow["value"] as? String == externalDrafter.path)
+        #expect((configuredRow["source"] as? String)?.contains("[models.\"SmallModel\"]") == true)
+
+        try Settings.edit(file: configFile, arguments: ["models.SmallModel.mtp", "false"], unset: false)
+        let disabledSettings = try Settings(explicit: configFile.path)
+        let disabledRow = try #require(
+            try disabledSettings.report(key: "models.SmallModel.draft_model", describe: false).first)
+        #expect(disabledRow["value"] as? String == externalDrafter.path)
+        #expect((disabledRow["source"] as? String)?.contains("off because mtp = false") == true)
+
+        // Standalone drafter directory without tokenizer files is skipped by ModelCatalog discovery.
+        let catalog = try ModelCatalog(configuredSettings.configuration)
+        #expect(catalog.model(named: "ExternalDrafter") == nil)
+
+        // DiskCache fingerprint changes when an auxiliary file, drafter directory, kvBits, INT8 prefill, or
+        // patch hash changes.
+        let basePrint = try DiskCache.fingerprint(modelDirectory: small)
+        let auxPrint = try DiskCache.fingerprint(modelDirectory: small, drafterAuxiliaryFile: "optiq/mtp.safetensors")
+        let externalPrint = try DiskCache.fingerprint(modelDirectory: small, drafterDirectory: externalDrafter)
+        let kv8Print = try DiskCache.fingerprint(modelDirectory: small, kvBits: 8)
+        let otherPatchPrint = try DiskCache.fingerprint(modelDirectory: small, lmPatches: "different-lm-hash")
+        let int8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: true)
+        #expect(basePrint != auxPrint)
+        #expect(basePrint != externalPrint)
+        #expect(auxPrint != externalPrint)
+        #expect(basePrint != kv8Print)
+        #expect(basePrint != otherPatchPrint)
+        #expect(basePrint != int8Print)
+        #expect(kv8Print != int8Print)
+    }
+
+    /// Checks `kv_bits`, `int8_prefill` and `prompt_kernels` defaults, layering, validation, and `oiu settings`
+    /// editing.
+    @Test func kvBitsAndPromptKernelsLayeringAndValidation() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let defaults = Configuration()
+        #expect(defaults.kvBits == nil)
+        #expect(!defaults.int8Prefill)
+        #expect(defaults.promptKernels == Configuration.allPromptKernels)
+
+        let toml = """
+            models_directory = "\(root.path)"
+            kv_bits = 8
+            int8_prefill = true
+            prompt_kernels = ["attention", "experts"]
+
+            [models."SmallModel"]
+            kv_bits = 16
+            int8_prefill = false
+            prompt_kernels = []
+            """
+        let configFile = root.appendingPathComponent("config.toml")
+        try Data(toml.utf8).write(to: configFile)
+
+        let loaded = try Configuration.load(arguments: ["--config", configFile.path])
+        let catalog = try ModelCatalog(loaded)
+        let small = try #require(catalog.model(named: "SmallModel"))
+        let large = try #require(catalog.model(named: "LargeModel"))
+
+        #expect(large.kvBits == 8)
+        #expect(large.int8Prefill)
+        #expect(!small.int8Prefill)
+        #expect(large.promptKernels == ["experts", "attention"])
+        #expect(small.kvBits == nil)
+        #expect(small.promptKernels.isEmpty)
+
+        // Invalid values are rejected cleanly.
+        for bad in [
+            ["kv_bits": "4"],
+            ["kv_bits": "32"],
+            ["int8_prefill": "yes"],
+            ["prompt_kernels": "unknown_kernel"],
+        ] {
+            #expect(throws: ConfigurationError.self) {
+                _ = try Configuration.resolve(values: bad, flags: [:])
+            }
+        }
+
+        // Settings CLI edits and unsets kv_bits and prompt_kernels.
+        try Settings.edit(
+            file: configFile,
+            arguments: [
+                "models.LargeModel.kv_bits", "8", "models.LargeModel.prompt_kernels", "attention,gated_delta_net",
+            ],
+            unset: false)
+        let settings = try Settings(explicit: configFile.path)
+        let kvRow = try #require(try settings.report(key: "models.LargeModel.kv_bits", describe: false).first)
+        #expect(String(describing: kvRow["value"] ?? "") == "8")
+        let kernelsRow = try #require(
+            try settings.report(key: "models.LargeModel.prompt_kernels", describe: false).first)
+        #expect(String(describing: kernelsRow["value"] ?? "") == "attention,gated_delta_net")
+        try Settings.edit(file: configFile, arguments: ["models.SmallModel.int8_prefill", "true"], unset: false)
+        let int8Row = try #require(
+            try Settings(explicit: configFile.path).report(key: "models.SmallModel.int8_prefill", describe: false).first
+        )
+        #expect(String(describing: int8Row["value"] ?? "") == "true")
+    }
+
+    /// Only a family with measured projections, on a GPU with tensor units, turns INT8 prefill on.
+    @Test func int8PrefillNeedsAMeasuredFamily() {
+        #expect(!Engine.resolveInt8Prefill(requested: false, family: Qwen4Family()))
+        #expect(!Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()))
+        #expect(!Engine.resolveInt8Prefill(requested: true, family: GenericFamily()))
+        #if OIU_REQUIRED_PATCHES_ONLY
+            #expect(!Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()))
+        #else
+            #expect(
+                Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == Qwen4PromptKernels.int8Available)
+        #endif
+    }
+
+    /// Verifies `PromptCache.Entry.bytes` deduplicates shared snapshot arrays and counts backing
+    /// buffers, while `targetBytesPerToken` measures logical token growth without step-padding bias.
+    @Test func promptCacheCountsUniqueBackingBuffersAndLogicalBytesPerToken() throws {
+        let attention = KVCacheSimple()
+        let recurrent = MambaCache()
+        // Populate 4 tokens (KVCacheSimple pads backing buffer to 256 tokens).
+        let keys = MLXArray.zeros([1, 2, 4, 64], dtype: .float16)
+        let values = MLXArray.zeros([1, 2, 4, 64], dtype: .float16)
+        _ = attention.update(keys: keys, values: values)
+        recurrent[0] = MLXArray.zeros([1, 4, 32], dtype: .float16)
+        eval(attention.innerState() + recurrent.innerState())
+
+        let entry = PromptCache.Entry(layers: [attention, recurrent])
+        entry.tokens = [1, 2, 3, 4]
+        let bytesBeforeSnapshot = entry.bytes
+        // Backing buffer is 256 tokens of float16 K + V (2 * 2 * 256 * 64 * 2 = 131072 bytes) plus recurrent state.
+        #expect(bytesBeforeSnapshot > PromptCache.Entry.logicalBytes(of: attention))
+        entry.takeSnapshot()
+        // The snapshot shares the exact same MLXArray with the live recurrent layer, so bytes do not double.
+        #expect(entry.bytes == bytesBeforeSnapshot)
+
+        let cache = PromptCache(budget: 1 << 30)
+        cache.store(entry)
+        // Logical bytes per token for 4 tokens of 2 heads x 64 dim x 2 bytes (K+V) = 512 bytes/token.
+        #expect(cache.targetBytesPerToken == 2 * 2 * 64 * 2)
+    }
+
+    /// Verifies prefill chunk splitting avoids image spans and verify width partitioning covers all widths once.
+    @Test func prefillChunkEndAndVerifyWidthPartitioning() {
+        // Chunk end respects stepSize and advances past any enclosing image span.
+        #expect(Engine.prefillChunkEnd(from: 0, upTo: 2_048, stepSize: 512, imageRanges: []) == 512)
+        #expect(Engine.prefillChunkEnd(from: 0, upTo: 2_048, stepSize: 512, imageRanges: [400..<700]) == 700)
+        #expect(Engine.prefillChunkEnd(from: 1_800, upTo: 2_048, stepSize: 512, imageRanges: []) == 2_048)
+
+        // The MTP head reads whole prefill chunks per group, as many as the budget allows.
+        // Qwen4's streams take 16 KiB per token: a 420 MB budget holds 12 chunks of 2,048.
+        #expect(Engine.drafterGroupTokens(stepSize: 2_048, bytesPerToken: 16_384, budgetBytes: 420_000_000) == 24_576)
+        #expect(Engine.drafterGroupTokens(stepSize: 2_048, bytesPerToken: 16_384, budgetBytes: 1) == 2_048)
+        #expect(Engine.drafterGroupTokens(stepSize: 0, bytesPerToken: 16_384, budgetBytes: 1) == Int.max)
+
+        // Narrow and wide verify widths partition 2..8 plus widest without overlap.
+        let narrow = EngineActor.narrowVerifyWidths(widest: 16, mtpDrafts: 1)
+        let wide = EngineActor.wideVerifyWidths(widest: 16, mtpDrafts: 1)
+        #expect(narrow == [2, 3])
+        #expect(wide == [4, 5, 6, 7, 8, 16])
+        #expect(Set(narrow).isDisjoint(with: Set(wide)))
+
+        let narrowFour = EngineActor.narrowVerifyWidths(widest: 16, mtpDrafts: 3)
+        let wideFour = EngineActor.wideVerifyWidths(widest: 16, mtpDrafts: 3)
+        #expect(narrowFour == [2, 3, 4])
+        #expect(wideFour == [5, 6, 7, 8, 16])
+    }
+}

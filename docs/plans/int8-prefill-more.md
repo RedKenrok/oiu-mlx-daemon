@@ -1,0 +1,34 @@
+# More INT8 prefill for Qwen4
+
+`int8_prefill` (`speed/0020`, based on oMLX) rounds only the routed expert activations of Qwen4 to 8-bit integers. It reads long prompts 3 to 6% faster, against 10 to 15% for oMLX's INT8 prefill ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)). This plan rounds more of the prompt step, so that the setting can reach 10% and become the default on M5 and newer GPUs.
+
+A patch may be heavily based on oMLX when that makes oiu faster. Such a patch uses the Apache License 2.0 and says so in the Licence section of its note ([patches](../../patches/README.md)).
+
+## Why INT8 prefill is expected to perform better
+
+On Apple M5 and newer GPUs (Metal 4 tensor units), long prompt steps (`rows = 1,024` to `2,048`) are compute-bound in matrix multiplications rather than memory-bandwidth bound on weights. Three hardware effects make 8-bit integer activation products faster than 16-bit bfloat16 products in this regime:
+
+- **Higher tensor-unit math throughput.** Integer `int8 × int8 -> int32` matrix multiply-accumulate runs at roughly double the operations per cycle of `bf16 × bf16 -> fp32` on Metal 4 tensor units. Dequantizing 4-bit or 8-bit weights into `int8` integers instead of `bf16` also skips floating-point scale/bias math inside the inner `K` loop, moving dequantization scales to a single per-row and per-group epilogue multiply after accumulation.
+- **Half the activation memory traffic and threadgroup storage.** Each quantized activation takes 1 byte instead of 2 bytes (plus one float32 scale per row, less than 0.2% overhead at `hidden = 2,048`). Staging 1-byte activations through threadgroup memory cuts tile storage and load traffic in half, which lets more threadgroups stay resident per GPU core and hides memory latency better.
+- **Why routed experts alone gave only 3 to 6%.** `speed/0011` already runs Qwen4's routed experts on fast 16-bit tensor-unit kernels, and routed experts split 2,048 tokens across 256 experts into smaller per-expert groups (~64 rows per expert). By contrast, dense projections (attention `q/k/v/o`, Gated DeltaNet `qkv/z/out`, and the shared expert `gate/up/down`) multiply all 2,048 rows as tall dense matrices, which stay much more compute-bound and spend a large share of each layer's remaining time.
+
+## Acceptance
+
+- A prompt of about 21,000 tokens and one of about 31,600 tokens (`comparisons/source-prompt.sh` with 68,000 and 108,000 characters, timed with `comparisons/stream-time.sh`) read at least 10% faster than with 16-bit prefill on the Mac mini (M6, 32 GB).
+- Teacher forcing over 4,000 prompt and 128 answer tokens stays within the limits of [correctness](../technical/correctness.md), with no top-token changes.
+- uio's evaluation suite (`tools/eval` in `../uio-coding-agent`) scores no worse with the setting on than with it off.
+
+## Steps
+
+1. **Find where the prompt step spends its time.** Time one Qwen4 layer at 2,048 tokens, split into the attention projections, the Gated DeltaNet projections, the shared expert, the routed experts and the attention itself, with `int8_prefill` on. Read the quantisation (bits and group size) of each projection from the checkpoint. Also time oMLX with `a8_prefill_enabled` on and off on the same prompts, to see whether its larger gain comes from rounding more projections or from slower 16-bit kernels. Record the split in [performance](../technical/performance.md). Drop the steps below whose projections take too little time to matter.
+2. **Dense projections (shared activation rounding).** Add a dense (non-gathered) form of the integer tensor-unit product kernel of `speed/0020` for 4-bit affine weights in groups of 64. Unlike routed experts, a dense projection needs no route sort or indirect `row_map` lookup, so every threadgroup loads contiguous activation tiles at full memory bandwidth and runs on full 64-row tiles with zero partial-expert waste. Quantize the post-norm hidden tensor `[rows, hidden]` once into `(int8_x, row_scales)` and reuse it across all sibling projections that read the same input (`q/k/v` in attention and `qkv/z/b/a` in Gated DeltaNet), which divides the ~0.25 ms rounding pass across 2 to 4 projections instead of paying it per projection. Add each group to `ModelFamily.int8PrefillProjections` only when teacher forcing stays within the limits.
+3. **The shared expert (`group_size = 128`, 8-bit weights).** The shared expert of `Qwen4-35B-A3B-oQ4e` runs on every token (all 2,048 rows in every layer) with 8-bit weights in groups of 128, so its `gate`, `up`, and `down` projections are large, compute-bound dense matmuls that stand to gain more per byte than small routed-expert tiles. Extend the dense integer product kernel to `group_size = 128` (or split each 128-element group into two 64-element sub-groups that share one scale and bias, which reuses the existing kernel layout without adding weight reads). Quantize the shared-expert input once for `gate` + `up`, and quantize the `silu(gate) * up` output before `down`. Measure the drift as in step 2.
+4. **Fused dense `gate + up + SiLU` prefill kernel for Qwen3.8-27B.** On dense models such as `Qwen3.8-27B` (`intermediate_size = 17,408`, 64 layers), `speed/0016` currently fuses `gate_proj + up_proj` into one quantized matmul followed by a separate `split` and `swiGLU`. That writes and re-reads a `[512, 34,816]` tensor (~35 MB per layer, or ~2.2 GB per 512-token chunk). A fused dense `gate + up + SiLU` kernel (the non-gathered form of `Qwen4ExpPromptExperts`'s `GATED = 1` tile, in both 16-bit and 8-bit activation variants) computes `silu(gate) * up` in registers before writing `[512, 17,408]`, cutting MLP prefill intermediate traffic in half.
+5. **Raise the minimum row threshold for smaller prompts.** At 512 tokens the 8-bit products were slower than the 16-bit ones because the dynamic quantization pass adds `O(rows × K)` read/write overhead (~0.25 ms per call) while small-batch matmuls are still limited by weight bandwidth rather than tensor-unit math throughput. Sweep prompt chunk sizes (256, 512, 768, 1,024, 1,536, 2,048) to find the exact breakeven row count where integer math savings exceed quantization overhead, and keep 16-bit below that threshold instead of the fixed 128 rows.
+6. **Decide the default.** Measure the full prompts and run the evaluation suite. If the acceptance holds, turn `int8_prefill` on by default on GPUs with tensor units. Otherwise keep it opt-in and record why.
+
+MLX 0.33.0 has its own INT8 path (`MLX_ENABLE_INT8_QMM`), for dense products in bfloat16 only. If MLX adds `gather_qmm` to it before step 2, compare it with the kernels of `speed/0020`, and prefer MLX's path when it is as fast.
+
+## Effort
+
+Half a day for step 1. One day each for steps 2 and 3. Half a day each for steps 4 and 5. All steps need the Mac mini (M6, 32 GB).

@@ -1,0 +1,52 @@
+diff --git a/mlx/backend/metal/allocator.cpp b/mlx/backend/metal/allocator.cpp
+index 80a3f72ba..ef1d1d4ca 100644
+--- a/mlx/backend/metal/allocator.cpp
++++ b/mlx/backend/metal/allocator.cpp
+@@ -136,7 +136,14 @@ Buffer MetalAllocator::malloc(size_t size) {
+     assert(
+         size <=
+         std::numeric_limits<size_t>::max() - active_memory_ - cache_size);
+-    size_t mem_required = active_memory_ + cache_size + size;
++    // Buffers that wrap caller-owned memory can be larger than the GPU working
++    // set, for example a file-backed table that the GPU reads a few rows of.
++    // Counted here, they would empty the cache on every allocation, and each
++    // step would create new Metal buffers. They are a part of active memory, so
++    // a larger count means a release that was not counted, or one counted twice.
++    assert(external_memory_ <= active_memory_);
++    size_t mem_required =
++        active_memory_ - external_memory_ + cache_size + size;
+ 
+     // If we have a lot of memory pressure try to reclaim memory from the cache
+     if (mem_required >= gc_limit_ || num_resources_ >= resource_limit_) {
+@@ -235,6 +242,7 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
+   std::unique_lock lk(mutex_);
+   assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
+   active_memory_ += buf->length();
++  external_memory_ += buf->length();
+   peak_memory_ = std::max(peak_memory_, active_memory_);
+   num_resources_++;
+   return Buffer{static_cast<void*>(buf)};
+@@ -248,6 +256,8 @@ void MetalAllocator::release(Buffer buffer) {
+   std::unique_lock lk(mutex_);
+   assert(buf->length() <= active_memory_);
+   active_memory_ -= buf->length();
++  assert(buf->length() <= external_memory_);
++  external_memory_ -= buf->length();
+   num_resources_--;
+   lk.unlock();
+   auto pool = metal::new_scoped_memory_pool();
+diff --git a/mlx/backend/metal/allocator.h b/mlx/backend/metal/allocator.h
+index 251d67a2e..fe64cf51a 100644
+--- a/mlx/backend/metal/allocator.h
++++ b/mlx/backend/metal/allocator.h
+@@ -73,6 +73,10 @@ class MetalAllocator : public allocator::Allocator {
+   size_t block_limit_;
+   size_t gc_limit_;
+   size_t active_memory_{0};
++  // The part of active_memory_ in buffers that wrap memory the caller owns,
++  // such as a file mapping. The cache cannot reuse them, so they do not count
++  // when malloc decides whether to free cached buffers.
++  size_t external_memory_{0};
+   size_t peak_memory_{0};
+   size_t max_pool_size_;
+   size_t wired_limit_{0};

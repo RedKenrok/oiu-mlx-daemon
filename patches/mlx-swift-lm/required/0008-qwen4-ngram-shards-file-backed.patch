@@ -1,0 +1,257 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 64e35fd..3f99360 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -69,6 +69,11 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
+     package var pleLayerIds: [Int]
+     // config.json has no `seed`, which the n-gram hash uses.
+     package var pleConvKernelSize: Int
++    /// The number of equal row shards the checkpoint stores the n-gram heads in, after the
++    /// row count is padded to `ngramVocabDivisibleBy`. With it, the model keeps the shards as
++    /// its tables, so each one can stay in the checkpoint file. Without it, one table per head.
++    package var splitNgramParts: Int?
++    package var ngramVocabDivisibleBy: Int = 1
+     package var seed: Int
+     package var layerTypes: [String]
+     package var fullAttentionInterval: Int
+@@ -116,6 +121,8 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
+         case pleEmbedDim = "ple_embed_dim"
+         case pleLayerIds = "ple_layer_ids"
+         case pleConvKernelSize = "ple_conv_kernel_size"
++        case splitNgramParts = "split_ngram_parts"
++        case ngramVocabDivisibleBy = "make_ngram_vocab_size_divisible_by"
+         case seed
+         case layerTypes = "layer_types"
+         case fullAttentionInterval = "full_attention_interval"
+@@ -159,6 +166,9 @@ package struct Qwen4ExpTextConfiguration: Codable, Sendable {
+         pleEmbedDim = try c.decode(Int.self, forKey: .pleEmbedDim)
+         pleLayerIds = try c.decode([Int].self, forKey: .pleLayerIds)
+         pleConvKernelSize = try c.decodeIfPresent(Int.self, forKey: .pleConvKernelSize) ?? 4
++        splitNgramParts = try c.decodeIfPresent(Int.self, forKey: .splitNgramParts)
++        ngramVocabDivisibleBy =
++            try c.decodeIfPresent(Int.self, forKey: .ngramVocabDivisibleBy) ?? 1
+         seed = try c.decodeIfPresent(Int.self, forKey: .seed) ?? 1234
+         fullAttentionInterval =
+             try c.decodeIfPresent(Int.self, forKey: .fullAttentionInterval) ?? 4
+@@ -1653,12 +1663,22 @@ private final class Qwen4ExpNGramEmbedding: Module {
+     let headsPerNgram: Int
+     let ngramHeads: Int
+     let eosTokenId: Int
++    let headDim: Int
+     let headVocabSizes: [Int]
+     let multipliers: [Int64]
+ 
+-    // One table per head keeps each checkpoint file small (~6 GB in bf16).
++    // One table per head keeps each checkpoint file small (~6 GB in bf16). With
++    // `split_ngram_parts`, these are the checkpoint's equal row shards instead.
+     @ModuleInfo(key: "ngram_embedding") var ngramEmbedding: [Embedding]
+ 
++    /// The rows of each shard, or nil when there is one table per head.
++    private(set) var rowsPerShard: Int?
++
++    /// The checkpoint's `weight_scale` for the n-gram tables, applied to the lookup's result.
++    /// Scaling the output instead of the tables keeps each table an unchanged checkpoint
++    /// tensor, which can stay in the checkpoint file.
++    var _outputScale: MLXArray?
++
+     // Not parameters: rebuilt from the config, checked in `prepareCheckpoint`.
+     let _mults: MLXArray
+     let _sizes: MLXArray
+@@ -1670,14 +1690,27 @@ private final class Qwen4ExpNGramEmbedding: Module {
+         ngramHeads = (ngramSize - 1) * headsPerNgram
+         eosTokenId = args.eosTokenId
+         let headDim = args.pleEmbedDim / ngramHeads
++        self.headDim = headDim
+ 
+         // Head g of all layers takes the (g+1)-th prime from ngram_vocab_size_base on.
+         let sizes = Qwen4ExpNGramHash.primes(
+             from: args.ngramVocabSizeBase, skipping: pleLayerIndex * ngramHeads,
+             count: ngramHeads)
+         headVocabSizes = sizes
+-        _ngramEmbedding.wrappedValue = sizes.map {
+-            Embedding(embeddingCount: $0, dimensions: headDim)
++        if let parts = args.splitNgramParts, parts > 0 {
++            // The heads are stored one after the other, padded, and cut into equal shards.
++            let divisor = Swift.max(args.ngramVocabDivisibleBy, 1)
++            let padded = (sizes.reduce(0, +) + divisor - 1) / divisor * divisor
++            let rows = (padded + parts - 1) / parts
++            rowsPerShard = rows
++            _ngramEmbedding.wrappedValue = (0 ..< parts).map { _ in
++                Embedding(embeddingCount: rows, dimensions: headDim)
++            }
++        } else {
++            rowsPerShard = nil
++            _ngramEmbedding.wrappedValue = sizes.map {
++                Embedding(embeddingCount: $0, dimensions: headDim)
++            }
+         }
+ 
+         let multipliers = Qwen4ExpNGramHash.multipliers(
+@@ -1725,7 +1758,7 @@ private final class Qwen4ExpNGramEmbedding: Module {
+             checkpoint.slots[3] = checkpoint.window(history, n: n - 1) ^ eosTokenId
+         }
+ 
+-        if ngramSize >= 2,
++        if ngramSize >= 2, rowsPerShard == nil,
+             qwen4ExpSupportsNGramEmbedding(ngramEmbedding, headsPerNgram: headsPerNgram)
+         {
+             return qwen4ExpNGramEmbedding(
+@@ -1745,11 +1778,77 @@ private final class Qwen4ExpNGramEmbedding: Module {
+         }
+         let hashed = concatenated(rows, axis: -1)
+ 
++        if let rowsPerShard {
++            return shardedLookup(hashed, rowsPerShard: rowsPerShard)
++        }
+         return concatenated(
+             ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
+             axis: -1)
+     }
+ 
++    /// The rows of `hashed` (`[..., heads]`, each within its head's table) from the shards.
++    ///
++    /// A head's row is at its offset plus the hashed row in the concatenated tables. The rows
++    /// are grouped by shard on the CPU, so each shard reads only its own rows: a file-backed
++    /// shard then touches only the pages of those rows. This costs one CPU-GPU
++    /// synchronization per forward pass.
++    private func shardedLookup(_ hashed: MLXArray, rowsPerShard: Int) -> MLXArray {
++        precondition(rowsPerShard > 0, "rowsPerShard must be positive")
++        let outputPrefixShape = Array(hashed.shape.dropLast())
++        let global = (hashed + _offsets).flattened().asArray(Int64.self)
++        if global.isEmpty {
++            let outputDType =
++                (ngramEmbedding.first as? QuantizedEmbedding)?.scales.dtype
++                ?? ngramEmbedding.first?.weight.dtype ?? .float32
++            return MLXArray.zeros(
++                outputPrefixShape + [hashed.dim(-1) * headDim], dtype: outputDType)
++        }
++        let shardCount = ngramEmbedding.count
++        let totalRows = Int64(shardCount) * Int64(rowsPerShard)
++        var positions = [[Int32]](repeating: [], count: shardCount)
++        var locals = [[Int32]](repeating: [], count: shardCount)
++        for (position, row) in global.enumerated() {
++            precondition(
++                row >= 0 && row < totalRows,
++                "n-gram shard lookup row \(row) out of range 0 ..< \(totalRows)")
++            let shard = Int(row) / rowsPerShard
++            positions[shard].append(Int32(position))
++            locals[shard].append(Int32(Int(row) % rowsPerShard))
++        }
++        var parts: [MLXArray] = []
++        var inverse = [Int32](repeating: 0, count: global.count)
++        var outIndex: Int32 = 0
++        for shard in 0 ..< shardCount where !locals[shard].isEmpty {
++            parts.append(ngramEmbedding[shard](MLXArray(locals[shard])))
++            for position in positions[shard] {
++                inverse[Int(position)] = outIndex
++                outIndex += 1
++            }
++        }
++        var out = concatenated(parts, axis: 0).take(MLXArray(inverse), axis: 0)
++        if let _outputScale {
++            out = out * _outputScale.asType(out.dtype)
++        }
++        // [..., heads, dims] to [..., heads * dims], the layout of the per-head concatenation.
++        return out.reshaped(outputPrefixShape + [-1])
++    }
++
++    /// One table per head, for a checkpoint that stores the heads apart even though its
++    /// config names `split_ngram_parts`, as mlx-lm conversions do.
++    func usePerHeadTables() throws {
++        guard rowsPerShard != nil, let first = ngramEmbedding.first else { return }
++        let dimensions = first.weight.dim(-1)
++        rowsPerShard = nil
++        try update(
++            modules: ModuleChildren(values: [
++                "ngram_embedding": .array(
++                    headVocabSizes.map {
++                        .value(Embedding(embeddingCount: $0, dimensions: dimensions))
++                    })
++            ]),
++            verify: [])
++    }
++
+     /// The constant a checkpoint stores under `name`, rebuilt from the config.
+     func rebuiltConstant(_ name: String) -> MLXArray? {
+         switch name {
+@@ -2233,6 +2332,14 @@ extension Qwen4ExpModelInner {
+         }
+ 
+         var checkpoint = try checkpoint.mapNames { Self.checkpointName($0, vision: vision) }
++        // A checkpoint with one table per head keeps them, whatever the config says.
++        for key in checkpoint.weights.keys.sorted() where key.hasSuffix("ngram_embedding.0.weight") {
++            let prefix = String(key.dropLast("0.weight".count))
++            if checkpoint.weights["\(prefix)shards.0.weight"] == nil {
++                try ngramEmbedding(forKey: key).usePerHeadTables()
++            }
++        }
++        try takeNGramOutputScales(&checkpoint.weights)
+         var weights = try qwen4ExpSwitchExperts(
+             qwen4ExpDecodingFP8(
+                 filterLMHeadWeights(
+@@ -2279,7 +2386,13 @@ extension Qwen4ExpModelInner {
+             let count = weights.keys.count {
+                 $0.hasPrefix("\(prefix)shards.") && $0.hasSuffix(".weight")
+             }
+-            let sizes = try ngramEmbedding(forKey: key).headVocabSizes
++            let table = try ngramEmbedding(forKey: key)
++            if let rows = table.rowsPerShard {
++                try Self.keepShards(
++                    &checkpoint, &weights, prefix: prefix, count: count, table: table, rows: rows)
++                continue
++            }
++            let sizes = table.headVocabSizes
+             try Self.moveQuantization(
+                 &checkpoint, from: (0 ..< count).map { "\(prefix)shards.\($0)" },
+                 to: sizes.indices.map { "\(prefix)\($0)" })
+@@ -2304,6 +2417,50 @@ extension Qwen4ExpModelInner {
+         return checkpoint
+     }
+ 
++    /// Move each n-gram `weight_scale` of a sharded model into its module, so the FP8 decoding
++    /// does not scale the tables. A scaled table is a new array in memory; an unscaled one
++    /// stays a checkpoint tensor that can be read from the file on demand. FP8 tables
++    /// (`uint8` weights) keep the scale, because the decoding has to convert them anyway.
++    private func takeNGramOutputScales(_ weights: inout [String: MLXArray]) throws {
++        for key in weights.keys.sorted() where key.hasSuffix("ngram_embedding.weight_scale") {
++            let table = try ngramEmbedding(forKey: key)
++            let prefix = key.dropLast("weight_scale".count)
++            let fp8 = weights.contains { name, value in
++                name.hasPrefix(prefix) && name.hasSuffix(".weight") && value.dtype == .uint8
++            }
++            guard table.rowsPerShard != nil, !fp8 else { continue }
++            table._outputScale = weights.removeValue(forKey: key)
++        }
++    }
++
++    /// Name the checkpoint's n-gram shards `prefix.{i}`, the model's shard tables, without
++    /// touching their data, so they stay checkpoint tensors.
++    private static func keepShards(
++        _ checkpoint: inout ModelCheckpoint, _ weights: inout [String: MLXArray], prefix: String,
++        count: Int, table: Qwen4ExpNGramEmbedding, rows: Int
++    ) throws {
++        guard count == table.ngramEmbedding.count else {
++            throw ModelFactoryError.invalidConfiguration(
++                "qwen4_exp: \(prefix) has \(count) shards, split_ngram_parts is "
++                    + "\(table.ngramEmbedding.count)")
++        }
++        try moveQuantization(
++            &checkpoint, from: (0 ..< count).map { "\(prefix)shards.\($0)" },
++            to: (0 ..< count).map { "\(prefix)\($0)" })
++        for i in 0 ..< count {
++            for name in ["weight", "scales", "biases"] {
++                guard let shard = weights.removeValue(forKey: "\(prefix)shards.\(i).\(name)")
++                else { continue }
++                guard shard.dim(0) == rows else {
++                    throw ModelFactoryError.invalidConfiguration(
++                        "qwen4_exp: \(prefix)shards.\(i).\(name) has \(shard.dim(0)) rows, "
++                            + "expected \(rows)")
++                }
++                weights["\(prefix)\(i).\(name)"] = shard
++            }
++        }
++    }
++
+     // Norms stored as `w` for a `1 + w` scale; `linear_attn.norm` is not one.
+     private static let foldOne = [
+         "q_layernorm.weight", "k_layernorm.weight", "q_norm.weight", "k_norm.weight",

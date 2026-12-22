@@ -1,0 +1,145 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index ea88035..95f5420 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -2264,19 +2264,29 @@ package final class Qwen4ExpModelInner: Module {
+         return (hyperConnectionMixer(h).mixed, h)
+     }
+ 
+-    /// The last mixed row of the prompt `ids` `[1, L]` and the streams of every row, which an
+-    /// MTP head reads, prefilled in the chunks of `prefill`.
+-    package func prefillStreams(_ ids: MLXArray, cache: [KVCache], prefill: PrefillParameters)
+-        throws -> (mixed: MLXArray, streams: MLXArray)
+-    {
++    /// The last mixed row of the prompt `ids` `[1, L]` and the streams of every row, which an MTP head reads, prefilled in the chunks of `prefill`. Optional `embeddings` and `positions` slice per chunk for multimodal prompts.
++    package func prefillStreams(
++        _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache],
++        positions: MLXArray? = nil, prefill: PrefillParameters
++    ) throws -> (mixed: MLXArray, streams: MLXArray) {
+         var streams = [MLXArray]()
+         let total = ids.dim(1)
+         let processed = try prefill.forEachChunk(total: total) { range in
+-            streams.append(forward(ids[0..., range], cache: cache).streams)
++            streams.append(
++                forward(
++                    ids[0..., range],
++                    embeddings: embeddings.map { $0[0..., range, 0...] },
++                    cache: cache,
++                    positions: positions.map { $0[0..., range, 0...] }
++                ).streams)
+             asyncEval(cache, streams)
+         }
+         if processed > 0 { eval(cache) }
+-        let last = forward(ids[0..., processed...], cache: cache)
++        let last = forward(
++            ids[0..., processed...],
++            embeddings: embeddings.map { $0[0..., processed..., 0...] },
++            cache: cache,
++            positions: positions.map { $0[0..., processed..., 0...] })
+         streams.append(last.streams)
+         prefill.progress?(total, total)
+         return (last.mixed[0..., (-1)..., 0...], concatenated(streams, axis: 1))
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoE.swift b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+index 24745dc..a5581e6 100644
+--- a/Libraries/MLXVLM/Models/Qwen4MoE.swift
++++ b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+@@ -224,6 +224,24 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider,
+         let positions = positionIds.transposed(1, 2, 0)
+ 
+         let cache = cache.isEmpty ? nil : cache
++        if state?[mtpEmitFlagKey] == true {
++            let hidden: MLXArray
++            let streams: MLXArray
++            if let cache {
++                (hidden, streams) = try model.prefillStreams(
++                    tokens, embeddings: embeddings, cache: cache, positions: positions,
++                    prefill: prefill)
++            } else {
++                let output = model.forward(
++                    tokens, embeddings: embeddings, cache: nil, positions: positions)
++                hidden = output.mixed[0..., (-1)..., 0...]
++                streams = output.streams
++                prefill.progress?(tokens.dim(1), tokens.dim(1))
++            }
++            return .logits(
++                LMOutput(
++                    logits: logits(hidden), state: qwen4ExpMTPState(state, streams: streams)))
++        }
+         func forward(_ range: Range<Int>) -> MLXArray {
+             model(
+                 tokens[0..., range], embeddings: embeddings[0..., range, 0...], cache: cache,
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+index 58e35b4..a2b0518 100644
+--- a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+@@ -5,8 +5,7 @@ import MLX
+ import MLXLMCommon
+ import MLXNN
+ 
+-/// The MTP head of a Qwen4 MoE checkpoint, drafting one token a round for a target that reads
+-/// images and video. Media turns run without speculation.
++/// The MTP head of a Qwen4 MoE checkpoint, drafting tokens for a target that reads text, images, and video.
+ ///
+ /// The head reads the target's hyper-connection streams. The target rewinds a rejected draft
+ /// with the recurrent checkpoint it keeps in the verify step.
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index 529d075..84189d5 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -1611,4 +1611,56 @@ final class Qwen4MoETests: XCTestCase {
+         let difference = abs(actual.asType(.float32) - expected).max().item(Float.self)
+         XCTAssertLessThan(difference, 2e-2)
+     }
++
++    /// An image prompt with `mtpEmitFlagKey` set emits streams for every prompt token in both unchunked and chunked prefill, and lets `MTPSpeculativeTokenIterator` speculate without dropping into passthrough.
++    func testImagePromptEmitsMTPStreamsAndSpeculates() throws {
++        let model = try referenceModel()
++        let promptLength = Qwen4MoEReferenceValues.prefill
++        let input = LMInput(
++            text: .init(tokens: tokens[0..., ..<promptLength]), image: image)
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        let tolerance = MatmulPrecision.tolerance(float32: 1e-4, reduced: 2e-3)
++
++        func prepareImage(_ parameters: PrefillParameters) throws -> LMOutput {
++            let cache = try model.newCache(parameters: nil)
++            let result = try model.prepare(
++                input, cache: cache, state: state, prefill: parameters)
++            guard case .logits(let output) = result else {
++                throw XCTSkip("expected logits from multimodal prepare")
++            }
++            return output
++        }
++
++        let whole = try prepareImage(PrefillParameters(chunking: .unchunked))
++        let chunked = try prepareImage(PrefillParameters(stepSize: 4))
++        let wholeStreams = try XCTUnwrap(whole.state?[mtpLastHiddenStatesKey])
++        let chunkedStreams = try XCTUnwrap(chunked.state?[mtpLastHiddenStatesKey])
++        XCTAssertEqual(wholeStreams.shape, [1, promptLength, 4 * 64])
++        XCTAssertEqual(chunkedStreams.shape, wholeStreams.shape)
++        XCTAssertTrue(
++            allClose(chunked.logits, whole.logits, rtol: tolerance, atol: tolerance)
++                .item(Bool.self))
++        XCTAssertTrue(
++            allClose(chunkedStreams, wholeStreams, rtol: tolerance, atol: tolerance)
++                .item(Bool.self))
++
++        MLXRandom.seed(9)
++        let drafter = Qwen4MoEMTPDraftModel(try configuration().text)
++        eval(drafter)
++        let parameters = GenerateParameters(
++            maxTokens: 6, temperature: 0, prefill: PrefillParameters(stepSize: 4))
++
++        var plain = try TokenIterator(input: input, model: model, parameters: parameters)
++        let expected = Array(AnyIterator { plain.next() })
++
++        var speculative = try MTPSpeculativeTokenIterator(
++            input: input, mainModel: model, drafter: drafter, parameters: parameters,
++            blockSize: 2)
++        let generated = Array(AnyIterator { speculative.next() })
++
++        XCTAssertEqual(generated, expected)
++        XCTAssertNil(speculative.passthroughReason)
++        XCTAssertGreaterThan(speculative.proposedDraftTokens, 0)
++    }
+ }

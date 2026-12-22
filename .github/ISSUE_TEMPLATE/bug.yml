@@ -1,0 +1,38 @@
+name: Bug report
+description: Something in oiu does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not paste conversation history, prompt text, API keys, or private code. Report a security problem privately: see SECURITY.md.
+  - type: textarea
+    id: version
+    attributes:
+      label: oiu --version --json
+      description: The output of oiu --version --json.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: oiu doctor --json
+      description: The output of oiu doctor --json. Remove any paths you do not want to share.
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Mac and macOS version
+      description: For example, MacBook Pro M4 32 GB, macOS 15.4.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps
+      description: The commands you ran, what you expected, and what happened instead.
+    validations:
+      required: true

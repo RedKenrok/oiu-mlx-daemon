@@ -1,0 +1,206 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 617359f..9397918 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -1217,6 +1217,29 @@ private final class Qwen4ExpGatedDeltaNet: Module {
+             }
+             return (outProj(step.y), step.convState, step.state)
+         }
++        // A prompt step runs the steps around mlx's recurrence kernel as two kernels.
++        if mask == nil, lengths == nil, checkpoint == nil, !training,
++            qwen4ExpSupportsGatedDeltaNetPrompt(
++                qkv: projected[0], z: projected[1], convState: convState,
++                convWeight: conv1d.weight, normWeight: norm.weight, keyHeads: numKeyHeads,
++                valueHeads: numValueHeads, keyHeadDim: keyHeadDim, valueHeadDim: valueHeadDim,
++                sigmoidGate: norm.sigmoidGate)
++        {
++            let (q, k, v) = qwen4ExpGatedDeltaNetPrework(
++                qkv: projected[0],
++                convState: convState ?? initialStates(batch: B, dtype: x.dtype).conv,
++                convWeight: conv1d.weight, keyHeads: numKeyHeads, valueHeads: numValueHeads,
++                keyHeadDim: keyHeadDim, valueHeadDim: valueHeadDim)
++            // Copy the last rows out of the prompt chunk so the cache never retains the chunk.
++            let newConvState = copyRows(projected[0], (S - (convKernelSize - 1)) ..< S)
++            let (y, state) = gatedDeltaUpdate(
++                q: q, k: k, v: v, a: projected[3], b: projected[2], aLog: aLog, dtBias: dtBias,
++                state: recurrentState)
++            let gated = qwen4ExpGatedDeltaNetNormGate(
++                y, z: projected[1], normWeight: norm.weight, eps: norm.eps,
++                valueHeads: numValueHeads, valueHeadDim: valueHeadDim)
++            return (outProj(gated), newConvState, state)
++        }
+ 
+         var mixedQKV = projected[0]
+         let z = projected[1].reshaped(B, S, numValueHeads, valueHeadDim)
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptGatedDeltaNet.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptGatedDeltaNet.swift
+new file mode 100644
+index 0000000..75302eb
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptGatedDeltaNet.swift
+@@ -0,0 +1,166 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++
++/// Prompt-step Metal kernels for Qwen4Exp Gated DeltaNet prework and gated RMSNorm.
++private final class GatedDeltaNetPromptKernels: Sendable {
++    static let shared = GatedDeltaNetPromptKernels()
++
++    let prework: MLXFast.MLXFastKernel
++    let normGate: MLXFast.MLXFastKernel
++
++    private init() {
++        prework = MLXFast.metalKernel(
++            name: "qwen4_exp_gated_delta_net_prework",
++            inputNames: ["qkv", "conv_state", "conv_w", "params"],
++            outputNames: ["q_out", "k_out", "v_out"], source: gatedDeltaNetPreworkSource,
++            header: mlxOperationsHeader)
++        normGate = MLXFast.metalKernel(
++            name: "qwen4_exp_gated_delta_net_norm_gate",
++            inputNames: ["y", "z", "norm_w", "eps"], outputNames: ["out"],
++            source: gatedDeltaNetNormGateSource, header: mlxOperationsHeader)
++    }
++}
++
++/// One simdgroup per (token, conv head) of a prompt step: depthwise conv over the window of the
++/// token and its silu, then q and k RMSNorm without weight times their scale.
++private let gatedDeltaNetPreworkSource = """
++        constexpr int C = 2 * HK * DK + HV * DV;
++        constexpr int N = DK / 32;
++        uint lane = thread_index_in_simdgroup;
++        int head = thread_position_in_grid.x / 32;
++        int t = thread_position_in_grid.y;
++        bool is_q = head < HK;
++        bool is_k = head >= HK && head < 2 * HK;
++        int c0 = is_q ? head * DK
++            : is_k ? HK * DK + (head - HK) * DK
++                   : 2 * HK * DK + (head - 2 * HK) * DV;
++        float xs[N];
++        float acc = 0;
++        for (int i = 0; i < N; i++) {
++            int c = c0 + lane * N + i;
++            float sum = 0.0;
++            for (int j = 0; j < KS; j++) {
++                int row = t + j;
++                T x = row < KS - 1 ? conv_state[row * C + c] : qkv[(row - (KS - 1)) * C + c];
++                sum += static_cast<float>(x) * conv_w[c * KS + j];
++            }
++            T conv = static_cast<T>(sum);
++            T act = conv * mlx_sigmoid(conv);
++            xs[i] = act;
++            acc += xs[i] * xs[i];
++        }
++        if (is_q || is_k) {
++            acc = simd_sum(acc);
++            float inv = metal::precise::rsqrt(acc / DK + params[0]);
++            T scale = static_cast<T>(is_q ? params[1] : params[2]);
++            device float* out = (is_q ? q_out : k_out)
++                + (t * HK + (is_q ? head : head - HK)) * DK + lane * N;
++            for (int i = 0; i < N; i++) {
++                out[i] = static_cast<float>(scale * static_cast<T>(xs[i] * inv));
++            }
++        } else {
++            device T* out = v_out + (t * HV + head - 2 * HK) * DV + lane * N;
++            for (int i = 0; i < N; i++) out[i] = static_cast<T>(xs[i]);
++        }
++    """
++
++/// One simdgroup per (token, value head) of a prompt step: float32 recurrence output rounded to
++/// the input dtype, RMSNorm with weight, then out * sigmoid(z) (Qwen4) or out * silu(z) (Qwen3.5)
++/// in float32.
++private let gatedDeltaNetNormGateSource = """
++        constexpr int N = DV / 32;
++        uint lane = thread_index_in_simdgroup;
++        int h = thread_position_in_grid.x / 32;
++        int t = thread_position_in_grid.y;
++        int base = (t * HV + h) * DV + lane * N;
++        float xs[N];
++        float acc = 0;
++        for (int i = 0; i < N; i++) {
++            xs[i] = static_cast<T>(y[base + i]);
++            acc += xs[i] * xs[i];
++        }
++        acc = simd_sum(acc);
++        float inv = metal::precise::rsqrt(acc / DV + eps[0]);
++        for (int i = 0; i < N; i++) {
++            T o = norm_w[lane * N + i] * static_cast<T>(xs[i] * inv);
++            float zf = static_cast<float>(z[base + i]);
++            float zg = SIGMOID_GATE ? mlx_sigmoid(zf) : (zf * mlx_sigmoid(zf));
++            out[base + i] = static_cast<T>(static_cast<float>(o) * zg);
++        }
++    """
++
++/// Whether the shared Gated DeltaNet prompt kernels accept these tensor shapes and dtypes.
++package func qwenGatedDeltaNetSupportsPrompt(
++    qkv: MLXArray, z: MLXArray, convState: MLXArray?, convWeight: MLXArray,
++    normWeight: MLXArray, keyHeads: Int, valueHeads: Int, keyHeadDim: Int, valueHeadDim: Int
++) -> Bool {
++    let dtype = qkv.dtype
++    let channels = 2 * keyHeads * keyHeadDim + valueHeads * valueHeadDim
++    let kernelSize = convWeight.dim(1)
++    return runsDecodeKernels(dtype) && qkv.dim(0) == 1 && qkv.dim(1) > qwen4ExpKernelRows
++        && qkv.dim(2) == channels && valueHeads % keyHeads == 0 && keyHeadDim == valueHeadDim
++        && hasFastGatedDelta(
++            keyHeads: keyHeads, keyDim: keyHeadDim, valueHeads: valueHeads,
++            valueDim: valueHeadDim)
++        && convWeight.dtype == dtype && convWeight.shape == [channels, kernelSize, 1]
++        && kernelSize >= 2
++        && (convState.map { $0.dtype == dtype && $0.shape == [1, kernelSize - 1, channels] }
++            ?? true)
++        && z.dtype == dtype && normWeight.dtype == dtype
++}
++
++/// Whether the Gated DeltaNet prompt kernels run for Qwen4Exp.
++func qwen4ExpSupportsGatedDeltaNetPrompt(
++    qkv: MLXArray, z: MLXArray, convState: MLXArray?, convWeight: MLXArray,
++    normWeight: MLXArray, keyHeads: Int, valueHeads: Int, keyHeadDim: Int, valueHeadDim: Int,
++    sigmoidGate: Bool
++) -> Bool {
++    guard Qwen4PromptKernels.enabled.contains(.gatedDeltaNet), sigmoidGate else { return false }
++    return qwenGatedDeltaNetSupportsPrompt(
++        qkv: qkv, z: z, convState: convState, convWeight: convWeight, normWeight: normWeight,
++        keyHeads: keyHeads, valueHeads: valueHeads, keyHeadDim: keyHeadDim,
++        valueHeadDim: valueHeadDim)
++}
++
++/// The conv, silu and q and k norms of a Gated DeltaNet prompt step in one kernel.
++package func qwen4ExpGatedDeltaNetPrework(
++    qkv: MLXArray, convState: MLXArray, convWeight: MLXArray, keyHeads: Int, valueHeads: Int,
++    keyHeadDim: Int, valueHeadDim: Int
++) -> (q: MLXArray, k: MLXArray, v: MLXArray) {
++    let tokens = qkv.dim(1)
++    let invScale = pow(Float(keyHeadDim), -0.5)
++    let out = GatedDeltaNetPromptKernels.shared.prework(
++        [qkv, convState, convWeight, MLXArray([1e-6 * invScale * invScale, invScale * invScale, invScale])],
++        template: [
++            ("T", qkv.dtype), ("HK", keyHeads), ("HV", valueHeads), ("DK", keyHeadDim),
++            ("DV", valueHeadDim), ("KS", convWeight.dim(1)),
++        ],
++        grid: (32 * (2 * keyHeads + valueHeads), tokens, 1),
++        threadGroup: (32, 1, 1),
++        outputShapes: [
++            [1, tokens, keyHeads, keyHeadDim], [1, tokens, keyHeads, keyHeadDim],
++            [1, tokens, valueHeads, valueHeadDim],
++        ],
++        outputDTypes: [.float32, .float32, qkv.dtype])
++    return (out[0], out[1], out[2])
++}
++
++/// The gated RMSNorm of a Gated DeltaNet prompt step in one kernel.
++package func qwen4ExpGatedDeltaNetNormGate(
++    _ y: MLXArray, z: MLXArray, normWeight: MLXArray, eps: Float, valueHeads: Int,
++    valueHeadDim: Int, sigmoidGate: Bool = true
++) -> MLXArray {
++    let tokens = y.dim(1)
++    return GatedDeltaNetPromptKernels.shared.normGate(
++        [y, z, normWeight, MLXArray([eps])],
++        template: [
++            ("T", z.dtype), ("HV", valueHeads), ("DV", valueHeadDim),
++            ("SIGMOID_GATE", sigmoidGate),
++        ],
++        grid: (32 * valueHeads, tokens, 1),
++        threadGroup: (32, 1, 1),
++        outputShapes: [[1, tokens, valueHeads * valueHeadDim]],
++        outputDTypes: [z.dtype])[0]
++}

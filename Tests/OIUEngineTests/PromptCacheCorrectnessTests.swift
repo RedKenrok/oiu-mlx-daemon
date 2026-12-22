@@ -1,0 +1,921 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import MLX
+import MLXLMCommon
+import Testing
+import UniformTypeIdentifiers
+import os
+
+@testable import OIUConfig
+@testable import OIUEngine
+@testable import OIUPrompt
+@testable import OIUProtocol
+
+/// What the checkpoint that OIU_TEST_MODEL names supports, read from its files without loading weights.
+///
+/// The tests use this in their conditions, so a test that cannot run on a checkpoint shows up as
+/// skipped. An early return inside the test would count as passed.
+enum TestCheckpoint {
+    /// The model folder, or nil when OIU_TEST_MODEL is not set.
+    static let directory: URL? = ProcessInfo.processInfo.environment["OIU_TEST_MODEL"].map {
+        URL(fileURLWithPath: Configuration.expand($0))
+    }
+
+    /// The contents of the checkpoint's `config.json`.
+    static var configuration: [String: Any] {
+        guard let directory,
+            let data = try? Data(contentsOf: directory.appendingPathComponent("config.json"))
+        else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+
+    /// The architecture name, such as `qwen3_5`.
+    static var modelType: String { configuration["model_type"] as? String ?? "" }
+
+    /// Whether the checkpoint reads images.
+    static var hasVision: Bool { configuration["vision_config"] is [String: Any] }
+
+    /// Whether the checkpoint declares or ships an MTP head.
+    static var hasMTPHead: Bool {
+        let text = configuration["text_config"] as? [String: Any]
+        let layers = (text?["mtp_num_hidden_layers"] ?? configuration["mtp_num_hidden_layers"]) as? NSNumber
+        return (layers?.intValue ?? 0) > 0 || directory.map(ModelCatalog.hasMTPHead) ?? false
+    }
+
+    /// Whether `kv_bits = 8` has a layer to store in 8 bits. Every attention layer of Qwen4 and
+    /// Inkling 2 pairs its keys and values with a second cache, and those layers stay 16-bit.
+    static var hasPlainKeyValueCache: Bool {
+        !modelType.hasPrefix("qwen4") && !modelType.hasPrefix("inkling2")
+    }
+
+    /// Whether the library knows how this model marks its reasoning. Gemma 3 does not reason.
+    static var hasReasoning: Bool { !modelType.hasPrefix("gemma3") }
+}
+
+/// Checks that a prompt read through the prompt cache gives the same predictions
+/// as the same prompt read from scratch, as docs/technical/correctness.md describes.
+///
+/// The test feeds a fixed answer after each prompt (teacher forcing) and compares
+/// the log-probabilities at every answer position. Two fresh reads with different
+/// chunk sizes give the noise level. The cached read passes when it stays within
+/// twice that noise, and when its top token agrees wherever the reference's lead is
+/// larger than the noise.
+///
+/// It needs a model, so it only runs when OIU_TEST_MODEL names a model directory:
+/// `TEST_RUNNER_OIU_TEST_MODEL=~/Code/_models/Qwen3.5-0.8B-OptiQ-4bit make test`.
+/// When OIU_TEST_REQUEST also names a request body that a daemon recorded with
+/// `record_requests`, the same check runs on that real, longer conversation.
+@Suite(.enabled(if: ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] != nil), .serialized)
+struct PromptCacheCorrectnessTests {
+    static let system =
+        "You are a coding agent working in a Go project. "
+        + String(repeating: "Read the files before you change them, and keep every change small. ", count: 30)
+    /// Returns a sample tool definition for cache correctness tests.
+    static var tool: [String: Any] {
+        [
+            "type": "function",
+            "function": [
+                "name": "bash", "description": "Run shell commands",
+                "parameters": [
+                    "type": "object", "properties": ["commands": ["type": "array", "items": ["type": "string"]]],
+                    "required": ["commands"],
+                ],
+            ],
+        ]
+    }
+
+    /// The template prints tool keys in input order. Keep the prompt stable across test processes.
+    static func request(_ messages: [[String: Any]]) throws -> ChatRequest {
+        let body: [String: Any] = ["model": "m", "messages": messages, "tools": [tool], "reasoning_effort": "none"]
+        return try ChatRequest.parse(try JSONSerialization.data(withJSONObject: body, options: .sortedKeys))
+    }
+
+    /// Returns the opening conversation messages.
+    static var question: [[String: Any]] {
+        [["role": "system", "content": system], ["role": "user", "content": "List the files in this project."]]
+    }
+
+    /// Returns a multi-turn conversation ending with a tool response.
+    static var toolStep: [[String: Any]] {
+        question + [
+            [
+                "role": "assistant", "content": "",
+                "tool_calls": [
+                    [
+                        "id": "c1", "type": "function",
+                        "function": ["name": "bash", "arguments": "{\"commands\":[\"ls\"]}"],
+                    ]
+                ],
+            ],
+            ["role": "tool", "tool_call_id": "c1", "content": "README.md\nmain.go\ngo.mod"],
+        ]
+    }
+
+    /// Returns a second conversation sharing the same system prompt.
+    static var otherQuestion: [[String: Any]] {
+        [["role": "system", "content": system], ["role": "user", "content": "What does main.go do?"]]
+    }
+
+    /// The Jinja template that OIU_TEST_CHAT_TEMPLATE names, for a checkpoint that ships none.
+    ///
+    /// Qwen4 checkpoints have no Jinja template, so without it every Qwen4 test here fails to
+    /// render. `oiu models template` saves the published template, and its path goes here.
+    static let testChatTemplate = ProcessInfo.processInfo.environment["OIU_TEST_CHAT_TEMPLATE"]
+
+    /// Loads the model that OIU_TEST_MODEL names, with a renderer for its chat template.
+    ///
+    /// It loads as the daemon does. Qwen4 keeps its lookup tables in the checkpoint file
+    /// only then, and would otherwise not fit in memory on a 32 GB Mac.
+    static func load() async throws -> (ModelContainer, PromptRenderer) {
+        let path = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+        let directory = URL(fileURLWithPath: path)
+        let container = try await loadModelContainer(
+            from: LocalFilesOnly(), using: TransformersTokenizerLoader(),
+            configuration: ModelConfiguration(
+                directory: directory, embeddingStorage: Engine.embeddingStorage(for: directory)))
+        let backed = try await container.memory().backed
+        await MLXProcessSettings.shared.applyBackedTablesLimit(backedTableBytes: backed)
+        let rawTokenizer = await container.tokenizer
+        let tokenizer: any PromptTokenizer =
+            (rawTokenizer as? any PromptTokenizer) ?? MLXPromptTokenizer(base: rawTokenizer)
+        let renderer = try PromptRenderer(
+            modelDirectory: directory, tokenizer: tokenizer, chatTemplate: testChatTemplate)
+        return (container, renderer)
+    }
+
+    /// Generates a solid-colored PNG of size 64x64 for image cache correctness tests.
+    static func solidPNG(red: CGFloat, green: CGFloat, blue: CGFloat) throws -> Data {
+        let width = 64
+        let height = 64
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard
+            let context = CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: space,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { throw APIError.server("Could not allocate test CGContext.") }
+        context.setFillColor(red: red, green: green, blue: blue, alpha: 1)
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        guard let image = context.makeImage() else { throw APIError.server("Could not make test CGImage.") }
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil)
+        else { throw APIError.server("Could not create PNG destination.") }
+        CGImageDestinationAddImage(destination, image, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            throw APIError.server("Could not finalize test PNG.")
+        }
+        return data as Data
+    }
+
+    /// Verifies that an image prompt reuses its cached image KV on turn 2, while replacing only the
+    /// image with a different image never reuses the old image's cache.
+    @Test(.enabled(if: TestCheckpoint.hasVision, "The checkpoint reads no images."))
+    func cachedImagePromptsMatchFreshAndSeparateDifferentImages() async throws {
+        let (container, renderer) = try await Self.load()
+        let isVLM = await container.perform { $0.processor is any ImagePromptPreparing }
+        try #require(isVLM, "the checkpoint declares a vision tower, but its image processor did not load")
+
+        let redURL = "data:image/png;base64," + (try Self.solidPNG(red: 1, green: 0, blue: 0)).base64EncodedString()
+        let blueURL = "data:image/png;base64," + (try Self.solidPNG(red: 0, green: 0, blue: 1)).base64EncodedString()
+
+        let redTurn1 = try renderer.render(
+            try Self.request([
+                ["role": "system", "content": Self.system],
+                [
+                    "role": "user",
+                    "content": [
+                        ["type": "image_url", "image_url": ["url": redURL]],
+                        ["type": "text", "text": "What solid color is this image?"],
+                    ],
+                ],
+            ]))
+        let redTurn2 = try renderer.render(
+            try Self.request([
+                ["role": "system", "content": Self.system],
+                [
+                    "role": "user",
+                    "content": [
+                        ["type": "image_url", "image_url": ["url": redURL]],
+                        ["type": "text", "text": "What solid color is this image?"],
+                    ],
+                ],
+                ["role": "assistant", "content": "The image is solid red."],
+                ["role": "user", "content": "Is it bright or dark?"],
+            ]))
+        let blueTurn1 = try renderer.render(
+            try Self.request([
+                ["role": "system", "content": Self.system],
+                [
+                    "role": "user",
+                    "content": [
+                        ["type": "image_url", "image_url": ["url": blueURL]],
+                        ["type": "text", "text": "What solid color is this image?"],
+                    ],
+                ],
+            ]))
+
+        // Rendering on the preparation queue must not build MLX arrays yet; they are deferred until EngineActor.
+        #expect(redTurn1.pendingImages != nil)
+        // Same text with a different image must diverge at the very first image patch key.
+        #expect(redTurn1.tokens == blueTurn1.tokens)
+        #expect(redTurn1.cacheKeys != blueTurn1.cacheKeys)
+        let firstImageStart = try #require(redTurn1.imageRanges.first?.lowerBound)
+        #expect(commonPrefixLength(redTurn1.cacheKeys, blueTurn1.cacheKeys) == firstImageStart)
+
+        let results = try await Self.compare(
+            in: container, first: redTurn1, cases: [("image-hit", redTurn2, .hit), ("image-diff", blueTurn1, .branch)])
+        print("image prompt cache correctness: " + results.joined(separator: "; "))
+    }
+
+    @Test func cachedPromptsMatchFreshPrompts() async throws {
+        let (container, renderer) = try await Self.load()
+        let first = try renderer.render(Self.request(Self.question))
+        let second = try renderer.render(Self.request(Self.toolStep))
+        let other = try renderer.render(Self.request(Self.otherQuestion))
+        let results = try await Self.compare(
+            in: container, first: first, cases: [("hit", second, .hit), ("branch", other, .branch)])
+        // The daemon turns the SSD cache off for models whose cache layers it cannot store, so the
+        // disk path only runs where the daemon would use it.
+        let (diskSupported, modelType) = try await container.perform { context in
+            let layers = try context.model.newCache(parameters: nil)
+            let supported = DiskCache.supports(layers, snapshotLayers: PromptCache.Entry(layers: layers).snapshotLayers)
+            let configData = try? Data(
+                contentsOf: URL(
+                    fileURLWithPath: Configuration.expand(
+                        ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+                ).appendingPathComponent("config.json"))
+            let raw = configData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+            return (supported, raw?["model_type"] as? String ?? "")
+        }
+        // Qwen3.5, Qwen4, and Gemma3 checkpoints must support SSD cache persistence.
+        let expectsDisk =
+            modelType.hasPrefix("qwen3_5") || modelType.hasPrefix("qwen4") || modelType.hasPrefix("gemma3")
+        if expectsDisk {
+            #expect(diskSupported, "expected SSD cache support for model_type \(modelType)")
+        }
+        var diskResults = ["disk: not run (the SSD cache cannot store this model's cache layers)"]
+        if diskSupported {
+            diskResults = try await Self.compare(
+                in: container, first: first, cases: [("disk", second, .disk)], throughDisk: true)
+        }
+        print("prompt cache correctness: " + (results + diskResults).joined(separator: "; "))
+    }
+
+    /// Exercises MTP drafting (zero, partial, and full acceptance across rewind steps) and checks
+    /// that the next cached turn still matches a fresh read, plus checks that 10 MTP-rewind turns
+    /// do not leak GPU active memory after the second turn.
+    @Test(.enabled(if: TestCheckpoint.hasMTPHead, "The checkpoint has no MTP head."))
+    func mtpDraftsAndRetainedMemoryMatchFresh() async throws {
+        let modelPath = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+
+        var configuration = Configuration()
+        configuration.model = modelPath
+        configuration.chatTemplate = Self.testChatTemplate
+        configuration.cacheDirectory =
+            FileManager.default.temporaryDirectory
+            .appendingPathComponent("oiu-mtp-correct-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+        configuration.ssdCacheGB = 0
+        configuration.mtp = true
+        configuration.mtpDrafts = 2
+        configuration.keepWarmSeconds = 0
+
+        let engine = try await Engine.load(configuration)
+        try #require(engine.hasDrafter, "the checkpoint has an MTP head, but the drafter did not load")
+
+        // Run turn 1 with MTP enabled, then turn 2 reusing turn 1's cache, and verify logits match fresh.
+        let req1 = try Self.request(Self.question)
+        let req2 = try Self.request(Self.toolStep)
+        let prompt1 = try engine.renderer.render(req1)
+        let prompt2 = try engine.renderer.render(req2)
+
+        let summary1 = try await engine.generate(prompt: prompt1, request: req1, maxTokens: 8) { _ in }
+        #expect(summary1.generatedTokens > 0)
+
+        let (diff, noise) = try await engine.performForTesting { context, cache, _ -> (Float, Float) in
+            let answer = context.tokenizer.encode(text: "README.md main.go", addSpecialTokens: false)
+            let reference = try Self.answerLogProbabilities(
+                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                prompt: prompt2, answer: answer, stepSize: 512)
+            let alt64 = try Self.answerLogProbabilities(
+                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                prompt: prompt2, answer: answer, stepSize: 64)
+            // Also measure with a prime chunk size so non-tile-aligned bfloat16 chunking noise is captured.
+            let alt7 = try Self.answerLogProbabilities(
+                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                prompt: prompt2, answer: answer, stepSize: 7)
+            let noise = max(Self.difference(reference, alt64), Self.difference(reference, alt7))
+            let lease = try cache.lease(tokens: prompt2.cacheKeys, key: nil) {
+                try context.model.newCache(parameters: nil)
+            }
+            let pos = try Engine.readToSnapshots(
+                prompt2, from: lease, model: context.model, stepSize: 512, snapshotInterval: 0)
+            let state = pos > 0 ? lease.entry.states[pos] : nil
+            let cachedAfterMTP = try Self.answerLogProbabilities(
+                model: context.model, cache: lease.entry.layers, state: state, from: pos,
+                prompt: prompt2, answer: answer, stepSize: 512)
+            cache.discard(lease)
+            return (Self.difference(reference, cachedAfterMTP), noise)
+        }
+        #expect(diff <= 2 * max(noise, 1e-3), "post-MTP cached diff \(diff) exceeded noise \(noise)")
+
+        // Retained memory: 10 short turns ending after MTP verification/rewind; active memory must not grow after turn 2.
+        var activeSamples: [Int] = []
+        for turnIndex in 0..<10 {
+            let prompt = try engine.renderer.render(
+                try Self.request([
+                    ["role": "system", "content": Self.system],
+                    ["role": "user", "content": "Turn \(turnIndex): list files."],
+                ]))
+            _ = try await engine.generate(prompt: prompt, request: req1, maxTokens: 4) { _ in }
+            await engine.releaseCaches()
+            Stream.gpu.synchronize()
+            Memory.clearCache()
+            activeSamples.append(Memory.activeMemory)
+        }
+        let baselineAfterTurn2 = activeSamples[2]
+        let peakAfterTurn2 = activeSamples[3...].max() ?? baselineAfterTurn2
+        // Allow up to 8 MiB jitter for allocator rounding, catching unbounded per-turn retention.
+        #expect(
+            peakAfterTurn2 - baselineAfterTurn2 <= 8 * 1024 * 1024,
+            "active memory grew across 10 MTP turns: samples=\(activeSamples)")
+        print(
+            "mtp drafts and retained memory: diff=\(diff) noise=\(noise) activeAfterTurn2=\(baselineAfterTurn2) peak=\(peakAfterTurn2)"
+        )
+    }
+
+    /// Verifies that a failed switch to a broken model B leaves a subsequent reload of model A
+    /// producing the same predictions as a fresh load of model A, and that process warm-up does
+    /// not alter prompt predictions.
+    @Test func failedSwitchAndProcessHistoryMatchFresh() async throws {
+        let modelPath = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+        let tempRoot = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "oiu-switch-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let brokenDir = tempRoot.appendingPathComponent("BrokenB")
+        try FileManager.default.createDirectory(at: brokenDir, withIntermediateDirectories: true)
+        try Data("{\"model_type\":\"nonexistent_arch\"}".utf8).write(
+            to: brokenDir.appendingPathComponent("config.json"))
+        try Data("{}".utf8).write(to: brokenDir.appendingPathComponent("tokenizer.json"))
+        try Data().write(to: brokenDir.appendingPathComponent("weights.safetensors"))
+
+        var configA = Configuration()
+        configA.model = modelPath
+        configA.chatTemplate = Self.testChatTemplate
+        configA.cacheDirectory = tempRoot.appendingPathComponent("cache").path
+        configA.ssdCacheGB = 0
+        configA.keepWarmSeconds = 0
+
+        var configB = configA
+        configB.model = brokenDir.path
+
+        let host = ModelHost()
+        let prompt: RenderedPrompt
+        let answer: [Int]
+        let freshValues: [Float]
+        let freshShape: [Int]
+        let noise: Float
+        let warmUpDiff: Float
+        let emptyVerifyDiff: Float
+        // The first engine lives only in this block. A reference that outlives it keeps the
+        // model's weights alive, so the reload below would hold two copies, and two copies of
+        // Qwen4 do not fit in the GPU working set of a 32 GB Mac.
+        do {
+            let engineA1 = try #require(try await host.loadHosted(for: configA) as? Engine)
+            prompt = try engineA1.renderer.render(Self.request(Self.question))
+            (answer, freshValues, freshShape, noise) = try await engineA1.performForTesting {
+                context, _, _ -> ([Int], [Float], [Int], Float) in
+                let answer = context.tokenizer.encode(text: "README.md main.go", addSpecialTokens: false)
+                let freshLogits = try Self.answerLogProbabilities(
+                    model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                    prompt: prompt, answer: answer, stepSize: 512)
+                let alt = try Self.answerLogProbabilities(
+                    model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                    prompt: prompt, answer: answer, stepSize: 64)
+                eval(freshLogits)
+                return (answer, freshLogits.asArray(Float.self), freshLogits.shape, Self.difference(freshLogits, alt))
+            }
+
+            // Process history: another warm-up must not drift the first prompt's predictions.
+            try await engineA1.warmUp()
+            warmUpDiff = try await engineA1.performForTesting { context, _, _ -> Float in
+                let afterWarmUp = try Self.answerLogProbabilities(
+                    model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                    prompt: prompt, answer: answer, stepSize: 512)
+                let reference = MLXArray(freshValues, freshShape)
+                return Self.difference(reference, afterWarmUp)
+            }
+            #expect(warmUpDiff <= 2 * max(noise, 1e-3), "process history warmUp diff \(warmUpDiff) > noise \(noise)")
+
+            // Process history: an empty multi-token verification call must not drift later predictions.
+            emptyVerifyDiff = try await engineA1.performForTesting { context, _, drafter -> Float in
+                let emptyCache = try context.model.newCache(parameters: nil)
+                let verifyTokens = MLXArray([Int32(1), Int32(2), Int32(3)]).reshaped(1, -1)
+                var verifyState = LMOutput.State()
+                if let drafter {
+                    verifyState[mtpEmitFlagKey] = true
+                    verifyState[mtpTargetLayerIdsKey] = drafter.targetLayerIds
+                    verifyState[mtpCacheCheckpointIndexKey] = 1
+                }
+                eval(context.model(LMInput.Text(tokens: verifyTokens), cache: emptyCache, state: verifyState).logits)
+                let afterEmptyVerify = try Self.answerLogProbabilities(
+                    model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                    prompt: prompt, answer: answer, stepSize: 512)
+                let reference = MLXArray(freshValues, freshShape)
+                return Self.difference(reference, afterEmptyVerify)
+            }
+            #expect(
+                emptyVerifyDiff <= 2 * max(noise, 1e-3),
+                "process history empty-verify diff \(emptyVerifyDiff) > noise \(noise)")
+        }
+
+        // Failed switch to broken model B, then reload model A and compare with freshLogits.
+        await #expect(throws: Error.self) {
+            _ = try await host.loadHosted(for: configB)
+        }
+        #expect(await host.loadedModel == nil)
+        let engineA2 = try #require(try await host.loadHosted(for: configA) as? Engine)
+        let switchDiff = try await engineA2.performForTesting { context, _, _ -> Float in
+            let afterFailedSwitch = try Self.answerLogProbabilities(
+                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                prompt: prompt, answer: answer, stepSize: 512)
+            let reference = MLXArray(freshValues, freshShape)
+            return Self.difference(reference, afterFailedSwitch)
+        }
+        #expect(switchDiff <= 2 * max(noise, 1e-3), "post-failed-switch diff \(switchDiff) > noise \(noise)")
+        print(
+            "failed switch and process history: warmUpDiff=\(warmUpDiff) emptyVerifyDiff=\(emptyVerifyDiff) switchDiff=\(switchDiff) noise=\(noise)"
+        )
+    }
+
+    /// Generates up to 12 tokens and returns the answer text, the reasoning text and the summary.
+    static func generate(
+        _ request: ChatRequest, prompt: RenderedPrompt, on engine: Engine
+    ) async throws -> (content: String, reasoning: String, summary: GenerationSummary) {
+        let contentBox = OSAllocatedUnfairLock(initialState: "")
+        let reasoningBox = OSAllocatedUnfairLock(initialState: "")
+        let summary = try await engine.generate(prompt: prompt, request: request, maxTokens: 12) { event in
+            switch event {
+            case .content(let text), .contentWithLogprobs(let text, _): contentBox.withLock { $0 += text }
+            case .reasoning(let text): reasoningBox.withLock { $0 += text }
+            case .toolCall, .toolCallStart, .toolCallArgumentsDelta, .toolCallFinish: break
+            }
+        }
+        return (contentBox.withLock { $0 }, reasoningBox.withLock { $0 }, summary)
+    }
+
+    /// Verifies that `seed` reproduces identical sampled output on the same model and cache state.
+    @Test func seedReproducesSampledOutput() async throws {
+        let modelPath = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+        var configuration = Configuration()
+        configuration.model = modelPath
+        configuration.chatTemplate = Self.testChatTemplate
+        configuration.cacheDirectory =
+            FileManager.default.temporaryDirectory
+            .appendingPathComponent("oiu-seed-\(UUID().uuidString)").path
+        configuration.ssdCacheGB = 0
+        defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+        let engine = try await Engine.load(configuration)
+
+        var seededRequest = try ChatRequest.parse(
+            Data(
+                #"{"model":"test","temperature":0.8,"seed":4242,"messages":[{"role":"user","content":"Hello"}]}"#.utf8))
+        seededRequest.maxTokens = 12
+        let seededPrompt = try engine.renderer.render(seededRequest)
+        await engine.releaseCaches()
+        let first = try await Self.generate(seededRequest, prompt: seededPrompt, on: engine)
+        await engine.releaseCaches()
+        let second = try await Self.generate(seededRequest, prompt: seededPrompt, on: engine)
+        #expect(first.content == second.content)
+        #expect(first.reasoning == second.reasoning)
+    }
+
+    /// Verifies that Anthropic `thinking.budget_tokens` enforces the reasoning token cap via the
+    /// forced end-of-thinking transition.
+    @Test(.enabled(if: TestCheckpoint.hasReasoning, "The model does not reason."))
+    func thinkingBudgetCapsReasoning() async throws {
+        let modelPath = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+        var configuration = Configuration()
+        configuration.model = modelPath
+        configuration.chatTemplate = Self.testChatTemplate
+        configuration.cacheDirectory =
+            FileManager.default.temporaryDirectory
+            .appendingPathComponent("oiu-budget-\(UUID().uuidString)").path
+        configuration.ssdCacheGB = 0
+        defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+        let engine = try await Engine.load(configuration)
+        let hasReasoningConfig = try await engine.performForTesting { context, _, _ in
+            context.configuration.reasoningConfig != nil
+        }
+        try #require(hasReasoningConfig, "the library does not know how this model marks its reasoning")
+        let budgetBody = #"""
+            {
+              "model": "test",
+              "max_tokens": 16,
+              "temperature": 0.0,
+              "thinking": {"type": "enabled", "budget_tokens": 3},
+              "messages": [{"role": "user", "content": "Think carefully about 2 + 2."}]
+            }
+            """#
+        let budgetRequest = try AnthropicRequest.parse(Data(budgetBody.utf8))
+        let budgetPrompt = try engine.renderer.render(budgetRequest)
+        let budgetRun = try await Self.generate(budgetRequest, prompt: budgetPrompt, on: engine)
+        // Budget of 3 plus at most 3 UTF-8 boundary completion tokens must cap reasoning tightly.
+        #expect(budgetRun.summary.reasoningTokens <= 6)
+        #expect(budgetRun.summary.generatedTokens > 0)
+        print(
+            "thinking budget check: reasoning=\(budgetRun.summary.reasoningTokens) generated=\(budgetRun.summary.generatedTokens)"
+        )
+    }
+
+    /// The recorded request is the later step. The step before it is the same
+    /// conversation up to its last assistant turn, as an agent sends it.
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["OIU_TEST_REQUEST"] != nil))
+    func cachedRecordedRequestMatchesFreshRequest() async throws {
+        let path = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_REQUEST"] ?? "")
+        let data = try Data(contentsOf: URL(fileURLWithPath: path))
+        var body = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let messages = try #require(body["messages"] as? [[String: Any]])
+        let lastAssistant = try #require(messages.lastIndex { $0["role"] as? String == "assistant" })
+        // Both steps need the same tool order across runs to measure only the effect of cache reuse.
+        let later = try ChatRequest.parse(try JSONSerialization.data(withJSONObject: body, options: .sortedKeys))
+        body["messages"] = Array(messages[..<lastAssistant])
+        let earlier = try ChatRequest.parse(try JSONSerialization.data(withJSONObject: body, options: .sortedKeys))
+
+        let (container, renderer) = try await Self.load()
+        let first = try renderer.render(earlier)
+        let second = try renderer.render(later)
+        let results = try await Self.compare(in: container, first: first, cases: [("recorded", second, .hit)])
+        print("prompt cache correctness: " + results.joined(separator: "; "))
+    }
+
+    /// Verifies that `Engine.generate` with `logprobs: true` and `top_logprobs: 5` emits finite,
+    /// descending per-token log-probabilities whose chosen token matches greedy teacher forcing.
+    @Test func chatLogprobsMatchTeacherForcing() async throws {
+        let path = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+        let directory = URL(fileURLWithPath: path)
+        let (container, renderer) = try await Self.load()
+        let engine = Engine(
+            container: container, renderer: renderer, sampling: SamplingDefaults(modelDirectory: directory),
+            prefillStepSize: 512, cacheBudget: 1 << 28, snapshotInterval: 0)
+
+        let body = #"""
+            {
+              "model": "test",
+              "max_tokens": 256,
+              "temperature": 0.0,
+              "reasoning_effort": "none",
+              "logprobs": true,
+              "top_logprobs": 5,
+              "messages": [
+                {"role": "system", "content": "Answer concisely."},
+                {"role": "user", "content": "Say hello in three words."}
+              ]
+            }
+            """#
+        let request = try ChatRequest.parse(Data(body.utf8))
+        let prompt = try engine.renderer.render(request)
+
+        let collected = OSAllocatedUnfairLock(initialState: (text: "", logprobs: [TokenLogProbability]()))
+        // Some models, such as Inkling 2, reason even at effort `none`, so the limit leaves room for that.
+        let summary = try await engine.generate(prompt: prompt, request: request, maxTokens: 256) { event in
+            switch event {
+            case .content(let piece):
+                collected.withLock { $0.text += piece }
+            case .contentWithLogprobs(let piece, let entries):
+                collected.withLock {
+                    $0.text += piece
+                    $0.logprobs.append(contentsOf: entries)
+                }
+            case .reasoning, .toolCall, .toolCallStart, .toolCallArgumentsDelta, .toolCallFinish:
+                break
+            }
+        }
+
+        let (text, entries) = collected.withLock { ($0.text, $0.logprobs) }
+        #expect(summary.generatedTokens > 0)
+        #expect(!text.isEmpty)
+        let firstEntry = try #require(entries.first)
+        for entry in entries {
+            #expect(entry.logprob.isFinite)
+            #expect(entry.logprob <= 1e-4)
+            #expect(entry.topLogprobs.count == 5)
+            // Top alternatives must be sorted descending and greedy chosen token must match top[0].
+            for index in 1..<entry.topLogprobs.count {
+                #expect(entry.topLogprobs[index - 1].logprob >= entry.topLogprobs[index].logprob - 1e-5)
+            }
+            #expect(abs(entry.logprob - entry.topLogprobs[0].logprob) < 1e-4)
+        }
+        print("chat logprobs check: tokens=\(entries.count) firstLP=\(firstEntry.logprob)")
+    }
+
+    /// Measures 8-bit affine KV cache drift, memory per token, decode speed, and SSD cache round-trip
+    /// parity against 16-bit KV cache on three prompt styles (agent, file edit, story).
+    @Test(.enabled(if: TestCheckpoint.hasPlainKeyValueCache, "No layer of this model uses an 8-bit cache."))
+    func quantizedKVCacheDriftAndDiskReuse() async throws {
+        let (container, renderer) = try await Self.load()
+        let isSupported = await container.perform { context in
+            let fresh = (try? context.model.newCache(parameters: nil)) ?? []
+            return fresh.contains { type(of: $0) == KVCacheSimple.self }
+        }
+        try #require(isSupported, "the model has no plain KVCacheSimple layer to store in 8 bits")
+
+        let fileEditPrompt = try renderer.render(
+            try Self.request([
+                ["role": "system", "content": Self.system],
+                [
+                    "role": "user",
+                    "content":
+                        "Rename the variable `count` to `totalItems` in this function and return only the updated function:\n"
+                        + "```swift\nfunc sum(_ values: [Int]) -> Int {\n    var count = 0\n    for value in values { count += value }\n    return count\n}\n```",
+                ],
+            ]))
+        let storyPrompt = try renderer.render(
+            try Self.request([
+                ["role": "system", "content": "You write short clear stories."],
+                [
+                    "role": "user",
+                    "content":
+                        "Write three sentences about a lighthouse keeper who repairs a foghorn during a winter storm.",
+                ],
+            ]))
+        let agentPrompt = try renderer.render(try Self.request(Self.toolStep))
+
+        let cases: [(name: String, prompt: RenderedPrompt, answerText: String)] = [
+            (
+                "agent", agentPrompt,
+                "The repository contains README.md, main.go, and go.mod. I will read main.go next to see how the entry point initializes the server and parses command flags."
+            ),
+            (
+                "edit", fileEditPrompt,
+                "```swift\nfunc sum(_ values: [Int]) -> Int {\n    var totalItems = 0\n    for value in values { totalItems += value }\n    return totalItems\n}\n```"
+            ),
+            (
+                "story", storyPrompt,
+                "Mara climbed the iron stairs while sleet rattled against the lantern room glass. She tightened the brass valve on the foghorn until its low note steadied across the bay. By midnight the trawlers answered from the dark water beyond the reef."
+            ),
+        ]
+
+        let report: String = try await container.perform { context in
+            let model = context.model
+            var lines: [String] = []
+            var bytesPerToken16 = 0
+            var bytesPerToken8 = 0
+
+            for item in cases {
+                let answer = context.tokenizer.encode(text: item.answerText, addSpecialTokens: false)
+                let cache16 = try Engine.newTargetCache(for: model, parameters: nil, kvBits: nil)
+                let lp16 = try Self.answerLogProbabilities(
+                    model: model, cache: cache16, state: nil, from: 0, prompt: item.prompt, answer: answer,
+                    stepSize: 512)
+                let cache8 = try Engine.newTargetCache(for: model, parameters: nil, kvBits: 8)
+                let lp8 = try Self.answerLogProbabilities(
+                    model: model, cache: cache8, state: nil, from: 0, prompt: item.prompt, answer: answer,
+                    stepSize: 512)
+
+                if bytesPerToken16 == 0 {
+                    let growing16 = cache16.filter { $0.isTrimmable && $0.maxSize == nil }
+                    let pos16 = growing16.map { PromptCache.Entry.heldTokens($0) }.max() ?? 1
+                    bytesPerToken16 = growing16.reduce(0) { $0 + PromptCache.Entry.logicalBytes(of: $1) } / pos16
+                    let growing8 = cache8.filter { $0.isTrimmable && $0.maxSize == nil }
+                    let pos8 = growing8.map { PromptCache.Entry.heldTokens($0) }.max() ?? 1
+                    bytesPerToken8 = growing8.reduce(0) { $0 + PromptCache.Entry.logicalBytes(of: $1) } / pos8
+                }
+
+                let top16 = argMax(lp16, axis: -1).asArray(Int32.self)
+                let top8 = argMax(lp8, axis: -1).asArray(Int32.self)
+                let lp16Flat = lp16.asArray(Float.self)
+                let lp8Flat = lp8.asArray(Float.self)
+                let vocab = lp16.dim(1)
+                var probDeltaSum: Double = 0
+                var worstProbDelta: Double = 0
+                var logProbDeltaSum: Double = 0
+                var worstLogProbDelta: Double = 0
+                var flips = 0
+                for position in top16.indices {
+                    if top16[position] != top8[position] { flips += 1 }
+                    let tokenIndex = Int(top16[position])
+                    let refLP = Double(lp16Flat[position * vocab + tokenIndex])
+                    let quantLP = Double(lp8Flat[position * vocab + tokenIndex])
+                    let lpDelta = abs(refLP - quantLP)
+                    let probDelta = abs(exp(refLP) - exp(quantLP))
+                    logProbDeltaSum += lpDelta
+                    worstLogProbDelta = max(worstLogProbDelta, lpDelta)
+                    probDeltaSum += probDelta
+                    worstProbDelta = max(worstProbDelta, probDelta)
+                }
+                let count = max(top16.count, 1)
+                let meanProbDelta = probDeltaSum / Double(count)
+                let meanLogProbDelta = logProbDeltaSum / Double(count)
+                // 8-bit KV quantization should keep leading-token probability drift small.
+                #expect(meanProbDelta < 0.05, "\(item.name): mean prob delta \(meanProbDelta)")
+                lines.append(
+                    String(
+                        format: "%@(%d tok): meanΔp=%.5f maxΔp=%.5f meanΔlp=%.4f maxΔlp=%.4f flips=%d/%d",
+                        item.name, count, meanProbDelta, worstProbDelta, meanLogProbDelta, worstLogProbDelta, flips,
+                        count))
+            }
+
+            // Verify 8-bit KV cache SSD round-trip matches fresh 8-bit within chunking noise.
+            let diskDir = FileManager.default.temporaryDirectory.appendingPathComponent(
+                "oiu-kv8-disk-\(UUID().uuidString)")
+            defer { try? FileManager.default.removeItem(at: diskDir) }
+            let answer = context.tokenizer.encode(
+                text: "The project has three files: README.md, main.go and go.mod.", addSpecialTokens: false)
+            let first = try renderer.render(try Self.request(Self.question))
+            let second = agentPrompt
+            let firstCache = PromptCache(budget: 1 << 30)
+            let firstLease = try firstCache.lease(tokens: first.cacheKeys, key: nil) {
+                try Engine.newTargetCache(for: model, parameters: nil, kvBits: 8)
+            }
+            let firstPos = try Engine.readToSnapshots(
+                first, from: firstLease, model: model, stepSize: 512, snapshotInterval: 0)
+            let firstState = firstPos > 0 ? firstLease.entry.states[firstPos] : nil
+            try Engine.prefill(
+                LMInput(tokens: MLXArray(Array(first.tokens[firstPos...]) + answer)),
+                model: model, cache: firstLease.entry.layers, state: firstState, stepSize: 512)
+            firstLease.entry.tokens = first.cacheKeys
+            firstCache.store(firstLease.entry)
+            let writerDisk = try DiskCache(cacheDirectory: diskDir.path, fingerprint: "kv8", limit: 1 << 30)
+            try writerDisk.write(firstLease.entry)
+            let diskBacked = PromptCache(
+                budget: 1 << 30,
+                disk: try DiskCache(cacheDirectory: diskDir.path, fingerprint: "kv8", limit: 1 << 30))
+            let diskLease = try diskBacked.lease(tokens: second.cacheKeys, key: nil) {
+                try Engine.newTargetCache(for: model, parameters: nil, kvBits: 8)
+            }
+            #expect(diskLease.decision == .disk)
+            let diskPos = try Engine.readToSnapshots(
+                second, from: diskLease, model: model, stepSize: 512, snapshotInterval: 0)
+            let diskLP = try Self.answerLogProbabilities(
+                model: model, cache: diskLease.entry.layers,
+                state: diskPos > 0 ? diskLease.entry.states[diskPos] : nil,
+                from: diskPos, prompt: second, answer: answer, stepSize: 512)
+            let fresh8LP = try Self.answerLogProbabilities(
+                model: model, cache: try Engine.newTargetCache(for: model, parameters: nil, kvBits: 8),
+                state: nil, from: 0, prompt: second, answer: answer, stepSize: 512)
+            let noise8 = max(
+                Self.difference(
+                    fresh8LP,
+                    try Self.answerLogProbabilities(
+                        model: model, cache: try Engine.newTargetCache(for: model, parameters: nil, kvBits: 8),
+                        state: nil, from: 0, prompt: second, answer: answer, stepSize: 64)),
+                Self.difference(
+                    fresh8LP,
+                    try Self.answerLogProbabilities(
+                        model: model, cache: try Engine.newTargetCache(for: model, parameters: nil, kvBits: 8),
+                        state: nil, from: 0, prompt: second, answer: answer, stepSize: 7)))
+            let diskDiff = Self.difference(fresh8LP, diskLP)
+            #expect(diskDiff <= 2 * max(noise8, 1e-3), "kv8 disk diff \(diskDiff), noise \(noise8)")
+            #expect(Self.topTokensAgree(fresh8LP, diskLP, noise: noise8))
+
+            // Measure 64-token greedy decode throughput for 16-bit vs 8-bit on agentPrompt.
+            func measureDecode(kvBits: Int?) throws -> Double {
+                let params = GenerateParameters(
+                    maxTokens: 64, kvBits: kvBits, kvGroupSize: 64, quantizedKVStart: 0, temperature: 0)
+                let cache = try Engine.newTargetCache(for: model, parameters: params, kvBits: kvBits)
+                var iterator = try TokenIterator(
+                    input: LMInput(tokens: MLXArray(agentPrompt.tokens)),
+                    model: model, cache: cache, parameters: params)
+                _ = iterator.next()  // Exclude prefill and first token.
+                let start: ContinuousClock.Instant = .now
+                var count = 0
+                while iterator.next() != nil { count += 1 }
+                let elapsed = start.duration(to: .now).secondsDouble
+                return elapsed > 0 ? Double(count) / elapsed : 0
+            }
+            let tps16 = try measureDecode(kvBits: nil)
+            let tps8 = try measureDecode(kvBits: 8)
+
+            #expect(bytesPerToken8 < bytesPerToken16)
+            return String(
+                format:
+                    "kv8 drift: bpt16=%d bpt8=%d (-%.1f%%) diskDiff=%.4f(noise=%.4f) decode16=%.1f/s decode8=%.1f/s | %@",
+                bytesPerToken16, bytesPerToken8,
+                (1.0 - Double(bytesPerToken8) / Double(max(bytesPerToken16, 1))) * 100.0,
+                diskDiff, noise8, tps16, tps8, lines.joined(separator: "; "))
+        }
+        print(report)
+    }
+
+    /// Reads `first` with a generated answer into a cache, then reads each case
+    /// prompt through that cache and from scratch, and checks that the predictions
+    /// agree within the noise. With `throughDisk`, the first entry goes through the
+    /// SSD cache into an empty cache before the cases read it. Returns one line per
+    /// case for the test output.
+    static func compare(
+        in container: ModelContainer, first: RenderedPrompt,
+        cases: [(name: String, prompt: RenderedPrompt, expected: PromptCache.Decision)], throughDisk: Bool = false
+    ) async throws -> [String] {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-disk-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        return try await container.perform { context in
+            let model = context.model
+            let answer = context.tokenizer.encode(
+                text: "The project has three files: README.md, main.go and go.mod.", addSpecialTokens: false)
+
+            func fresh(_ prompt: RenderedPrompt, imagePayload: PromptImagePayload?, stepSize: Int) throws -> MLXArray {
+                try Self.answerLogProbabilities(
+                    model: model, cache: try model.newCache(parameters: nil), state: nil, from: 0,
+                    prompt: prompt, imagePayload: imagePayload, answer: answer, stepSize: stepSize)
+            }
+
+            // The first request reads its prompt and a generated answer, which the
+            // next request must cut off again.
+            let preparer = context.processor as? any ImagePromptPreparing
+            let firstPayload = try PromptImagePayload.materialize(for: first, after: 0, using: preparer)
+            var cache = PromptCache(budget: 1 << 30)
+            let firstLease = try cache.lease(tokens: first.cacheKeys, key: nil) { try model.newCache(parameters: nil) }
+            let firstPosition = try Engine.readToSnapshots(
+                first, from: firstLease, model: model, stepSize: 512, snapshotInterval: 0, imagePayload: firstPayload)
+            let firstState = firstPosition > 0 ? firstLease.entry.states[firstPosition] : nil
+            let tailWithAnswer = Array(first.tokens[firstPosition...]) + answer
+            let tailInput = LMInput(
+                text: LMInput.Text(tokens: MLXArray(tailWithAnswer)),
+                image: firstPayload?.slice(in: firstPosition..<first.tokens.count))
+            try Engine.prefill(
+                tailInput, model: model, cache: firstLease.entry.layers, state: firstState, stepSize: 512)
+            firstLease.entry.tokens = first.cacheKeys
+            cache.store(firstLease.entry)
+            if throughDisk {
+                try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30).write(
+                    firstLease.entry)
+                cache = PromptCache(
+                    budget: 1 << 30,
+                    disk: try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30))
+            }
+
+            var results: [String] = []
+            for (name, prompt, expected) in cases {
+                let payload = try PromptImagePayload.materialize(for: prompt, after: 0, using: preparer)
+                let reference = try fresh(prompt, imagePayload: payload, stepSize: 512)
+                // Compare both a medium chunk size (64) and a small chunk size (7) so noise
+                // captures the difference between MLX's tiled prefill GEMM and small-M kernels
+                // (which a short tail after a snapshot uses).
+                let noise = max(
+                    Self.difference(reference, try fresh(prompt, imagePayload: payload, stepSize: 64)),
+                    Self.difference(reference, try fresh(prompt, imagePayload: payload, stepSize: 7)))
+
+                let lease = try cache.lease(tokens: prompt.cacheKeys, key: nil) { try model.newCache(parameters: nil) }
+                let position = try Engine.readToSnapshots(
+                    prompt, from: lease, model: model, stepSize: 512, snapshotInterval: 0, imagePayload: payload)
+                let resumedState = position > 0 ? lease.entry.states[position] : nil
+                let cached = try Self.answerLogProbabilities(
+                    model: model, cache: lease.entry.layers, state: resumedState, from: position, prompt: prompt,
+                    imagePayload: payload, answer: answer, stepSize: 512)
+                lease.entry.tokens = prompt.cacheKeys
+                cache.store(lease.entry)
+
+                let difference = Self.difference(reference, cached)
+                let topAgrees = Self.topTokensAgree(reference, cached, noise: noise)
+                #expect(lease.decision == expected, "\(name): decision \(lease.decision)")
+                #expect(lease.reused > 0, "\(name): nothing reused")
+                #expect(difference <= 2 * max(noise, 1e-3), "\(name): difference \(difference), noise \(noise)")
+                #expect(topAgrees, "\(name): the top token differs")
+                results.append(
+                    "\(name): reused \(lease.reused) of \(prompt.tokens.count), noise \(noise), difference \(difference)"
+                )
+            }
+            return results
+        }
+    }
+
+    /// The log-probabilities at each answer position, after reading the tokens before it from `position`.
+    ///
+    /// The logits at one position predict the next token, so the last prompt token
+    /// and all but the last answer token are read in one forward that keeps its logits.
+    static func answerLogProbabilities(
+        model: any LanguageModel, cache: [any KVCache], state incomingState: LMOutput.State?, from position: Int,
+        prompt: RenderedPrompt, imagePayload: PromptImagePayload? = nil, answer: [Int], stepSize: Int
+    ) throws -> MLXArray {
+        let lastPrompt = prompt.tokens.count - 1
+        var state = incomingState
+        if position < lastPrompt {
+            let prefixInput = Engine.makeInput(prompt: prompt, imagePayload: imagePayload, range: position..<lastPrompt)
+            state = try Engine.prefill(prefixInput, model: model, cache: cache, state: state, stepSize: stepSize)
+        }
+        let tail = MLXArray([prompt.tokens[lastPrompt]] + Array(answer.dropLast())).reshaped([1, -1])
+        let logits = model(LMInput.Text(tokens: tail), cache: cache, state: state).logits
+        let scores = logits[0].asType(.float32)
+        let result = scores - logSumExp(scores, axis: -1, keepDims: true)
+        eval(result)
+        return result
+    }
+
+    /// The largest difference in log-probability over the reference's top 5 tokens at any position.
+    static func difference(_ reference: MLXArray, _ other: MLXArray) -> Float {
+        let top = argSort(-reference, axis: -1)[0..., ..<5]
+        let gap = abs(takeAlong(reference, top, axis: -1) - takeAlong(other, top, axis: -1))
+        return gap.max().item(Float.self)
+    }
+
+    /// Whether the top token agrees at every position where the reference's lead
+    /// over its second token is larger than the noise.
+    static func topTokensAgree(_ reference: MLXArray, _ other: MLXArray, noise: Float) -> Bool {
+        let sorted = sorted(reference, axis: -1)
+        let lead = (sorted[0..., -1] - sorted[0..., -2]).asArray(Float.self)
+        let referenceTop = argMax(reference, axis: -1).asArray(Int32.self)
+        let otherTop = argMax(other, axis: -1).asArray(Int32.self)
+        return lead.indices.allSatisfy { lead[$0] <= noise || referenceTop[$0] == otherTop[$0] }
+    }
+}

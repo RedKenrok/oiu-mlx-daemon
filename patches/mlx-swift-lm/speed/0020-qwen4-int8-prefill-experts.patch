@@ -1,0 +1,897 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 63626c3..7b7cebc 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -1524,14 +1524,18 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
+ 
+ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+     let topK: Int
++    /// Whether a long prompt step may round the expert activations to 8 bits when
++    /// `Qwen4PromptKernels.int8Experts` is on. The MTP head keeps 16 bits, as in oMLX.
++    let allowsInt8Prefill: Bool
+ 
+     @ModuleInfo(key: "gate") var gate: Linear
+     @ModuleInfo(key: "switch_mlp") var switchMLP: SwitchGLU
+     @ModuleInfo(key: "shared_expert") var sharedExpert: Qwen4ExpMLP
+     @ModuleInfo(key: "shared_expert_gate") var sharedExpertGate: Linear
+ 
+-    init(_ args: Qwen4ExpTextConfiguration) {
++    init(_ args: Qwen4ExpTextConfiguration, allowsInt8Prefill: Bool = true) {
+         topK = args.numExpertsPerTok
++        self.allowsInt8Prefill = allowsInt8Prefill
+         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
+         let switchMLP = SwitchGLU(
+             inputDims: args.hiddenSize, hiddenDims: args.moeIntermediateSize,
+@@ -1666,11 +1670,23 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+             switchMLP.gateProj.weight.dim(0) <= 2048
+         else { return nil }
+         let routes = qwen4ExpRouteSort(indices, experts: switchMLP.gateProj.weight.dim(0))
+-        let activated = qwen4ExpGatherGateUp(
+-            rows, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
+-            gate: switchMLP.gateProj, up: switchMLP.upProj)
++        // The down product follows the gate and up products, so it never rounds the few rows of a
++        // verify step, whose routes can still pass the row floor.
++        let int8 =
++            allowsInt8Prefill
++            && qwen4ExpSupportsInt8GateUp(rows, gate: switchMLP.gateProj, up: switchMLP.upProj)
++        let activated =
++            int8
++            ? qwen4ExpInt8GatherGateUp(
++                rows, rowMap: routes.rowMap, offsets: routes.offsets, gate: switchMLP.gateProj,
++                up: switchMLP.upProj)
++            : qwen4ExpGatherGateUp(
++                rows, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
++                gate: switchMLP.gateProj, up: switchMLP.upProj)
+         let output =
+-            qwen4ExpSupportsGatherDown(activated, down: switchMLP.downProj)
++            int8 && qwen4ExpSupportsInt8Down(activated, down: switchMLP.downProj)
++            ? qwen4ExpInt8GatherDown(activated, offsets: routes.offsets, down: switchMLP.downProj)
++            : qwen4ExpSupportsGatherDown(activated, down: switchMLP.downProj)
+             ? qwen4ExpGatherDown(activated, offsets: routes.offsets, down: switchMLP.downProj)
+             : switchMLP.downProj(activated, routes.sorted, sortedIndices: true)
+         return (output, routes.inverse)
+@@ -2336,7 +2352,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+         } else {
+             _selfAttn.wrappedValue = Qwen4ExpAttention(args)
+         }
+-        _mlp.wrappedValue = Qwen4ExpSparseMoeBlock(args)
++        _mlp.wrappedValue = Qwen4ExpSparseMoeBlock(args, allowsInt8Prefill: !separateInject)
+         // `ple_layer_ids` counts layers from 1.
+         if let pleIndex = args.pleLayerIds.firstIndex(of: layerIndex + 1) {
+             _ple.wrappedValue = Qwen4ExpPLELayer(args, pleLayerIndex: pleIndex)
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptInt8.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptInt8.swift
+new file mode 100644
+index 0000000..672c277
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptInt8.swift
+@@ -0,0 +1,492 @@
++// The Metal sources of the activation rounding and the 8-bit expert product in this file derive
++// from oMLX (https://github.com/jundot/omlx, `omlx/custom_kernels/quant_matmul/csrc/oq_a8.metal`
++// and `omlx/patches/m5_gather_qmm_a8.py`, version 0.8.6rc1), Copyright 2025 oMLX contributors,
++// licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
++// This file is a modified version: the kernels were moved into Swift wrappers, specialized to
++// separate gate and up experts, and changed to oiu's expert tile schedule.
++
++import Foundation
++import MLX
++import MLXNN
++
++/// Prompt-step Metal kernels that multiply the routed experts with 8-bit activations on the
++/// integer path of the GPU's tensor units.
++private final class Int8PromptKernels: Sendable {
++    static let shared = Int8PromptKernels()
++
++    let quantize: MLXFast.MLXFastKernel
++    let experts: MLXFast.MLXFastKernel
++
++    private init() {
++        quantize = MLXFast.metalKernel(
++            name: "qwen4_exp_int8_quantize", inputNames: ["x", "params"],
++            outputNames: ["codes", "scales", "sums"], source: quantizeSource)
++        experts = MLXFast.metalKernel(
++            name: "qwen4_exp_int8_experts",
++            inputNames: [
++                "codes", "act_scales", "sums", "row_map", "gw", "gs", "gb", "uw", "us", "ub",
++                "offsets",
++                "rows_in",
++            ],
++            outputNames: ["y"], source: expertsSource, header: qwen4NAXMMAHeader)
++    }
++}
++
++/// Rounds each token row to 8-bit integer codes ("Stage A" in oMLX), one threadgroup per row.
++///
++/// `ACT = 0` gives one scale per row, `max|x| / 127`; `ACT = 1` gives one per group of 64, so
++/// an outlier channel sets the scale of its own group only. The code sums of each group (`sums`)
++/// come from the rounded codes, not from `x`, so the bias correction of the product stays exact.
++/// `sums` and group scales are group-major (`[K / 64, rows]`), as the product reads them.
++/// `SLOTS = 1` stores the codes of each 16-code run in the order the 4-bit product reads the
++/// weight nibbles: slot `4 t + j` holds code `8 (t / 2) + 2 j + t % 2`.
++private let quantizeSource = """
++        constexpr int SIMDS = 8;
++        constexpr int GROUPS = K / 64;
++        const int row = int(threadgroup_position_in_grid.x);
++        const int rows = int(params[0]);
++        const int sg = int(simdgroup_index_in_threadgroup);
++        const int lane = int(thread_index_in_simdgroup);
++        const device T* xr = x + size_t(row) * K;
++        device int8_t* qr = codes + size_t(row) * K;
++
++        threadgroup float partial[SIMDS];
++        float row_inverse = 0.0f;
++        if (ACT == 0) {
++            float amax = 0.0f;
++            for (int g = sg; g < GROUPS; g += SIMDS) {
++                amax = max(amax, abs(float(xr[g * 64 + lane])));
++                amax = max(amax, abs(float(xr[g * 64 + lane + 32])));
++            }
++            amax = simd_max(amax);
++            if (lane == 0) partial[sg] = amax;
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            float row_max = 0.0f;
++            _Pragma("clang loop unroll(full)") for (int i = 0; i < SIMDS; i++) row_max = max(row_max, partial[i]);
++            // A row of zeros has no scale; its codes stay 0 and the bias term alone carries it.
++            row_inverse = row_max > 0.0f ? 127.0f / row_max : 0.0f;
++            if (sg == 0 && lane == 0) scales[row] = row_max > 0.0f ? row_max / 127.0f : 0.0f;
++        }
++
++        for (int g = sg; g < GROUPS; g += SIMDS) {
++            const float x0 = float(xr[g * 64 + lane]);
++            const float x1 = float(xr[g * 64 + lane + 32]);
++            float inverse = row_inverse;
++            if (ACT == 1) {
++                const float amax = simd_max(max(abs(x0), abs(x1)));
++                inverse = amax > 0.0f ? 127.0f / amax : 0.0f;
++                if (lane == 0) scales[size_t(g) * rows + row] = amax > 0.0f ? amax / 127.0f : 0.0f;
++            }
++            const int q0 = int(clamp(rint(x0 * inverse), -127.0f, 127.0f));
++            const int q1 = int(clamp(rint(x1 * inverse), -127.0f, 127.0f));
++            _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; h++) {
++                const int p = lane + 32 * h;
++                const int slot = SLOTS
++                    ? ((p & 48) | (((p >> 3) & 1) << 3) | ((p & 1) << 2) | ((p >> 1) & 3))
++                    : p;
++                qr[g * 64 + slot] = int8_t(h == 0 ? q0 : q1);
++            }
++            // At most 64 * 127 = 8,128, so 16 bits hold it.
++            const int sum = simd_sum(q0 + q1);
++            if (lane == 0) sums[size_t(g) * rows + row] = short(sum);
++        }
++    """
++
++/// An expert product of routes sorted by expert, with the activations as 8-bit codes: with
++/// `PAIR = 1`, silu(gate) * up of the token rows (`ROWMAP = 1` reads them through `row_map`);
++/// with `PAIR = 0`, one plain product, such as the down product of the sorted routes.
++///
++/// A threadgroup computes one tile of up to `BM` routes of one expert and 64 weight rows. Paired,
++/// those are 32 gate rows and the 32 up rows of the same columns, so every lane holds both
++/// products of its outputs. `ROWS` is the weight rows of one expert in each tensor. The 4-bit or 8-bit weight codes go straight into the integer operand of the tensor
++/// unit, which multiplies them with the activation codes into exact int32 sums per group of 64.
++/// Each group then adds `scale * sum + bias * code_sum` in float, and the activation scale
++/// multiplies the result. The tile's weight scales and biases wait in threadgroup memory when
++/// they fit. The activation of the output rounds gate and up to `T` first and runs in `T`, as
++/// in `qwen4_exp_gather_experts`.
++private let expertsSource = """
++        constexpr int WN = 2;
++        constexpr int WM = BM / 32;
++        constexpr int TM = 2;
++        constexpr int FRAG = 16;
++        constexpr int GROUPS = K / 64;
++        constexpr int WORDS = 64 * BITS / 32;
++        constexpr int W_ROW = GROUPS * WORDS;
++        constexpr int STAGED = (GROUPS % 4 == 0 && GROUPS <= 80) ? 1 : 0;
++        threadgroup T meta_s[STAGED ? GROUPS * 64 : 1];
++        threadgroup T meta_b[STAGED ? GROUPS * 64 : 1];
++
++        const int lane = int(thread_index_in_simdgroup);
++        const int simd_gid = int(simdgroup_index_in_threadgroup);
++        const int tl = int(thread_index_in_threadgroup);
++        const int routes = rows_in[0];
++        const int E = rows_in[1];
++        const int tokens = rows_in[2];
++
++        // The tile of this threadgroup: expert by expert, each expert's routes cut into tiles of
++        // BM, as in qwen4_exp_gather_experts.
++        int row_start = 0;
++        int expert = 0;
++        int tile_rows = 0;
++        {
++            const int tile = int(threadgroup_position_in_grid.y);
++            int tiles_before = 0;
++            bool found = false;
++            for (int e = 0; e < E && !found; e += 32) {
++                const int gi = e + lane;
++                int start = routes;
++                int end = routes;
++                if (gi < E) {
++                    start = offsets[gi];
++                    end = gi + 1 < E ? offsets[gi + 1] : routes;
++                }
++                const int n = (end - start + BM - 1) / BM;
++                const int through = tiles_before + simd_prefix_inclusive_sum(n);
++                const ushort owner = ushort(simd_sum(int(through <= tile)));
++                if (owner < 32) {
++                    expert = e + owner;
++                    row_start = simd_shuffle(start, owner) + (tile - simd_shuffle(through - n, owner)) * BM;
++                    tile_rows = min(BM, simd_shuffle(end, owner) - row_start);
++                    found = true;
++                } else {
++                    tiles_before = simd_shuffle(through, 31);
++                }
++            }
++            if (!found) return;
++        }
++
++        // Simdgroups are (row, column) = (simd_gid / WN, simd_gid % WN). A simdgroup owns 32
++        // rows; paired, 16 output columns whose gate and up weight rows are its two fragments;
++        // plain, 32 output columns in two fragments of 16.
++        const int sg_m = simd_gid / WN;
++        const int sg_n = simd_gid % WN;
++        const int row_base = sg_m * (TM * FRAG);
++        const int col_base = PAIR ? int(threadgroup_position_in_grid.x) * 32 + sg_n * FRAG
++                                  : int(threadgroup_position_in_grid.x) * 64 + sg_n * 32;
++
++        // The lane coordinates of a 16x16 NAX fragment (BaseNAXFrag::get_coord of mlx).
++        const short qid = short(lane) >> 2;
++        const int coord_y = (qid & 4) | ((short(lane) >> 1) & 3);
++        const int coord_x = ((qid & 2) | (short(lane) & 1)) * 4;
++        const int cx = coord_x >> 2;
++
++        constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
++            16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++        constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
++            16, 32, 16, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
++        mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
++        mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
++        auto ct_a = op.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++        auto ct_b = op.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
++        auto acc0 = op.template get_destination_cooperative_tensor<
++            metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
++        auto acc1 = op.template get_destination_cooperative_tensor<
++            metal::remove_addrspace_t<decltype(ct_a)>, metal::remove_addrspace_t<decltype(ct_b)>, int32_t>();
++
++        float Cf[TM][16];
++        _Pragma("clang loop unroll(full)") for (int i = 0; i < TM; i++) {
++            _Pragma("clang loop unroll(full)") for (int e = 0; e < 16; e++) Cf[i][e] = 0.0f;
++        }
++
++        const int n_lane = col_base + coord_y;
++        const size_t w_expert = size_t(expert) * size_t(ROWS) * size_t(W_ROW);
++        const device uint32_t* wbase = gw + w_expert + size_t(n_lane) * W_ROW;
++        // Paired: the up rows of the same columns. Plain: the 16 rows after the first fragment.
++        const device uint32_t* wbase1 = PAIR ? uw + w_expert + size_t(n_lane) * W_ROW : wbase + 16 * W_ROW;
++        constexpr int w_stride8 = 8 * W_ROW;
++
++        const size_t m_expert = size_t(expert) * size_t(GROUPS) * size_t(ROWS);
++        const device T* s_exp = gs + m_expert;
++        const device T* b_exp = gb + m_expert;
++        const device T* su_exp = us + m_expert;
++        const device T* bu_exp = ub + m_expert;
++
++        if (STAGED) {
++            // The tile's 64 weight rows of scales and biases as [group][local row]: paired, 32
++            // gate rows and then the 32 up rows of the same columns.
++            constexpr int THREADS = WM * WN * 32;
++            constexpr int Q4 = GROUPS / 4;
++            constexpr int TOTAL = 64 * Q4;
++            for (int e = tl; e < TOTAL; e += THREADS) {
++                const int lr = e / Q4;
++                const int c = e - lr * Q4;
++                const bool up_row = PAIR && lr >= 32;
++                const int wr = PAIR ? int(threadgroup_position_in_grid.x) * 32 + (lr & 31)
++                                    : int(threadgroup_position_in_grid.x) * 64 + lr;
++                const size_t at = size_t(wr) * Q4 + c;
++                const vec<T, 4> s = as_type<vec<T, 4>>(((const device uint2*)(up_row ? su_exp : s_exp))[at]);
++                const vec<T, 4> b = as_type<vec<T, 4>>(((const device uint2*)(up_row ? bu_exp : b_exp))[at]);
++                _Pragma("clang loop unroll(full)") for (int k = 0; k < 4; k++) {
++                    meta_s[(c * 4 + k) * 64 + lr] = s[k];
++                    meta_b[(c * 4 + k) * 64 + lr] = b[k];
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        if (row_base >= tile_rows) return;
++        const int lr0 = (PAIR ? sg_n * FRAG : sg_n * 32) + coord_x;
++        constexpr int LR_H = PAIR ? 32 : 16;
++
++        // The token row of each (row fragment, row half) of this lane, read once per tile.
++        int mt_row[TM][2];
++        _Pragma("clang loop unroll(full)") for (int i = 0; i < TM; i++) {
++            _Pragma("clang loop unroll(full)") for (int r = 0; r < 2; r++) {
++                const int ms = min(row_base + i * FRAG + r * 8 + coord_y, tile_rows - 1);
++                mt_row[i][r] = ROWMAP ? row_map[row_start + ms] : row_start + ms;
++            }
++        }
++
++        for (int g = 0; g < GROUPS; g++) {
++            // 4-bit: the lane's 16 codes of the group in two words, read as nibble planes.
++            uint2 wg[4];
++            if (BITS == 4) {
++                _Pragma("clang loop unroll(full)") for (int q = 0; q < 4; q++) {
++                    const device uint32_t* wr = ((q >> 1) ? wbase1 : wbase) + (q & 1) * w_stride8 + g * WORDS;
++                    wg[q] = ((const device uint2*)wr)[cx];
++                }
++            }
++            _Pragma("clang loop unroll(full)") for (int t = 0; t < 4; t++) {
++                _Pragma("clang loop unroll(full)") for (int q = 0; q < 4; q++) {
++                    const int base = (q >> 1) * 8 + (q & 1) * 4;
++                    char4 quad;
++                    if (BITS == 4) {
++                        const uint32_t word = wg[q][t >> 1];
++                        quad = as_type<char4>(((t & 1) ? (word >> 4) : word) & 0x0f0f0f0fu);
++                    } else {
++                        // 8-bit codes reach 255, so they become signed by subtracting 128; the
++                        // sum adds 128 times the activation code sum back below.
++                        const device uint32_t* w8 =
++                            ((q >> 1) ? wbase1 : wbase) + (q & 1) * w_stride8 + g * WORDS + 4 * cx;
++                        quad = as_type<char4>(w8[t] ^ 0x80808080u);
++                    }
++                    ct_b[base + 0] = quad.x;
++                    ct_b[base + 1] = quad.y;
++                    ct_b[base + 2] = quad.z;
++                    ct_b[base + 3] = quad.w;
++                }
++                _Pragma("clang loop unroll(full)") for (int hf = 0; hf < 2; hf++) {
++                    _Pragma("clang loop unroll(full)") for (int r = 0; r < 2; r++) {
++                        const char4 quad = as_type<char4>(*(const device uint32_t*)(
++                            codes + size_t(mt_row[hf][r]) * K + g * 64 + cx * 16 + t * 4));
++                        ct_a[r * 4 + 0] = quad.x;
++                        ct_a[r * 4 + 1] = quad.y;
++                        ct_a[r * 4 + 2] = quad.z;
++                        ct_a[r * 4 + 3] = quad.w;
++                    }
++                    if (t == 0) {
++                        if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1);
++                    } else {
++                        if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1);
++                    }
++                }
++            }
++
++            // The group's scale and bias for the lane's four gate and four up columns.
++            vec<T, 4> sv[2];
++            vec<T, 4> bv[2];
++            if (STAGED) {
++                _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; h++) {
++                    sv[h] = *(const threadgroup vec<T, 4>*)(meta_s + g * 64 + lr0 + h * LR_H);
++                    bv[h] = *(const threadgroup vec<T, 4>*)(meta_b + g * 64 + lr0 + h * LR_H);
++                }
++            } else {
++                const int n0 = col_base + coord_x;
++                _Pragma("clang loop unroll(full)") for (int h = 0; h < 2; h++) {
++                    _Pragma("clang loop unroll(full)") for (int j = 0; j < 4; j++) {
++                        const int n = n0 + (PAIR ? 0 : h * 16) + j;
++                        sv[h][j] = (PAIR && h ? su_exp : s_exp)[size_t(n) * GROUPS + g];
++                        bv[h][j] = (PAIR && h ? bu_exp : b_exp)[size_t(n) * GROUPS + g];
++                    }
++                }
++            }
++            float s_g[TM][2];
++            float r_g[TM][2];
++            int ra_i[TM][2];
++            _Pragma("clang loop unroll(full)") for (int i = 0; i < TM; i++) {
++                _Pragma("clang loop unroll(full)") for (int r = 0; r < 2; r++) {
++                    const size_t at = size_t(g) * tokens + mt_row[i][r];
++                    ra_i[i][r] = int(sums[at]);
++                    s_g[i][r] = ACT ? act_scales[at] : 1.0f;
++                    r_g[i][r] = float(ra_i[i][r]) * s_g[i][r];
++                }
++            }
++            // Spelled as fma so the correction is two instructions per element.
++            _Pragma("clang loop unroll(full)") for (int e = 0; e < 16; e++) {
++                const int r = (e & 7) >> 2;
++                const float sw = float(sv[e >> 3][e & 3]);
++                const float bw = float(bv[e >> 3][e & 3]);
++                const float a0 = float(acc0[e] + (BITS == 8 ? (ra_i[0][r] << 7) : 0));
++                const float a1 = float(acc1[e] + (BITS == 8 ? (ra_i[1][r] << 7) : 0));
++                Cf[0][e] = metal::fma(sw * s_g[0][r], a0, metal::fma(bw, r_g[0][r], Cf[0][e]));
++                Cf[1][e] = metal::fma(sw * s_g[1][r], a1, metal::fma(bw, r_g[1][r], Cf[1][e]));
++            }
++        }
++
++        if (!PAIR) {
++            _Pragma("clang loop unroll(full)") for (int i = 0; i < TM; i++) {
++                _Pragma("clang loop unroll(full)") for (int e = 0; e < 16; e++) {
++                    const int ms = row_base + i * FRAG + coord_y + ((e & 7) >> 2) * 8;
++                    if (ms < tile_rows) {
++                        const float sc = ACT ? 1.0f : act_scales[mt_row[i][(e & 7) >> 2]];
++                        const int n = col_base + (e >> 3) * 16 + coord_x + (e & 3);
++                        y[size_t(row_start + ms) * ROWS + n] = static_cast<T>(sc * Cf[i][e]);
++                    }
++                }
++            }
++            return;
++        }
++        // Gate is element e of the first fragment and up element e + 8 of the second.
++        _Pragma("clang loop unroll(full)") for (int i = 0; i < TM; i++) {
++            _Pragma("clang loop unroll(full)") for (int e = 0; e < 8; e++) {
++                const int r = e >> 2;
++                const int ms = row_base + i * FRAG + coord_y + r * 8;
++                if (ms < tile_rows) {
++                    #pragma clang fp contract(off)
++                    const float sc = ACT ? 1.0f : act_scales[mt_row[i][r]];
++                    const T g = static_cast<T>(sc * Cf[i][e]);
++                    const T u = static_cast<T>(sc * Cf[i][e + 8]);
++                    const T silu = g * mlx_sigmoid(g);
++                    y[size_t(row_start + ms) * ROWS + col_base + coord_x + (e & 3)] = silu * u;
++                }
++            }
++        }
++    """
++
++/// The token rows `x` `[rows, K]` as 8-bit codes `[rows, K]`, their scales (`[rows]`, or
++/// `[K / 64, rows]` with `groupScales`), and the code sum of each group `[K / 64, rows]` (int16).
++/// `slotOrder` stores the codes in the order the 4-bit product reads them.
++func qwen4ExpInt8Activations(_ x: MLXArray, slotOrder: Bool, groupScales: Bool) -> (
++    codes: MLXArray, scales: MLXArray, sums: MLXArray
++) {
++    let k = x.dim(-1)
++    let rows = x.size / k
++    let out = Int8PromptKernels.shared.quantize(
++        [x.reshaped(rows, k), MLXArray([Int32(rows)])],
++        template: [
++            ("T", x.dtype), ("K", k), ("ACT", groupScales ? 1 : 0), ("SLOTS", slotOrder ? 1 : 0),
++        ],
++        grid: (256 * rows, 1, 1),
++        threadGroup: (256, 1, 1),
++        outputShapes: [[rows, k], groupScales ? [k / 64, rows] : [rows], [k / 64, rows]],
++        outputDTypes: [.int8, .float32, .int16])
++    return (out[0], out[1], out[2])
++}
++
++extension Qwen4PromptKernels {
++    /// Whether this GPU can run `int8Experts`: it needs the integer path of the tensor units.
++    public static var int8Available: Bool { qwen4ExpTensorUnits }
++}
++
++/// The fewest prompt rows that take the 8-bit expert path. Below it, rounding the activations
++/// costs more than the faster product saves, and MTP verify steps stay on the 16-bit path.
++let qwen4ExpInt8MinimumRows = 128
++
++/// Whether the 8-bit expert kernel reads `experts` for inputs of `k` values and `dtype`: 4-bit
++/// or 8-bit affine experts in groups of 64, scales of the activation's type, and a multiple of
++/// `rowMultiple` weight rows per expert.
++private func supportsInt8Experts(_ experts: SwitchLinear, k: Int, dtype: DType, rowMultiple: Int)
++    -> Bool
++{
++    guard let experts = experts as? QuantizedSwitchLinear,
++        type(of: experts) == QuantizedSwitchLinear.self, experts.mode == .affine,
++        [4, 8].contains(experts.bits), experts.groupSize == 64, experts.bias == nil,
++        let biases = experts.biases, experts.scales.dtype == dtype, biases.dtype == dtype,
++        experts.weight.ndim == 3, experts.weight.dim(2) * 32 / experts.bits == k, k % 64 == 0,
++        experts.weight.dim(1) % rowMultiple == 0
++    else { return false }
++    return true
++}
++
++/// Whether `qwen4ExpInt8GatherGateUp` runs for the token rows `x` `[rows, K]`: `.int8Experts`
++/// enabled, tensor units, at least `qwen4ExpInt8MinimumRows` rows, and gate and up experts of the
++/// same shape that `supportsInt8Experts` accepts.
++func qwen4ExpSupportsInt8GateUp(_ x: MLXArray, gate: SwitchLinear, up: SwitchLinear) -> Bool {
++    guard Qwen4PromptKernels.enabled.contains(.int8Experts), qwen4ExpTensorUnits,
++        x.dtype == .bfloat16 || x.dtype == .float16, x.ndim == 2,
++        x.dim(0) >= qwen4ExpInt8MinimumRows,
++        supportsInt8Experts(gate, k: x.dim(1), dtype: x.dtype, rowMultiple: 32),
++        supportsInt8Experts(up, k: x.dim(1), dtype: x.dtype, rowMultiple: 32)
++    else { return false }
++    let gate = gate as! QuantizedSwitchLinear
++    let up = up as! QuantizedSwitchLinear
++    return gate.weight.shape == up.weight.shape && gate.bits == up.bits
++}
++
++/// silu(gate) * up `[routes, 1, hidden]` for the token rows `x` `[tokens, K]` of routes sorted by
++/// expert (`rowMap` the token of each sorted route, `offsets` each expert's first route), with
++/// the activations rounded to 8-bit integers.
++func qwen4ExpInt8GatherGateUp(
++    _ x: MLXArray, rowMap: MLXArray, offsets: MLXArray, gate: SwitchLinear, up: SwitchLinear,
++    rowsPerTile: Int? = nil
++) -> MLXArray {
++    let gate = gate as! QuantizedSwitchLinear
++    let up = up as! QuantizedSwitchLinear
++    let k = x.dim(-1)
++    let tokens = x.size / k
++    let routes = rowMap.size
++    let count = gate.weight.dim(0)
++    let hidden = gate.weight.dim(1)
++    let groupScales = Qwen4PromptKernels.enabled.contains(.int8GroupScales)
++    let activations = qwen4ExpInt8Activations(
++        x, slotOrder: gate.bits == 4, groupScales: groupScales)
++    // Taller tiles decode each weight tile once for more rows, which pays once an expert holds
++    // about 48 routes on average (a Qwen4 step of 2,048 tokens holds 64).
++    let rowsPerTile = rowsPerTile ?? (routes >= 48 * count ? 64 : 32)
++    let tiles = Swift.min(routes, (routes + rowsPerTile - 1) / rowsPerTile + count - 1)
++    return Int8PromptKernels.shared.experts(
++        [
++            activations.codes, activations.scales, activations.sums, rowMap.asType(.int32),
++            gate.weight, gate.scales, gate.biases!, up.weight, up.scales, up.biases!, offsets,
++            MLXArray([Int32(routes), Int32(count), Int32(tokens)]),
++        ],
++        template: [
++            ("T", x.dtype), ("BM", rowsPerTile), ("BITS", gate.bits), ("K", k), ("ROWS", hidden),
++            ("ACT", groupScales ? 1 : 0), ("PAIR", 1), ("ROWMAP", 1),
++        ],
++        grid: (32 * (hidden / 32), 2 * tiles, rowsPerTile / 32),
++        threadGroup: (32, 2, rowsPerTile / 32),
++        outputShapes: [[routes, 1, hidden]],
++        outputDTypes: [x.dtype])[0]
++}
++
++/// Whether `qwen4ExpInt8GatherDown` runs for the sorted activations `x` `[routes, 1, hidden]`:
++/// `.int8Experts` enabled, tensor units, and down experts with a multiple of 64 outputs that
++/// `supportsInt8Experts` accepts.
++func qwen4ExpSupportsInt8Down(_ x: MLXArray, down: SwitchLinear) -> Bool {
++    Qwen4PromptKernels.enabled.contains(.int8Experts) && qwen4ExpTensorUnits
++        && (x.dtype == .bfloat16 || x.dtype == .float16)
++        && x.size / Swift.max(x.dim(-1), 1) >= qwen4ExpInt8MinimumRows
++        && supportsInt8Experts(down, k: x.dim(-1), dtype: x.dtype, rowMultiple: 64)
++}
++
++/// The down product `[routes, 1, outputs]` of the sorted activations `x` `[routes, 1, hidden]`,
++/// with the activations rounded to 8-bit integers.
++func qwen4ExpInt8GatherDown(
++    _ x: MLXArray, offsets: MLXArray, down: SwitchLinear, rowsPerTile: Int? = nil
++) -> MLXArray {
++    let down = down as! QuantizedSwitchLinear
++    let k = x.dim(-1)
++    let routes = x.size / k
++    let count = down.weight.dim(0)
++    let outputs = down.weight.dim(1)
++    let groupScales = Qwen4PromptKernels.enabled.contains(.int8GroupScales)
++    let activations = qwen4ExpInt8Activations(
++        x, slotOrder: down.bits == 4, groupScales: groupScales)
++    let rowsPerTile = rowsPerTile ?? (routes >= 48 * count ? 64 : 32)
++    let tiles = Swift.min(routes, (routes + rowsPerTile - 1) / rowsPerTile + count - 1)
++    return Int8PromptKernels.shared.experts(
++        [
++            activations.codes, activations.scales, activations.sums, offsets, down.weight,
++            down.scales,
++            down.biases!, down.weight, down.scales, down.biases!, offsets,
++            MLXArray([Int32(routes), Int32(count), Int32(routes)]),
++        ],
++        template: [
++            ("T", x.dtype), ("BM", rowsPerTile), ("BITS", down.bits), ("K", k), ("ROWS", outputs),
++            ("ACT", groupScales ? 1 : 0), ("PAIR", 0), ("ROWMAP", 0),
++        ],
++        grid: (32 * (outputs / 64), 2 * tiles, rowsPerTile / 32),
++        threadGroup: (32, 2, rowsPerTile / 32),
++        outputShapes: [[routes, 1, outputs]],
++        outputDTypes: [x.dtype])[0]
++}
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
+index 74d0cc3..d84728e 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
+@@ -25,6 +25,12 @@ public struct Qwen4PromptKernels: OptionSet, Sendable, Hashable {
+     public static let gatedDeltaNet = Qwen4PromptKernels(rawValue: 1 << 3)
+     /// 64-row tiled expert schedule and fused NAX down projection.
+     public static let expertTiles = Qwen4PromptKernels(rawValue: 1 << 4)
++    /// Routed expert gate and up products with activations rounded to 8-bit integers, on GPUs
++    /// with tensor units (`Qwen4ExpPromptInt8.swift`). It changes the model's output more than
++    /// the other kernels, so it is opt-in and not part of `all`.
++    public static let int8Experts = Qwen4PromptKernels(rawValue: 1 << 5)
++    /// With `int8Experts`, one activation scale per group of 64 instead of one per row.
++    public static let int8GroupScales = Qwen4PromptKernels(rawValue: 1 << 6)
+ 
+     /// Every prompt kernel enabled (the default).
+     public static let all: Qwen4PromptKernels = [
+@@ -74,6 +80,8 @@ public struct Qwen4PromptKernels: OptionSet, Sendable, Hashable {
+         if contains(.attention) { result.append("attention") }
+         if contains(.gatedDeltaNet) { result.append("gated_delta_net") }
+         if contains(.expertTiles) { result.append("expert_tiles") }
++        if contains(.int8Experts) { result.append("int8_experts") }
++        if contains(.int8GroupScales) { result.append("int8_group_scales") }
+         return result
+     }
+ }
+diff --git a/Tests/MLXLMTests/Qwen4ExpPromptInt8Tests.swift b/Tests/MLXLMTests/Qwen4ExpPromptInt8Tests.swift
+new file mode 100644
+index 0000000..316bf4d
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ExpPromptInt8Tests.swift
+@@ -0,0 +1,305 @@
++// Copyright © 2026 Apple Inc.
++//
++// The checks in this file follow oMLX's tests of the same kernels (https://github.com/jundot/omlx,
++// `tests/test_qwen35_oq_a8.py` and `tests/test_m5_gather_qmm_a8.py`), Copyright 2025 oMLX
++// contributors, licensed under the Apache License, Version 2.0.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLMCommon
++
++/// Checks the 8-bit activation kernels of `Qwen4ExpPromptInt8.swift` against MLX references on
++/// small random shapes, and times them at Qwen4's shapes with `QWEN4_INT8_BENCHMARK=1`. They skip
++/// GPUs without tensor units.
++@Suite(.serialized) struct Qwen4ExpPromptInt8Tests {
++
++    /// Random bf16 experts `[experts, outputs, inputs]`, quantized in groups of 64.
++    private func experts(_ count: Int, outputs: Int, inputs: Int, bits: Int)
++        -> QuantizedSwitchLinear
++    {
++        let weight = (MLXRandom.normal([count, outputs, inputs]) * 0.05).asType(.bfloat16)
++        let plain = SwitchLinear(
++            inputDims: inputs, outputDims: outputs, numExperts: count, weight: weight)
++        return QuantizedSwitchLinear(plain, groupSize: 64, bits: bits)
++    }
++
++    /// The codes, scales and group sums that the rounding should give, computed with MLX in
++    /// float32: codes `[rows, K]` in natural order, scales `[rows]` or `[K / 64, rows]`.
++    private func referenceActivations(_ x: MLXArray, groupScales: Bool) -> (
++        codes: MLXArray, scales: MLXArray, sums: MLXArray
++    ) {
++        let rows = x.dim(0)
++        let k = x.dim(1)
++        let grouped = x.asType(.float32).reshaped(rows, k / 64, 64)
++        let amax =
++            groupScales
++            ? abs(grouped).max(axis: -1, keepDims: true)
++            : abs(grouped).max(axes: [1, 2], keepDims: true)
++        let inverse = MLX.where(amax .> 0, MLXArray(Float(127)) / amax, MLXArray(Float(0)))
++        let codes = clip(round(grouped * inverse), min: -127, max: 127)
++        let scales = MLX.where(amax .> 0, amax / 127, MLXArray(Float(0)))
++        return (
++            codes.reshaped(rows, k).asType(.int8),
++            groupScales ? scales.squeezed(axis: -1).transposed() : scales.reshaped(rows),
++            codes.sum(axis: -1).transposed().asType(.int16)
++        )
++    }
++
++    /// Codes in the slot order of the 4-bit product, back in natural order.
++    private func naturalOrder(_ codes: MLXArray) -> MLXArray {
++        let rows = codes.dim(0)
++        let k = codes.dim(1)
++        // Slot (c, h, o, j) holds code (c, h, j, o): the inverse swaps the last two axes back.
++        return codes.reshaped(rows, k / 64, 4, 2, 2, 4).transposed(0, 1, 2, 3, 5, 4).reshaped(
++            rows, k)
++    }
++
++    /// The rounding gives MLX's codes, scales and sums exactly, in both orders and scale modes.
++    @Test func activationRoundingMatchesMLX() {
++        guard qwen4ExpTensorUnits else { return }
++        MLXRandom.seed(3)
++        for groupScales in [false, true] {
++            for k in [256, 320] {
++                let x = MLXRandom.normal([37, k]).asType(.bfloat16)
++                // An outlier channel and a row of zeros.
++                x[0..., 5] = MLXArray(Float(40)).asType(.bfloat16)
++                x[3] = MLXArray.zeros([k]).asType(.bfloat16)
++                let reference = referenceActivations(x, groupScales: groupScales)
++                for slotOrder in [false, true] {
++                    let out = qwen4ExpInt8Activations(
++                        x, slotOrder: slotOrder, groupScales: groupScales)
++                    let codes = slotOrder ? naturalOrder(out.codes) : out.codes
++                    #expect(
++                        arrayEqual(codes, reference.codes).item(Bool.self),
++                        "codes k \(k) groups \(groupScales)")
++                    #expect(
++                        arrayEqual(out.sums, reference.sums).item(Bool.self),
++                        "sums k \(k) groups \(groupScales)")
++                    #expect(
++                        allClose(out.scales, reference.scales, rtol: 1e-6, atol: 0).item(Bool.self),
++                        "scales k \(k) groups \(groupScales)")
++                }
++            }
++        }
++    }
++
++    /// silu(gate) * up of every sorted route, in float32, from the rounded activations.
++    private func referenceGateUp(
++        _ x: MLXArray, rowMap: MLXArray, sorted: MLXArray, gate: QuantizedSwitchLinear,
++        up: QuantizedSwitchLinear, groupScales: Bool
++    ) -> MLXArray {
++        let rounded = referenceActivations(x, groupScales: groupScales)
++        let rows = x.dim(0)
++        let k = x.dim(1)
++        let scales =
++            groupScales
++            ? expandedDimensions(rounded.scales.transposed(), axis: -1)
++            : rounded.scales.reshaped(rows, 1, 1)
++        let activations = (rounded.codes.asType(.float32).reshaped(rows, k / 64, 64) * scales)
++            .reshaped(rows, k)
++        func product(_ experts: QuantizedSwitchLinear) -> MLXArray {
++            let weights = dequantized(
++                experts.weight, scales: experts.scales, biases: experts.biases, groupSize: 64,
++                bits: experts.bits
++            ).asType(.float32)
++            let picked = weights[sorted.asType(.int32)]
++            let inputs = expandedDimensions(activations[rowMap], axis: -1)
++            return matmul(picked, inputs).squeezed(axis: -1)
++        }
++        let g = product(gate)
++        return g * sigmoid(g) * product(up)
++    }
++
++    /// The 8-bit gate and up product matches a float32 reference from the same rounded
++    /// activations, for 4-bit and 8-bit experts, staged and unstaged scales, and both scale modes.
++    @Test func gateUpMatchesReference() {
++        guard qwen4ExpTensorUnits else { return }
++        MLXRandom.seed(11)
++        let tokens = 160
++        let topK = 2
++        let count = 8
++        let hidden = 64
++        for bits in [4, 8] {
++            for k in [256, 320] {
++                for groupScales in [false, true] {
++                    let kernels: Qwen4PromptKernels =
++                        groupScales ? [.int8Experts, .int8GroupScales] : [.int8Experts]
++                    Qwen4PromptKernels.withEnabled(kernels) {
++                        let gate = experts(count, outputs: hidden, inputs: k, bits: bits)
++                        let up = experts(count, outputs: hidden, inputs: k, bits: bits)
++                        let x = MLXRandom.normal([tokens, k]).asType(.bfloat16)
++                        // Uneven routes: expert 0 takes many, the last none.
++                        let indices = MLXRandom.randInt(low: 0, high: count - 1, [tokens, topK]).asType(
++                            .int32)
++                        #expect(qwen4ExpSupportsInt8GateUp(x, gate: gate, up: up))
++                        let routes = qwen4ExpRouteSort(indices, experts: count)
++                        let y = qwen4ExpInt8GatherGateUp(
++                            x, rowMap: routes.rowMap, offsets: routes.offsets, gate: gate, up: up)
++                        let reference = referenceGateUp(
++                            x, rowMap: routes.rowMap, sorted: routes.sorted, gate: gate, up: up,
++                            groupScales: groupScales)
++                        let out = y.squeezed(axis: 1).asType(.float32)
++                        let scale = abs(reference).max().item(Float.self)
++                        let error = abs(out - reference).max().item(Float.self)
++                        #expect(
++                            error <= 0.02 * scale,
++                            "bits \(bits) k \(k) groups \(groupScales): \(error) of \(scale)")
++                        // Against the 16-bit kernel the activation rounding shows, but stays small.
++                        let wide = qwen4ExpGatherGateUp(
++                            x, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
++                            gate: gate, up: up
++                        ).squeezed(axis: 1).asType(.float32)
++                        let drift = abs(out - wide).max().item(Float.self)
++                        #expect(
++                            drift <= 0.08 * scale,
++                            "bits \(bits) k \(k) groups \(groupScales) drift \(drift) of \(scale)")
++                    }
++                }
++            }
++        }
++    }
++
++    /// The 8-bit down product of sorted routes matches a float32 reference from the same rounded
++    /// activations, for 4-bit and 8-bit experts and both scale modes.
++    @Test func downMatchesReference() {
++        guard qwen4ExpTensorUnits else { return }
++        MLXRandom.seed(13)
++        let routes = 300
++        let count = 8
++        let outputs = 128
++        for bits in [4, 8] {
++            for k in [128, 320] {
++                for groupScales in [false, true] {
++                    let kernels: Qwen4PromptKernels =
++                        groupScales ? [.int8Experts, .int8GroupScales] : [.int8Experts]
++                    Qwen4PromptKernels.withEnabled(kernels) {
++                        let down = experts(count, outputs: outputs, inputs: k, bits: bits)
++                        let indices = MLXRandom.randInt(low: 0, high: count - 1, [routes, 1]).asType(
++                            .int32)
++                        let sortedRoutes = qwen4ExpRouteSort(indices, experts: count)
++                        let x = MLXRandom.normal([routes, 1, k]).asType(.bfloat16)
++                        #expect(qwen4ExpSupportsInt8Down(x, down: down))
++                        let y = qwen4ExpInt8GatherDown(x, offsets: sortedRoutes.offsets, down: down)
++                            .squeezed(axis: 1).asType(.float32)
++                        let rounded = referenceActivations(
++                            x.reshaped(routes, k), groupScales: groupScales)
++                        let scales =
++                            groupScales
++                            ? expandedDimensions(rounded.scales.transposed(), axis: -1)
++                            : rounded.scales.reshaped(routes, 1, 1)
++                        let activations =
++                            (rounded.codes.asType(.float32).reshaped(routes, k / 64, 64) * scales)
++                            .reshaped(routes, k, 1)
++                        let weights = dequantized(
++                            down.weight, scales: down.scales, biases: down.biases, groupSize: 64,
++                            bits: bits
++                        ).asType(.float32)
++                        let reference = matmul(weights[sortedRoutes.sorted.asType(.int32)], activations)
++                            .squeezed(axis: -1)
++                        let scale = abs(reference).max().item(Float.self)
++                        let error = abs(y - reference).max().item(Float.self)
++                        #expect(
++                            error <= 0.01 * scale,
++                            "bits \(bits) k \(k) groups \(groupScales): \(error) of \(scale)")
++                    }
++                }
++            }
++        }
++    }
++
++    /// Few rows, a missing switch or an unsupported layout keep the 16-bit kernel.
++    @Test func gateUpSupport() {
++        guard qwen4ExpTensorUnits else { return }
++        let gate = experts(4, outputs: 64, inputs: 128, bits: 4)
++        let up = experts(4, outputs: 64, inputs: 128, bits: 4)
++        let x = MLXArray.zeros([128, 128]).asType(.bfloat16)
++        #expect(!qwen4ExpSupportsInt8GateUp(x, gate: gate, up: up))
++        Qwen4PromptKernels.withEnabled([.int8Experts]) {
++            #expect(qwen4ExpSupportsInt8GateUp(x, gate: gate, up: up))
++            #expect(!qwen4ExpSupportsInt8GateUp(x[0 ..< 127], gate: gate, up: up))
++            #expect(!qwen4ExpSupportsInt8GateUp(x.asType(.float32), gate: gate, up: up))
++            let wide = experts(4, outputs: 64, inputs: 128, bits: 6)
++            #expect(!qwen4ExpSupportsInt8GateUp(x, gate: wide, up: wide))
++        }
++    }
++
++    /// The milliseconds per call of `body`, after warm-up runs, with one sync per call.
++    private func milliseconds(_ runs: Int = 20, _ body: () -> [MLXArray]) -> Double {
++        for _ in 0 ..< 3 { eval(body()) }
++        let start = Date()
++        for _ in 0 ..< runs { eval(body()) }
++        return Date().timeIntervalSince(start) * 1000 / Double(runs)
++    }
++
++    /// Prints the time of the 16-bit and the 8-bit gate and up and down products of one Qwen4-35B-A3B
++    /// layer (256 experts of 512 rows, 8 per token, 2,048 inputs, 4-bit) at 512 and 2,048 tokens.
++    @Test func gateUpBenchmark() {
++        guard qwen4ExpTensorUnits,
++            ProcessInfo.processInfo.environment["QWEN4_INT8_BENCHMARK"] == "1"
++        else { return }
++        MLXRandom.seed(5)
++        let gate = experts(256, outputs: 512, inputs: 2048, bits: 4)
++        let up = experts(256, outputs: 512, inputs: 2048, bits: 4)
++        let down = experts(256, outputs: 2048, inputs: 512, bits: 4)
++        for tokens in [512, 2048] {
++            let x = MLXRandom.normal([tokens, 2048]).asType(.bfloat16)
++            let indices = MLXRandom.randInt(low: 0, high: 256, [tokens, 8]).asType(.int32)
++            let routes = qwen4ExpRouteSort(indices, experts: 256)
++            eval(x, routes.rowMap, routes.sorted, routes.offsets)
++            let wide = milliseconds {
++                [
++                    qwen4ExpGatherGateUp(
++                        x, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
++                        gate: gate, up: up)
++                ]
++            }
++            let rounding = milliseconds {
++                [qwen4ExpInt8Activations(x, slotOrder: true, groupScales: false).codes]
++            }
++            let narrow = milliseconds {
++                [
++                    qwen4ExpInt8GatherGateUp(
++                        x, rowMap: routes.rowMap, offsets: routes.offsets, gate: gate, up: up)
++                ]
++            }
++            let tall = milliseconds {
++                [
++                    qwen4ExpInt8GatherGateUp(
++                        x, rowMap: routes.rowMap, offsets: routes.offsets, gate: gate, up: up,
++                        rowsPerTile: 64)
++                ]
++            }
++            print(String(format: "tokens %d: 8-bit with 64-row tiles %.3f ms", tokens, tall))
++            let activated = qwen4ExpGatherGateUp(
++                x, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
++                gate: gate, up: up)
++            eval(activated)
++            let downWide = milliseconds {
++                [qwen4ExpGatherDown(activated, offsets: routes.offsets, down: down)]
++            }
++            let downNarrow = milliseconds {
++                [qwen4ExpInt8GatherDown(activated, offsets: routes.offsets, down: down)]
++            }
++            print(
++                String(
++                    format: "tokens %d: down 16-bit %.3f ms, 8-bit %.3f ms", tokens, downWide,
++                    downNarrow))
++            let grouped = Qwen4PromptKernels.withEnabled([.int8Experts, .int8GroupScales]) {
++                milliseconds {
++                    [
++                        qwen4ExpInt8GatherGateUp(
++                            x, rowMap: routes.rowMap, offsets: routes.offsets, gate: gate, up: up)
++                    ]
++                }
++            }
++            print(
++                String(
++                    format:
++                        "tokens %d: gate+up 16-bit %.3f ms, 8-bit %.3f ms (rounding %.3f), 8-bit group scales %.3f ms",
++                    tokens, wide, narrow, rounding, grouped))
++        }
++    }
++}
+\ No newline at end of file

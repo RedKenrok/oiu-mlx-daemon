@@ -1,0 +1,407 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift b/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
+index 067ddf2..7091c32 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
+@@ -120,6 +120,12 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ }
+ 
++extension Qwen4ExpMTPDraftModel: MTPDrafterPreparing {
++    public func prepareDrafter() throws {
++        try mtp.prepareFusedProjections()
++    }
++}
++
+ extension Qwen4ExpMTPDraftModel: ModelConversionMetadataProvider {
+     public var modelConversionMetadata: [String: String] { qwen4ExpMTPConversionMetadata }
+ }
+diff --git a/Libraries/MLXLMCommon/FileBackedEmbedding.swift b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
+index 6d0b40e..ee44f4f 100644
+--- a/Libraries/MLXLMCommon/FileBackedEmbedding.swift
++++ b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
+@@ -255,6 +255,59 @@ package final class FileBackedQuantizedEmbedding: QuantizedEmbedding {
+         ).reshaped(x.shape + [-1])
+     }
+ 
++    /// Whether `dequantizedRows(_:into:)` can read this table: 4-bit or 8-bit affine rows with
++    /// bfloat16 scales and biases, each row contiguous.
++    package var readsRowsDirectly: Bool {
++        guard mode == .affine, bits == 4 || bits == 8, let biases,
++            scales.dtype == .bfloat16, biases.dtype == .bfloat16, weight.dtype == .uint32,
++            weight.ndim == 2, scales.ndim == 2, biases.ndim == 2,
++            weight.strides[1] == 1, scales.strides[1] == 1, biases.strides[1] == 1,
++            weight.dim(1) * 32 / bits == scales.dim(1) * groupSize
++        else { return false }
++        return true
++    }
++
++    /// Writes `rows` dequantized, as bfloat16 bits, to `output`, one row after the other.
++    ///
++    /// A decode step needs only a few rows. Read here on the calling thread, they need no
++    /// MLX operations at all: no gather on the table's stream, no concatenation, no reorder.
++    /// The arithmetic repeats MLX's GPU `affine_dequantize` kernel, which `callAsFunction` runs
++    /// on the gathered rows: the value times the scale plus the bias as one fused multiply-add
++    /// in float, rounded once to bfloat16. So the rows match it bit for bit. Only for a table
++    /// with `readsRowsDirectly`, and rows within the table.
++    package func dequantizedRows(_ rows: [Int], into output: UnsafeMutablePointer<UInt16>) {
++        let columns = weight.dim(1) * 32 / bits
++        let valuesPerWord = 32 / bits
++        let mask = UInt32((1 << bits) - 1)
++        let weightStride = weight.strides[0]
++        let scaleStride = scales.strides[0]
++        let biasStride = biases!.strides[0]
++        weight.asData(access: .noCopy).data.withUnsafeBytes { weightBytes in
++            scales.asData(access: .noCopy).data.withUnsafeBytes { scaleBytes in
++                biases!.asData(access: .noCopy).data.withUnsafeBytes { biasBytes in
++                    let words = weightBytes.bindMemory(to: UInt32.self).baseAddress!
++                    let scaleBits = scaleBytes.bindMemory(to: UInt16.self).baseAddress!
++                    let biasBits = biasBytes.bindMemory(to: UInt16.self).baseAddress!
++                    for (index, row) in rows.enumerated() {
++                        let out = output + index * columns
++                        let rowWords = words + row * weightStride
++                        let rowScales = scaleBits + row * scaleStride
++                        let rowBiases = biasBits + row * biasStride
++                        for column in 0 ..< columns {
++                            let word = rowWords[column / valuesPerWord]
++                            let shift = UInt32((column % valuesPerWord) * bits)
++                            let value = Float((word >> shift) & mask)
++                            let group = column / groupSize
++                            out[column] = bfloat16Bits(
++                                floatFromBFloat16(rowBiases[group]).addingProduct(
++                                    value, floatFromBFloat16(rowScales[group])))
++                        }
++                    }
++                }
++            }
++        }
++    }
++
+     /// Adds the address of the first byte of each of `rows` in the packed weights, the scales
+     /// and the biases to `batch`, with the arrays that own those bytes.
+     package func addRows(_ rows: [Int], to batch: inout PagePrefetchBatch) {
+@@ -273,6 +326,22 @@ package final class FileBackedQuantizedEmbedding: QuantizedEmbedding {
+     }
+ }
+ 
++/// The float value of bfloat16 bits.
++@inline(__always)
++private func floatFromBFloat16(_ bits: UInt16) -> Float {
++    Float(bitPattern: UInt32(bits) << 16)
++}
++
++/// `value` rounded to the nearest bfloat16, ties to even, as MLX converts float to bfloat16.
++@inline(__always)
++private func bfloat16Bits(_ value: Float) -> UInt16 {
++    let bits = value.bitPattern
++    if value.isNaN {
++        return UInt16(truncatingIfNeeded: (bits >> 16) | 0x40)
++    }
++    return UInt16(truncatingIfNeeded: (bits &+ 0x7FFF &+ ((bits >> 16) & 1)) >> 16)
++}
++
+ /// Pages of file-backed tables to read ahead, with the arrays that own the mappings they are in.
+ package struct PagePrefetchBatch {
+     package var addresses: [UInt] = []
+diff --git a/Libraries/MLXLMCommon/InferenceState.swift b/Libraries/MLXLMCommon/InferenceState.swift
+index cf6de61..d4b743c 100644
+--- a/Libraries/MLXLMCommon/InferenceState.swift
++++ b/Libraries/MLXLMCommon/InferenceState.swift
+@@ -27,6 +27,19 @@ private let inferenceStateLogger = MLXLogger(label: "inference-state")
+ package func prepareInferenceState(
+     in model: BaseLanguageModel
+ ) -> InferenceStatePreparationReport {
++    if let drafter = model as? any MTPDrafterPreparing {
++        do {
++            try drafter.prepareDrafter()
++            return InferenceStatePreparationReport(failures: [])
++        } catch {
++            let modelType = String(reflecting: type(of: drafter))
++            inferenceStateLogger.error(
++                "Failed to prepare inference state for \(modelType): \(String(describing: error))")
++            return InferenceStatePreparationReport(failures: [
++                .init(modelType: modelType, error: error)
++            ])
++        }
++    }
+     guard let languageModel = model as? any LanguageModel else {
+         return InferenceStatePreparationReport(failures: [])
+     }
+diff --git a/Libraries/MLXLMCommon/MTPDrafterModel.swift b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+index b175051..e092555 100644
+--- a/Libraries/MLXLMCommon/MTPDrafterModel.swift
++++ b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+@@ -131,6 +131,15 @@ extension MTPDrafterModel {
+     public var targetLayerIds: [Int]? { nil }
+ }
+ 
++/// A drafter with derived inference state, such as fused projections, to build once its
++/// weights are loaded.
++///
++/// Drafters are not `LanguageModel`s, so the loader's `LanguageModel.prepare()` call does not
++/// reach them. `materializeModelForInference` calls this hook instead.
++public protocol MTPDrafterPreparing: MTPDrafterModel {
++    func prepareDrafter() throws
++}
++
+ /// A drafter that ``MTPDrafterTypeRegistry`` creates from `config.json`.
+ ///
+ /// The library's drafters conform, and each module lists them through
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 7b7cebc..115a56d 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -2094,8 +2094,9 @@ private final class Qwen4ExpNGramEmbedding: Module {
+         // zeros that batching puts in a new row read as EOS (no tokens yet).
+         // Sampled tokens can arrive as int64; the slot stays int32 so its state keeps one dtype.
+         let ids = ids.asType(.int32)
++        let previousState = cache?[3]
+         let previous =
+-            cache?[3].map { $0 ^ eosTokenId }
++            previousState.map { $0 ^ eosTokenId }
+             ?? MLXArray.full(
+                 [ids.dim(0), n - 1], values: MLXArray(eosTokenId), dtype: ids.dtype)
+         let history = concatenated([previous, ids], axis: 1)
+@@ -2111,6 +2112,22 @@ private final class Qwen4ExpNGramEmbedding: Module {
+                 globalRows: prefetchedRows, outputPrefixShape: ids.shape, headCount: ngramHeads,
+                 rowsPerShard: rowsPerShard)
+         }
++        if let rowsPerShard, ids.dim(0) == 1, ids.dim(1) <= qwen4ExpKernelRows,
++            let tables = directTables
++        {
++            // A decode or verify step hashes its few tokens on the CPU stream, so the read-back
++            // waits only for the tokens, not for the hashing kernels queued behind the GPU work.
++            let global = Device.withDefaultDevice(.cpu) {
++                let previous =
++                    previousState.map { $0 ^ eosTokenId }
++                    ?? MLXArray.full([1, n - 1], values: MLXArray(eosTokenId), dtype: .int32)
++                let history = concatenated([previous, ids], axis: 1)
++                return (hash(history) + _offsets).flattened().asArray(Int64.self)
++            }
++            return directLookup(
++                globalRows: global, outputPrefixShape: ids.shape, tables: tables,
++                rowsPerShard: rowsPerShard)
++        }
+ 
+         if ngramSize >= 2, rowsPerShard == nil,
+             qwen4ExpSupportsNGramEmbedding(ngramEmbedding, headsPerNgram: headsPerNgram)
+@@ -2185,6 +2202,64 @@ private final class Qwen4ExpNGramEmbedding: Module {
+             headCount: hashed.dim(-1), rowsPerShard: rowsPerShard)
+     }
+ 
++    /// The shards as file-backed tables whose rows `directLookup` reads itself, or nil when any
++    /// shard is resident or stored in a layout it does not read.
++    private var directTables: [FileBackedQuantizedEmbedding]? {
++        let tables = ngramEmbedding.compactMap { $0 as? FileBackedQuantizedEmbedding }
++        guard !tables.isEmpty, tables.count == ngramEmbedding.count,
++            tables.allSatisfy(\.readsRowsDirectly),
++            Set(tables.map { $0.weight.dim(1) * 32 / $0.bits }) == [headDim]
++        else { return nil }
++        return tables
++    }
++
++    /// The rows `global` of a decode or verify step, read and dequantized on the CPU into one
++    /// array, in the layout of `shardedLookup`.
++    ///
++    /// The MLX lookup takes a gather on each shard's stream, a concatenation and a reorder:
++    /// about 40 small operations a step. Here the step needs one array made from host memory.
++    /// The shards are read in parallel, because a row that is not in memory waits for the SSD.
++    private func directLookup(
++        globalRows global: [Int64], outputPrefixShape: [Int],
++        tables: [FileBackedQuantizedEmbedding], rowsPerShard: Int
++    ) -> MLXArray {
++        let totalRows = Int64(tables.count) * Int64(rowsPerShard)
++        var positions = [Int: [Int]]()
++        var locals = [Int: [Int]]()
++        for (position, row) in global.enumerated() {
++            precondition(
++                row >= 0 && row < totalRows,
++                "n-gram shard lookup row \(row) out of range 0 ..< \(totalRows)")
++            let shard = Int(row) / rowsPerShard
++            positions[shard, default: []].append(position)
++            locals[shard, default: []].append(Int(row) % rowsPerShard)
++        }
++        let shards = Array(locals.keys)
++        var values = [UInt16](repeating: 0, count: global.count * headDim)
++        let headDim = headDim
++        values.withUnsafeMutableBufferPointer { buffer in
++            let output = buffer.baseAddress!
++            DispatchQueue.concurrentPerform(iterations: shards.count) { index in
++                let shard = shards[index]
++                let rows = locals[shard]!
++                let scratch = UnsafeMutablePointer<UInt16>.allocate(capacity: rows.count * headDim)
++                defer { scratch.deallocate() }
++                tables[shard].dequantizedRows(rows, into: scratch)
++                for (offset, position) in positions[shard]!.enumerated() {
++                    (output + position * headDim).update(
++                        from: scratch + offset * headDim, count: headDim)
++                }
++            }
++        }
++        var out = MLXArray(
++            values.withUnsafeBufferPointer { Data(buffer: $0) }, [global.count, headDim],
++            dtype: .bfloat16)
++        if let _outputScale {
++            out = out * _outputScale.asType(out.dtype)
++        }
++        return out.reshaped(outputPrefixShape + [-1])
++    }
++
+     /// Looks up pre-computed global row indices from the shards without re-hashing on the GPU.
+     func shardedLookup(
+         globalRows global: [Int64], outputPrefixShape: [Int], headCount: Int, rowsPerShard: Int
+@@ -3272,6 +3347,19 @@ package final class Qwen4ExpMTPPredictor: Module {
+         layers.map { _ in CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache()) }
+     }
+ 
++    /// Fuse the head's quantized projections and make its float32 router, as the target's
++    /// layers do. Each draft and commit then runs one input projection for the attention and
++    /// one for the shared expert, and the router weight is no longer cast on every step.
++    package func prepareFusedProjections() throws {
++        for layer in layers {
++            try layer.selfAttn?.prepareFusedProjection()
++            try layer.mlp.prepareFusedProjection()
++        }
++    }
++
++    /// Whether every attention input projection of the head is fused.
++    package var isFused: Bool { layers.allSatisfy { $0.selfAttn?.isFused ?? true } }
++
+     /// The head's streams after its layers, for `tokens` `[B, L]` and the streams `[B, L, hc *
+     /// hidden]` that predicted them.
+     private func callAsFunction(
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+index 5ae30c4..88984fc 100644
+--- a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+@@ -119,6 +119,12 @@ public final class Qwen4MoEMTPDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ }
+ 
++extension Qwen4MoEMTPDraftModel: MTPDrafterPreparing {
++    public func prepareDrafter() throws {
++        try mtp.prepareFusedProjections()
++    }
++}
++
+ extension Qwen4MoEMTPDraftModel: ModelConversionMetadataProvider {
+     public var modelConversionMetadata: [String: String] { qwen4ExpMTPConversionMetadata }
+ }
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index dd178e5..0447bac 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -524,6 +524,57 @@ final class Qwen4MoETests: XCTestCase {
+             "bfloat16")
+     }
+ 
++    /// The prepared MTP head, with its fused projections and float32 router, drafts the tokens
++    /// and fills the caches of the plain head bit for bit: over the prompt, a chained draft
++    /// round, and a commit of one accepted draft.
++    func testPreparedDrafterMatchesThePlainOne() throws {
++        let target = try quantizedBFloat16Model()
++        try target.prepare()
++        func drafter() throws -> Qwen4MoEMTPDraftModel {
++            MLXRandom.seed(5)
++            let drafter = Qwen4MoEMTPDraftModel(try configuration().text)
++            quantizeProjections(drafter)
++            drafter.update(
++                parameters: drafter.mapParameters {
++                    $0.dtype == .float32 ? $0.asType(.bfloat16) : $0
++                })
++            eval(drafter)
++            return drafter
++        }
++        let plain = try drafter()
++        let prepared = try drafter()
++        try prepared.prepareDrafter()
++        XCTAssertTrue(prepared.mtp.isFused)
++        XCTAssertFalse(plain.mtp.isFused)
++
++        func run(_ drafter: Qwen4MoEMTPDraftModel) -> [MLXArray] {
++            let cache = try! target.newCache(parameters: nil)
++            let prompt = tokens[0..., ..<6]
++            let streams = target.qwen4ExpModel.forward(prompt, cache: cache).streams
++            var state = drafter.makeState(parameters: nil)
++            let sampler = ArgMaxSampler()
++            drafter.prepareDrafterState(
++                target: target, promptTokens: prompt, targetHidden: streams,
++                firstBonus: MLXArray([Int32(321)]).reshaped(1, 1), positionDeltas: nil,
++                state: &state, sampler: sampler)
++            let drafts = drafter.draftBlock(
++                target: target, lastToken: MLXArray([Int32(321)]).reshaped(1, 1),
++                lastHidden: streams[0..., (-1)..., 0...], sharedKV: [:], positionDeltas: nil,
++                queryOffset: 0, blockSize: 3, state: &state, sampler: sampler)
++            let verified = target.qwen4ExpModel.forward(
++                concatenated([MLXArray([Int32(321)]).reshaped(1, 1), drafts], axis: 1),
++                cache: cache
++            ).streams
++            drafter.commitDrafterState(
++                target: target, targetHidden: verified, draftTokens: drafts, acceptedCount: 1,
++                finalToken: MLXArray([Int32(654)]).reshaped(1, 1), positionDeltas: nil,
++                state: &state, sampler: sampler)
++            return [drafts, state.seedToken!, state.seedHidden!]
++                + state.cache.flatMap { $0.state }
++        }
++        assertBitIdentical(run(prepared), run(plain), "drafter")
++    }
++
+     /// Verify steps of every width on one cache leave no trace in the model: a verify step of
+     /// two tokens on another cache gives the same logits before and after them, bit for bit.
+     func testWideVerifyStepsLeaveTheModelUnchanged() throws {
+@@ -1103,6 +1154,56 @@ final class Qwen4MoETests: XCTestCase {
+             "file-backed")
+     }
+ 
++    /// File-backed n-gram shards read directly on the CPU in decode and verify steps give the
++    /// logits of the MLX lookup on resident shards bit for bit, with 4-bit and 8-bit tables.
++    func testDirectShardLookupMatchesTheMLXLookup() throws {
++        let json = Qwen4MoEReferenceValues.configuration.replacingOccurrences(
++            of: "\"ngram_size\": 3,", with: "\"ngram_size\": 3, \"split_ngram_parts\": 4,")
++        let configuration = try JSONDecoder.json5().decode(
++            Qwen4MoEConfiguration.self, from: Data(json.utf8))
++        for bits in [4, 8] {
++            MLXRandom.seed(21)
++            let resident = Qwen4MoE(configuration)
++            quantize(model: resident, groupSize: 32, bits: bits) { path, module in
++                guard module is Quantizable, !path.hasPrefix("vision_tower"),
++                    let weight = module.parameters().flattened().first(where: { $0.0 == "weight" })
++                else { return false }
++                return weight.1.dim(-1) % 32 == 0
++            }
++            resident.update(
++                parameters: resident.mapParameters {
++                    $0.dtype == .float32 ? $0.asType(.bfloat16) : $0
++                })
++            eval(resident)
++            let backed = Qwen4MoE(configuration)
++            quantize(model: backed, groupSize: 32, bits: bits) { path, module in
++                guard module is Quantizable, !path.hasPrefix("vision_tower"),
++                    let weight = module.parameters().flattened().first(where: { $0.0 == "weight" })
++                else { return false }
++                return weight.1.dim(-1) % 32 == 0
++            }
++            try backed.update(parameters: resident.parameters(), verify: [.all])
++            eval(backed)
++            XCTAssertGreaterThan(
++                try prepareEmbeddingStorage(
++                    in: backed, directory: FileManager.default.temporaryDirectory), 0)
++            let shards = backed.model.ngramTables.compactMap { $0 as? FileBackedQuantizedEmbedding }
++            XCTAssertEqual(shards.count, backed.model.ngramTables.count)
++            XCTAssertTrue(shards.allSatisfy(\.readsRowsDirectly))
++            try resident.prepare()
++            try backed.prepare()
++
++            func steps(_ model: Qwen4MoE) throws -> [MLXArray] {
++                var logits = try prefillThenDecode(model, prefill: 4)
++                let cache = try model.newCache(parameters: nil)
++                eval(model(tokens[0..., ..<5], cache: cache))
++                logits.append(model(tokens[0..., 5 ..< 8], cache: cache))
++                return logits
++            }
++            assertBitIdentical(try steps(backed), try steps(resident), "\(bits)-bit shards")
++        }
++    }
++
+     /// The n-gram embedding kernel against the int64 hash and the table lookups it replaces,
+     /// bit for bit, with EOS tokens that cut the n-grams.
+     func testNGramEmbeddingKernelMatchesTheOperations() throws {

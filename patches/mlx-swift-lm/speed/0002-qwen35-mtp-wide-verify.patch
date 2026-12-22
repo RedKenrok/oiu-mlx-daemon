@@ -1,0 +1,575 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 9aa4a3b..b5e9958 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -360,10 +360,17 @@ final class Qwen35GatedDeltaNet: Module {
+             cache[0] = newConvState
+             cache[1] = newRecState
+             if let checkpoint, let checkpointAfter {
+-                cache.saveSpeculativeCheckpoint(
+-                    convState: checkpoint.conv,
+-                    recurrentState: checkpoint.recurrent,
+-                    advancedBy: checkpointAfter)
++                if inputs.dim(0) == 1 {
++                    cache.saveSpeculativeCheckpoints(
++                        stacked: [checkpoint.conv, checkpoint.recurrent],
++                        firstKept: checkpointAfter,
++                        stepTokens: inputs.dim(1))
++                } else {
++                    cache.saveSpeculativeCheckpoint(
++                        convState: checkpoint.conv,
++                        recurrentState: checkpoint.recurrent,
++                        advancedBy: checkpointAfter)
++                }
+             }
+             cache.advance(inputs.dim(1))
+         }
+@@ -435,43 +442,84 @@ final class Qwen35GatedDeltaNet: Module {
+         let newRecState: MLXArray
+         let checkpoint: (conv: MLXArray, recurrent: MLXArray)?
+         if let split = checkpointAfter, split > 0, split < S {
+-            let prefixMask = mask.map { $0[0..., ..<split] }
+-            let suffixMask = mask.map { $0[0..., split...] }
+-            let (prefixOut, prefixState) = gatedDeltaUpdate(
+-                q: qNormed[0..., ..<split, 0..., 0...],
+-                k: kNormed[0..., ..<split, 0..., 0...],
+-                v: v[0..., ..<split, 0..., 0...],
+-                a: a[0..., ..<split, 0...],
+-                b: b[0..., ..<split, 0...],
+-                aLog: aLog,
+-                dtBias: dtBias,
+-                state: recState,
+-                mask: prefixMask,
+-                useKernel: !training)
+-            let (suffixOut, suffixState) = gatedDeltaUpdate(
+-                q: qNormed[0..., split..., 0..., 0...],
+-                k: kNormed[0..., split..., 0..., 0...],
+-                v: v[0..., split..., 0..., 0...],
+-                a: a[0..., split..., 0...],
+-                b: b[0..., split..., 0...],
+-                aLog: aLog,
+-                dtBias: dtBias,
+-                state: prefixState,
+-                mask: suffixMask,
+-                useKernel: !training)
+-            out = concatenated([prefixOut, suffixOut], axis: 1)
+-            newRecState = suffixState
+-
+-            let checkpointConv: MLXArray
+-            if convKernelSize > 1 {
+-                let convInput = concatenated([convState, qkv], axis: 1)
+-                checkpointConv = contiguous(
+-                    convInput[
+-                        0..., split ..< (split + convKernelSize - 1), 0...])
++            if B == 1 {
++                let kept = split ..< S
++                let ends = Array(kept) + [S]
++                var start = 0
++                var pieces = [MLXArray]()
++                var states = [MLXArray]()
++                var current = recState
++                for end in ends {
++                    let pieceMask = mask.map { $0[0..., start ..< end] }
++                    let (piece, next) = gatedDeltaUpdate(
++                        q: qNormed[0..., start ..< end, 0..., 0...],
++                        k: kNormed[0..., start ..< end, 0..., 0...],
++                        v: v[0..., start ..< end, 0..., 0...],
++                        a: a[0..., start ..< end, 0...],
++                        b: b[0..., start ..< end, 0...],
++                        aLog: aLog,
++                        dtBias: dtBias,
++                        state: current,
++                        mask: pieceMask,
++                        useKernel: !training)
++                    pieces.append(piece)
++                    states.append(next)
++                    current = next
++                    start = end
++                }
++                out = concatenated(pieces, axis: 1)
++                newRecState = states.last!
++
++                let checkpointConv: MLXArray
++                if convKernelSize > 1 {
++                    let convInput = concatenated([convState, qkv], axis: 1)
++                    checkpointConv = contiguous(
++                        concatenated(
++                            kept.map { convInput[0..., $0 ..< ($0 + convKernelSize - 1), 0...] },
++                            axis: 0))
++                } else {
++                    checkpointConv = MLXArray.zeros([S - split, 0, convDim], dtype: qkv.dtype)
++                }
++                checkpoint = (checkpointConv, concatenated(states.dropLast(), axis: 0))
+             } else {
+-                checkpointConv = MLXArray.zeros([B, 0, convDim], dtype: qkv.dtype)
++                let prefixMask = mask.map { $0[0..., ..<split] }
++                let suffixMask = mask.map { $0[0..., split...] }
++                let (prefixOut, prefixState) = gatedDeltaUpdate(
++                    q: qNormed[0..., ..<split, 0..., 0...],
++                    k: kNormed[0..., ..<split, 0..., 0...],
++                    v: v[0..., ..<split, 0..., 0...],
++                    a: a[0..., ..<split, 0...],
++                    b: b[0..., ..<split, 0...],
++                    aLog: aLog,
++                    dtBias: dtBias,
++                    state: recState,
++                    mask: prefixMask,
++                    useKernel: !training)
++                let (suffixOut, suffixState) = gatedDeltaUpdate(
++                    q: qNormed[0..., split..., 0..., 0...],
++                    k: kNormed[0..., split..., 0..., 0...],
++                    v: v[0..., split..., 0..., 0...],
++                    a: a[0..., split..., 0...],
++                    b: b[0..., split..., 0...],
++                    aLog: aLog,
++                    dtBias: dtBias,
++                    state: prefixState,
++                    mask: suffixMask,
++                    useKernel: !training)
++                out = concatenated([prefixOut, suffixOut], axis: 1)
++                newRecState = suffixState
++
++                let checkpointConv: MLXArray
++                if convKernelSize > 1 {
++                    let convInput = concatenated([convState, qkv], axis: 1)
++                    checkpointConv = contiguous(
++                        convInput[
++                            0..., split ..< (split + convKernelSize - 1), 0...])
++                } else {
++                    checkpointConv = MLXArray.zeros([B, 0, convDim], dtype: qkv.dtype)
++                }
++                checkpoint = (checkpointConv, prefixState)
+             }
+-            checkpoint = (checkpointConv, prefixState)
+         } else {
+             (out, newRecState) = gatedDeltaUpdate(
+                 q: qNormed,
+@@ -1261,10 +1309,17 @@ public class Qwen35TextModelInner: Module {
+                 let base = 1 + 4 * i
+                 mambaCache[0] = outputs[base]
+                 mambaCache[1] = outputs[base + 1]
+-                mambaCache.saveSpeculativeCheckpoint(
+-                    convState: outputs[base + 2],
+-                    recurrentState: outputs[base + 3],
+-                    advancedBy: split)
++                if inputs.dim(0) == 1 {
++                    mambaCache.saveSpeculativeCheckpoints(
++                        stacked: [outputs[base + 2], outputs[base + 3]],
++                        firstKept: split,
++                        stepTokens: width)
++                } else {
++                    mambaCache.saveSpeculativeCheckpoint(
++                        convState: outputs[base + 2],
++                        recurrentState: outputs[base + 3],
++                        advancedBy: split)
++                }
+                 mambaCache.advance(width)
+             }
+ 
+@@ -1542,7 +1597,7 @@ extension Qwen35TextModel: ModelComponentsProviding {
+ }
+ 
+ extension Qwen35TextModel: SpeculativeCacheRewindModel {
+-    public var maximumNativeTargetCacheRewind: Int { 1 }
++    public var maximumNativeTargetCacheRewind: Int { 15 }
+ }
+ 
+ extension Qwen35TextModel: MTPChunkedPromptPrefillModel {}
+@@ -1632,7 +1687,7 @@ extension Qwen35Model: ModelComponentsProviding {
+ }
+ 
+ extension Qwen35Model: SpeculativeCacheRewindModel {
+-    public var maximumNativeTargetCacheRewind: Int { 1 }
++    public var maximumNativeTargetCacheRewind: Int { 15 }
+ }
+ 
+ extension Qwen35Model: MTPChunkedPromptPrefillModel {}
+diff --git a/Libraries/MLXLLM/Models/Qwen35MTP.swift b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+index b5ded16..9c2bbfa 100644
+--- a/Libraries/MLXLLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+@@ -71,7 +71,7 @@ final class Qwen35MTPPredictor: Module {
+ 
+ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+     public let configuration: Qwen35TextConfiguration
+-    public let maximumBlockSize: Int? = 2
++    public let maximumBlockSize: Int? = 8
+     public let requiresSharedTargetKV = false
+     public let requiresPromptPrefill = true
+     private let checkpointPolicy: Qwen35CheckpointPolicy
+diff --git a/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift b/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
+index c7b2a99..db4cbf7 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
+@@ -94,6 +94,7 @@ package enum Qwen35MTPShared {
+             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+             lmHead: lmHead, sampler: sampler)
+         state.proposalAppended = 0
++        state.chainedAppended = 0
+     }
+ 
+     /// Resumes a warm drafter cache over a prompt suffix and first bonus token in 512-token
+@@ -142,10 +143,12 @@ package enum Qwen35MTPShared {
+             hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+             lmHead: lmHead, sampler: sampler)
+         state.proposalAppended = 0
++        state.chainedAppended = 0
+         return state.cache.allSatisfy { $0.offset == state.nextPosition }
+     }
+ 
+-    /// Drafts one token from the cached seed or from a single predictor step.
++    /// Drafts `max(blockSize - 1, 1)` tokens, chaining drafts past the first on the drafter's own
++    /// hidden states.
+     package static func draftBlock(
+         targetEmbedTokens: Embedding,
+         inputEmbedding: Embedding,
+@@ -153,34 +156,57 @@ package enum Qwen35MTPShared {
+         lastToken: MLXArray,
+         lastHidden: MLXArray,
+         queryOffset: Int,
+-        blockSize _: Int,
++        blockSize: Int,
+         state: inout MTPDrafterState,
+         sampler: any LogitSampler,
+         predict: (MLXArray, MLXArray, [KVCache], Int) -> MLXArray
+     ) -> MLXArray {
++        let count = Swift.max(blockSize - 1, 1)
++        var tokens = [MLXArray]()
++        var hidden: MLXArray?
+         if let seed = state.seedToken {
+-            state.seedToken = nil
+-            state.seedHidden = nil
++            tokens.append(seed)
++            hidden = state.seedHidden
+             state.proposalAppended = 0
+-            return seed
++        } else {
++            let offset = state.nextPosition > 0 ? state.nextPosition : queryOffset
++            let mtpHidden = predict(
++                inputEmbedding(normalizedMTPColumn(lastToken)),
++                lastHidden,
++                state.cache,
++                offset)
++            state.proposalAppended = 1
++            state.nextPosition = offset + 1
++            let nextHidden = mtpHidden[0..., (-1)..., 0...]
++            tokens.append(
++                sampleMTPSeed(
++                    hidden: nextHidden, targetEmbedTokens: targetEmbedTokens,
++                    lmHead: lmHead, sampler: sampler))
++            hidden = nextHidden
+         }
+-        let offset = state.nextPosition > 0 ? state.nextPosition : queryOffset
+-        let mtpHidden = predict(
+-            inputEmbedding(normalizedMTPColumn(lastToken)),
+-            lastHidden,
+-            state.cache,
+-            offset)
+-        state.proposalAppended = 1
+-        state.nextPosition = offset + 1
+         state.seedToken = nil
+         state.seedHidden = nil
+-        let nextHidden = mtpHidden[0..., (-1)..., 0...]
+-        return sampleMTPSeed(
+-            hidden: nextHidden, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead, sampler: sampler)
++        state.chainedAppended = 0
++
++        while tokens.count < count, let previous = hidden {
++            let mtpHidden = predict(
++                inputEmbedding(tokens.last!),
++                previous,
++                state.cache,
++                state.nextPosition)
++            state.chainedAppended += 1
++            state.nextPosition += 1
++            let nextHidden = mtpHidden[0..., (-1)..., 0...]
++            tokens.append(
++                sampleMTPSeed(
++                    hidden: nextHidden, targetEmbedTokens: targetEmbedTokens,
++                    lmHead: lmHead, sampler: sampler))
++            hidden = nextHidden
++        }
++        return tokens.count == 1 ? tokens[0] : concatenated(tokens, axis: 1)
+     }
+ 
+-    /// Trims rejected tentative entries, commits accepted drafts and the bonus token,
++    /// Trims chained and rejected tentative entries, commits accepted drafts and the bonus token,
+     /// and updates the drafter's seed token and hidden state.
+     package static func commitDrafterState(
+         targetEmbedTokens: Embedding,
+@@ -194,6 +220,12 @@ package enum Qwen35MTPShared {
+         sampler: any LogitSampler,
+         predict: (MLXArray, MLXArray, [KVCache], Int) -> MLXArray
+     ) {
++        // Chained drafts read the drafter's own hidden states, so they never stay in the cache.
++        if state.chainedAppended > 0 {
++            trimPromptCache(state.cache, numTokens: state.chainedAppended)
++            state.nextPosition -= state.chainedAppended
++            state.chainedAppended = 0
++        }
+         let keepAppended = Swift.min(acceptedCount, state.proposalAppended)
+         let trim = state.proposalAppended - keepAppended
+         if trim > 0 {
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 8b653e7..576e8f6 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -766,10 +766,17 @@ public enum Qwen35Language {
+                 }
+                 cache[1] = result.recurrentState
+                 if let checkpoint = result.checkpoint, let checkpointAfter {
+-                    cache.saveSpeculativeCheckpoint(
+-                        convState: checkpoint.conv,
+-                        recurrentState: checkpoint.recurrent,
+-                        advancedBy: checkpointAfter)
++                    if inputs.dim(0) == 1 {
++                        cache.saveSpeculativeCheckpoints(
++                            stacked: [checkpoint.conv, checkpoint.recurrent],
++                            firstKept: checkpointAfter,
++                            stepTokens: inputs.dim(1))
++                    } else {
++                        cache.saveSpeculativeCheckpoint(
++                            convState: checkpoint.conv,
++                            recurrentState: checkpoint.recurrent,
++                            advancedBy: checkpointAfter)
++                    }
+                 }
+                 cache.advance(inputs.dim(1))
+             }
+@@ -847,43 +854,84 @@ public enum Qwen35Language {
+             let newRecState: MLXArray
+             let checkpoint: (conv: MLXArray, recurrent: MLXArray)?
+             if let split = checkpointAfter, split > 0, split < S {
+-                let prefixMask = mask.map { $0[0..., ..<split] }
+-                let suffixMask = mask.map { $0[0..., split...] }
+-                let (prefixOut, prefixState) = gatedDeltaUpdate(
+-                    q: qNormed[0..., ..<split, 0..., 0...],
+-                    k: kNormed[0..., ..<split, 0..., 0...],
+-                    v: v[0..., ..<split, 0..., 0...],
+-                    a: a[0..., ..<split, 0...],
+-                    b: b[0..., ..<split, 0...],
+-                    aLog: aLog,
+-                    dtBias: dtBias,
+-                    state: recState,
+-                    mask: prefixMask,
+-                    useKernel: !training)
+-                let (suffixOut, suffixState) = gatedDeltaUpdate(
+-                    q: qNormed[0..., split..., 0..., 0...],
+-                    k: kNormed[0..., split..., 0..., 0...],
+-                    v: v[0..., split..., 0..., 0...],
+-                    a: a[0..., split..., 0...],
+-                    b: b[0..., split..., 0...],
+-                    aLog: aLog,
+-                    dtBias: dtBias,
+-                    state: prefixState,
+-                    mask: suffixMask,
+-                    useKernel: !training)
+-                out = concatenated([prefixOut, suffixOut], axis: 1)
+-                newRecState = suffixState
+-
+-                let checkpointConv: MLXArray
+-                if convKernelSize > 1 {
+-                    checkpointConv = contiguous(
+-                        convInput[
+-                            0..., split ..< (split + convKernelSize - 1), 0...])
++                if B == 1 {
++                    let kept = split ..< S
++                    let ends = Array(kept) + [S]
++                    var start = 0
++                    var pieces = [MLXArray]()
++                    var states = [MLXArray]()
++                    var current = recState
++                    for end in ends {
++                        let pieceMask = mask.map { $0[0..., start ..< end] }
++                        let (piece, next) = gatedDeltaUpdate(
++                            q: qNormed[0..., start ..< end, 0..., 0...],
++                            k: kNormed[0..., start ..< end, 0..., 0...],
++                            v: v[0..., start ..< end, 0..., 0...],
++                            a: a[0..., start ..< end, 0...],
++                            b: b[0..., start ..< end, 0...],
++                            aLog: aLog,
++                            dtBias: dtBias,
++                            state: current,
++                            mask: pieceMask,
++                            useKernel: !training)
++                        pieces.append(piece)
++                        states.append(next)
++                        current = next
++                        start = end
++                    }
++                    out = concatenated(pieces, axis: 1)
++                    newRecState = states.last!
++
++                    let checkpointConv: MLXArray
++                    if convKernelSize > 1 {
++                        checkpointConv = contiguous(
++                            concatenated(
++                                kept.map { convInput[0..., $0 ..< ($0 + convKernelSize - 1), 0...] },
++                                axis: 0))
++                    } else {
++                        checkpointConv = MLXArray.zeros(
++                            [S - split, 0, convDim], dtype: mixedQKV.dtype)
++                    }
++                    checkpoint = (checkpointConv, concatenated(states.dropLast(), axis: 0))
+                 } else {
+-                    checkpointConv = MLXArray.zeros(
+-                        [B, 0, convDim], dtype: mixedQKV.dtype)
++                    let prefixMask = mask.map { $0[0..., ..<split] }
++                    let suffixMask = mask.map { $0[0..., split...] }
++                    let (prefixOut, prefixState) = gatedDeltaUpdate(
++                        q: qNormed[0..., ..<split, 0..., 0...],
++                        k: kNormed[0..., ..<split, 0..., 0...],
++                        v: v[0..., ..<split, 0..., 0...],
++                        a: a[0..., ..<split, 0...],
++                        b: b[0..., ..<split, 0...],
++                        aLog: aLog,
++                        dtBias: dtBias,
++                        state: recState,
++                        mask: prefixMask,
++                        useKernel: !training)
++                    let (suffixOut, suffixState) = gatedDeltaUpdate(
++                        q: qNormed[0..., split..., 0..., 0...],
++                        k: kNormed[0..., split..., 0..., 0...],
++                        v: v[0..., split..., 0..., 0...],
++                        a: a[0..., split..., 0...],
++                        b: b[0..., split..., 0...],
++                        aLog: aLog,
++                        dtBias: dtBias,
++                        state: prefixState,
++                        mask: suffixMask,
++                        useKernel: !training)
++                    out = concatenated([prefixOut, suffixOut], axis: 1)
++                    newRecState = suffixState
++
++                    let checkpointConv: MLXArray
++                    if convKernelSize > 1 {
++                        checkpointConv = contiguous(
++                            convInput[
++                                0..., split ..< (split + convKernelSize - 1), 0...])
++                    } else {
++                        checkpointConv = MLXArray.zeros(
++                            [B, 0, convDim], dtype: mixedQKV.dtype)
++                    }
++                    checkpoint = (checkpointConv, prefixState)
+                 }
+-                checkpoint = (checkpointConv, prefixState)
+             } else {
+                 (out, newRecState) = gatedDeltaUpdate(
+                     q: qNormed,
+@@ -2080,7 +2128,7 @@ extension Qwen35: ModelComponentsProviding {
+ }
+ 
+ extension Qwen35: SpeculativeCacheRewindModel {
+-    public var maximumNativeTargetCacheRewind: Int { 1 }
++    public var maximumNativeTargetCacheRewind: Int { 15 }
+ }
+ 
+ extension Qwen35: MTPChunkedPromptPrefillModel {}
+diff --git a/Libraries/MLXVLM/Models/Qwen35MTP.swift b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+index cd696c1..26e8c1c 100644
+--- a/Libraries/MLXVLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+@@ -81,7 +81,7 @@ final class Qwen35VLMNextNPredictor: Module {
+ 
+ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+     public let configuration: Qwen35Configuration.TextConfiguration
+-    public let maximumBlockSize: Int? = 2
++    public let maximumBlockSize: Int? = 8
+     public let requiresSharedTargetKV = false
+     public let requiresPromptPrefill = true
+     private let checkpointPolicy: Qwen35CheckpointPolicy
+diff --git a/Tests/MLXLMTests/Qwen35MTPTests.swift b/Tests/MLXLMTests/Qwen35MTPTests.swift
+index 885444c..f53a245 100644
+--- a/Tests/MLXLMTests/Qwen35MTPTests.swift
++++ b/Tests/MLXLMTests/Qwen35MTPTests.swift
+@@ -814,7 +814,7 @@ struct Qwen35MTPRegistrationTests {
+             configuration: Data(qwen35StandaloneMTPConfigJSON().utf8),
+             modelType: "qwen3_5_mtp")
+         #expect(standalone is MLXLLM.Qwen35MTPDraftModel)
+-        #expect(standalone.maximumBlockSize == 2)
++        #expect(standalone.maximumBlockSize == 8)
+         #expect(standalone.requiresPromptPrefill)
+         #expect(!standalone.requiresSharedTargetKV)
+         #expect(!standalone.requiresGreedySampling)
+@@ -1291,6 +1291,80 @@ struct Qwen35CheckpointLoadingTests {
+         }
+     }
+ 
++    @Test
++    func verifyCheckpointsRewindToEveryToken() throws {
++        MLXRandom.seed(41)
++        let config = try JSONDecoder().decode(
++            MLXLLM.Qwen35Configuration.self,
++            from: Data(qwen35WrappedTextConfigJSON(modelType: "qwen3_5").utf8))
++        let model = MLXLLM.Qwen35Model(config)
++        eval(model)
++
++        let prompt = MLXArray([Int32(1), 2, 3, 4, 5, 6]).reshaped(1, -1)
++        let verifyTokens = [Int32(7), 8, 9, 10, 11]
++        let probe = MLXArray([Int32(12)]).reshaped(1, 1)
++
++        var verifyState = LMOutput.State()
++        verifyState[mtpEmitFlagKey] = true
++        verifyState[mtpCacheCheckpointIndexKey] = 1
++
++        for kept in 1 ..< verifyTokens.count {
++            let rewoundCache = try model.newCache(parameters: nil)
++            eval(model(prompt, cache: rewoundCache))
++            let verifyOutput = model(
++                LMInput.Text(tokens: MLXArray(verifyTokens).reshaped(1, -1)),
++                cache: rewoundCache, state: verifyState)
++            eval(verifyOutput.logits)
++            let rewindBy = verifyTokens.count - kept
++            #expect(rewindSpeculativePromptCache(rewoundCache, numTokens: rewindBy) == rewindBy)
++            let rewoundLogits = model(probe, cache: rewoundCache)
++            eval(rewoundLogits)
++
++            let referenceCache = try model.newCache(parameters: nil)
++            eval(model(prompt, cache: referenceCache))
++            eval(
++                model(
++                    MLXArray(Array(verifyTokens.prefix(kept))).reshaped(1, -1),
++                    cache: referenceCache))
++            let referenceLogits = model(probe, cache: referenceCache)
++            eval(referenceLogits)
++
++            #expect(allClose(rewoundLogits, referenceLogits, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++        }
++    }
++
++    @Test
++    func deepDraftsAndChunkedPrefillMatchGreedy() throws {
++        MLXRandom.seed(42)
++        let config = try JSONDecoder().decode(
++            MLXLLM.Qwen35Configuration.self,
++            from: Data(qwen35WrappedTextConfigJSON(modelType: "qwen3_5").utf8))
++        let target = MLXLLM.Qwen35Model(config)
++        let drafter = MLXLLM.Qwen35MTPDraftModel(config)
++        eval(target, drafter)
++
++        // Token ids must stay below the vocabulary of 16: a larger id reads past the embedding
++        // table, and the two paths then see different values.
++        let promptTokens = (0 ..< 24).map { Int32(($0 * 5 + 1) % 16) }
++        let input = LMInput(tokens: MLXArray(promptTokens))
++        let parameters = GenerateParameters(
++            maxTokens: 12, temperature: 0, prefill: PrefillParameters(stepSize: 8))
++
++        var plain = try TokenIterator(input: input, model: target, parameters: parameters)
++        var plainTokens = [Int]()
++        while let token = plain.next() { plainTokens.append(token) }
++
++        var speculative = try MTPSpeculativeTokenIterator(
++            input: input, mainModel: target, drafter: drafter,
++            parameters: parameters, blockSize: 4)
++        var speculativeTokens = [Int]()
++        while let token = speculative.next() { speculativeTokens.append(token) }
++
++        #expect(speculativeTokens == plainTokens)
++        #expect(speculative.proposedCount > 0)
++        #expect(speculative.passthroughReason == nil)
++    }
++
+     /// A checkpoint must not make the loader read a file outside its own folder.
+     @Test(arguments: ["../outside.safetensors", "/etc/outside.safetensors", "optiq/../../outside"])
+     func mtpFileOutsideTheCheckpointIsRefused(path: String) throws {

@@ -1,0 +1,206 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+index fe5108b..c48c5f9 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+@@ -92,7 +92,7 @@ private final class Qwen4ExpKernels: Sendable {
+ 
+ /// mlx's `Sigmoid` and `LogAddExp` (kernels/unary_ops.h, binary_ops.h), and its 4-bit and
+ /// 8-bit `load_vector` and `qdot` (kernels/quantized.h).
+-private let mlxOperationsHeader = """
++let mlxOperationsHeader = """
+         template <typename T> inline T mlx_sigmoid(T x) {
+             auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+             return (x < 0) ? y : 1 - y;
+@@ -297,7 +297,7 @@ private let qwen4ExpKernelsSupported: Bool = {
+ }()
+ 
+ /// Whether the decode kernels run for arrays of `dtype` on the default device.
+-private func runsDecodeKernels(_ dtype: DType) -> Bool {
++func runsDecodeKernels(_ dtype: DType) -> Bool {
+     qwen4ExpKernelsSupported && Device.defaultDevice().deviceType == .gpu
+         && (dtype == .bfloat16 || dtype == .float16)
+ }
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
+new file mode 100644
+index 0000000..607a4d6
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
+@@ -0,0 +1,129 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++
++/// Runtime switches for the Qwen4Exp prompt-step Metal kernels.
++///
++/// Every prompt kernel falls back to the general MLX path when disabled here (or when the GPU
++/// lacks tensor units for NAX kernels). Turning individual kernels off lets a caller isolate
++/// numeric differences or run A/B correctness checks without rebuilding.
++public struct Qwen4PromptKernels: OptionSet, Sendable, Hashable {
++    public let rawValue: UInt32
++
++    public init(rawValue: UInt32) {
++        self.rawValue = rawValue
++    }
++
++    /// Fused hyper-connection norm, inject, mix, and NAX up-mix kernels.
++    public static let hyperConnections = Qwen4PromptKernels(rawValue: 1 << 0)
++    /// Fused route sort and NAX gather gate-up expert kernel.
++    public static let experts = Qwen4PromptKernels(rawValue: 1 << 1)
++    /// Fused prompt Q/K norm + RoPE, indexer block score + top-k, and block-sparse attention.
++    public static let attention = Qwen4PromptKernels(rawValue: 1 << 2)
++    /// Fused Gated DeltaNet prompt prework and gated RMSNorm kernels.
++    public static let gatedDeltaNet = Qwen4PromptKernels(rawValue: 1 << 3)
++    /// 64-row tiled expert schedule and fused NAX down projection.
++    public static let expertTiles = Qwen4PromptKernels(rawValue: 1 << 4)
++
++    /// Every prompt kernel enabled (the default).
++    public static let all: Qwen4PromptKernels = [
++        .hyperConnections, .experts, .attention, .gatedDeltaNet, .expertTiles,
++    ]
++
++    /// Thread-safe holder for the active prompt-kernel mask.
++    private final class Box: @unchecked Sendable {
++        private let lock = NSLock()
++        private var value: Qwen4PromptKernels = .all
++
++        func get() -> Qwen4PromptKernels {
++            lock.withLock { value }
++        }
++
++        func set(_ next: Qwen4PromptKernels) {
++            lock.withLock { value = next }
++        }
++    }
++
++    private static let active = Box()
++
++    /// Prompt kernels currently enabled at run time.
++    public static var enabled: Qwen4PromptKernels {
++        get { active.get() }
++        set { active.set(newValue) }
++    }
++
++    /// Human-readable names of the enabled kernels, in canonical order.
++    public var names: [String] {
++        var result: [String] = []
++        if contains(.hyperConnections) { result.append("hyper_connections") }
++        if contains(.experts) { result.append("experts") }
++        if contains(.attention) { result.append("attention") }
++        if contains(.gatedDeltaNet) { result.append("gated_delta_net") }
++        if contains(.expertTiles) { result.append("expert_tiles") }
++        return result
++    }
++}
++
++/// Whether mlx runs its quantized matmuls on the GPU's tensor units, as
++/// `metal::is_nax_available` decides it: macOS 26.2, and a GPU generation of 17 or more (18 for
++/// a phone GPU), read from the architecture name such as `applegpu_g17s`.
++let qwen4ExpTensorUnits: Bool = {
++    guard #available(macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *) else { return false }
++    return qwen4ExpArchitectureHasTensorUnits(GPU.deviceInfo().architecture)
++}()
++
++/// The generation part of `metal::is_nax_available` for one architecture name. It copies how
++/// mlx's `Device` reads the name (device.cpp): the two characters before the last one are the
++/// tens and the ones, a character that is not an ASCII digit counts as 0, and a last character
++/// `p` marks a phone GPU. A cleaner parser, such as reading the number after `_g`, would be
++/// wrong here: the NAX kernels must run exactly when mlx itself picks its NAX matmuls, because
++/// their results are compared with mlx's step for step.
++func qwen4ExpArchitectureHasTensorUnits(_ architecture: String) -> Bool {
++    let name = Array(architecture.unicodeScalars)
++    var generation = 0
++    if name.count >= 3 {
++        for scalar in name[(name.count - 3) ..< (name.count - 1)] {
++            let digit = Int(scalar.value) - Int(UnicodeScalar("0").value)
++            generation = generation * 10 + ((0 ..< 10).contains(digit) ? digit : 0)
++        }
++    }
++    return generation >= (name.last == "p" ? 18 : 17)
++}
++
++/// Shared Metal Performance Primitives 16x32x16 NAX multiply-accumulate helper matching MLX's
++/// `BaseNAXFrag::mma` (`kernels/steel/gemm/nax.h`).
++let qwen4NAXMMAHeader = """
++        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
++
++        // BaseNAXFrag::mma of mlx (kernels/steel/gemm/nax.h): C0, C1 += A * [B0; B1]^T over one
++        // 16-deep K slice.
++        template <typename T>
++        inline void qwen4_nax_mma(
++            thread vec<float, 8>& c0, thread vec<float, 8>& c1, thread const vec<T, 8>& a,
++            thread const vec<T, 8>& b0, thread const vec<T, 8>& b1) {
++            constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
++                16, 32, 16, false, true, true,
++                mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++            mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> gemm_op;
++            auto ct_a = gemm_op.template get_left_input_cooperative_tensor<T, T, float>();
++            auto ct_b = gemm_op.template get_right_input_cooperative_tensor<T, T, float>();
++            auto ct_c = gemm_op.template get_destination_cooperative_tensor<
++                metal::remove_addrspace_t<decltype(ct_a)>,
++                metal::remove_addrspace_t<decltype(ct_b)>, float>();
++            _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; i++) ct_a[i] = a[i];
++            _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; i++) {
++                ct_b[i] = b0[i];
++                ct_b[8 + i] = b1[i];
++            }
++            _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; i++) {
++                ct_c[i] = c0[i];
++                ct_c[8 + i] = c1[i];
++            }
++            gemm_op.run(ct_a, ct_b, ct_c);
++            _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; i++) {
++                c0[i] = ct_c[i];
++                c1[i] = ct_c[8 + i];
++            }
++        }
++    """ + mlxOperationsHeader
+diff --git a/Tests/MLXLMTests/Qwen4ExpTensorUnitsTests.swift b/Tests/MLXLMTests/Qwen4ExpTensorUnitsTests.swift
+new file mode 100644
+index 0000000..7254088
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ExpTensorUnitsTests.swift
+@@ -0,0 +1,43 @@
++// Copyright © 2026 Apple Inc.
++
++import Testing
++
++@testable import MLXLMCommon
++
++/// The Qwen4 NAX kernels must follow mlx's own choice of its NAX matmuls, so these names check
++/// that `qwen4ExpArchitectureHasTensorUnits` reads an architecture name exactly as mlx does,
++/// including the odd names where a cleaner parser would disagree with mlx.
++@Suite struct Qwen4ExpTensorUnitsTests {
++
++    @Test(arguments: [
++        ("applegpu_g13g", false),
++        ("applegpu_g16s", false),
++        ("applegpu_g17g", true),
++        ("applegpu_g17s", true),
++        ("applegpu_g18d", true),
++        ("applegpu_g17p", false),
++        ("applegpu_g18p", true),
++        // mlx reads only the two characters before the last, so a three-digit generation
++        // gives its last two digits and a name without a letter shifts the digits.
++        ("applegpu_g100s", false),
++        ("applegpu_g117s", true),
++        ("applegpu_g17", false),
++        // A character that is not an ASCII digit counts as 0 in mlx.
++        ("applegpu_g2xs", true),
++        ("applegpu_gx7s", false),
++        ("g1", false),
++        ("", false),
++    ])
++    func generationIsReadAsMLXReadsIt(architecture: String, expected: Bool) {
++        #expect(qwen4ExpArchitectureHasTensorUnits(architecture) == expected)
++    }
++
++    @Test func promptKernelSwitchesReportCanonicalNames() {
++        #expect(
++            Qwen4PromptKernels.all.names == [
++                "hyper_connections", "experts", "attention", "gated_delta_net", "expert_tiles",
++            ])
++        let subset: Qwen4PromptKernels = [.attention, .gatedDeltaNet]
++        #expect(subset.names == ["attention", "gated_delta_net"])
++    }
++}

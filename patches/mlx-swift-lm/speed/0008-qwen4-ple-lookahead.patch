@@ -1,0 +1,561 @@
+diff --git a/Libraries/MLXLMCommon/FileBackedEmbedding.swift b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
+index d1e4b8b..6d0b40e 100644
+--- a/Libraries/MLXLMCommon/FileBackedEmbedding.swift
++++ b/Libraries/MLXLMCommon/FileBackedEmbedding.swift
+@@ -254,6 +254,156 @@ package final class FileBackedQuantizedEmbedding: QuantizedEmbedding {
+             groupSize: groupSize, bits: bits, mode: mode
+         ).reshaped(x.shape + [-1])
+     }
++
++    /// Adds the address of the first byte of each of `rows` in the packed weights, the scales
++    /// and the biases to `batch`, with the arrays that own those bytes.
++    package func addRows(_ rows: [Int], to batch: inout PagePrefetchBatch) {
++        for array in [weight, scales] + (biases.map { [$0] } ?? []) where array.ndim == 2 {
++            let rowBytes = array.strides[0] * array.itemSize
++            let count = array.dim(0)
++            array.asData(access: .noCopy).data.withUnsafeBytes { bytes in
++                guard let base = bytes.baseAddress else { return }
++                let start = UInt(bitPattern: base)
++                for row in rows where row >= 0 && row < count {
++                    batch.addresses.append(start + UInt(row * rowBytes))
++                }
++            }
++            batch.owners.append(array)
++        }
++    }
++}
++
++/// Pages of file-backed tables to read ahead, with the arrays that own the mappings they are in.
++package struct PagePrefetchBatch {
++    package var addresses: [UInt] = []
++    /// Held until the reads end. A model switch can drop the model while its reads wait in the
++    /// queue, and without these the mapping could be gone before a read reaches it.
++    package var owners: [MLXArray] = []
++
++    package init() {}
++}
++
++/// Reads one byte of each page of a batch on background threads, so the pages are in memory
++/// before a lookup needs them. A table larger than the free memory loses its rows between
++/// prompts, and a lookup that faults its rows in one at a time leaves the GPU idle.
++///
++/// Each model has one. Its batches run one after the other, so a model never has more than
++/// `workers` reading threads, and at most ``maximumWaitingBatches`` batches wait. A batch
++/// that does not fit is dropped: its lookup then reads the rows itself, which is slower but
++/// correct. When the model goes away, the waiting batches are dropped too. A batch that already
++/// reads keeps its tables mapped until it ends, and ``waitForPagePrefetches()`` waits for that.
++package final class PagePrefetcher: @unchecked Sendable {
++    /// What the queued blocks share. They hold this and not the prefetcher, so the prefetcher
++    /// goes away with its model and can tell the blocks to stop.
++    private final class State: @unchecked Sendable {
++        let lock = NSLock()
++        var stopped = false
++        var waiting = 0
++    }
++
++    // Each read waits for the disk, so many threads keep many reads in flight.
++    static let defaultWorkers = 32
++    static let maximumWaitingBatches = 2
++
++    private let state = State()
++    private let queue = DispatchQueue(label: "mlx.page-prefetch", qos: .userInitiated)
++    private let workers: Int
++    private let beforeReads: (@Sendable () -> Void)?
++
++    /// A prefetcher with its own queue. `beforeReads` runs on the queue before the first read of
++    /// each batch, so a test can hold a batch there.
++    init(workers: Int = defaultWorkers, beforeReads: (@Sendable () -> Void)? = nil) {
++        self.workers = workers
++        self.beforeReads = beforeReads
++    }
++
++    /// A prefetcher for one model.
++    package convenience init() {
++        self.init(workers: Self.defaultWorkers)
++    }
++
++    deinit {
++        state.lock.withLock { state.stopped = true }
++    }
++
++    /// Queues the reads of `batch`, unless the queue is full or the model is gone.
++    package func prefetch(_ batch: PagePrefetchBatch) {
++        let page = UInt(getpagesize())
++        let pages = Array(Set(batch.addresses.map { $0 / page * page }))
++        guard !pages.isEmpty else { return }
++        let state = state
++        let accepted = state.lock.withLock {
++            guard !state.stopped, state.waiting < Self.maximumWaitingBatches else { return false }
++            state.waiting += 1
++            return true
++        }
++        guard accepted else { return }
++        let owners = OwnerBox(batch.owners)
++        let workers = workers
++        let beforeReads = beforeReads
++        pagePrefetches.enter()
++        queue.async {
++            // The block itself is freed only after it returns, so it lets go of the owners first.
++            // A caller of waitForPagePrefetches then finds the mappings released.
++            defer {
++                owners.arrays = []
++                pagePrefetches.leave()
++            }
++            let stopped = state.lock.withLock {
++                state.waiting -= 1
++                return state.stopped
++            }
++            guard !stopped else { return }
++            beforeReads?()
++            readPages(pages, workers: workers)
++        }
++    }
++}
++
++/// The arrays of a queued batch, which its block releases before it reports that it ended.
++private final class OwnerBox: @unchecked Sendable {
++    var arrays: [MLXArray]
++
++    /// Holds `arrays` until the block clears them.
++    init(_ arrays: [MLXArray]) { self.arrays = arrays }
++}
++
++/// Every batch that is queued or reading, in every prefetcher.
++private let pagePrefetches = DispatchGroup()
++
++/// Waits until no page prefetch is queued or reading. Call it after dropping a model, so its
++/// file-backed tables are unmapped before the next model loads.
++public func waitForPagePrefetches() {
++    pagePrefetches.wait()
++}
++
++/// Reads one byte of each page on `workers` threads.
++private func readPages(_ pages: [UInt], workers: Int) {
++    var sums = [UInt8](repeating: 0, count: workers)
++    sums.withUnsafeMutableBufferPointer { sums in
++        DispatchQueue.concurrentPerform(iterations: workers) { part in
++            var sum: UInt8 = 0
++            for index in stride(from: part, to: pages.count, by: workers) {
++                sum &+= UnsafePointer<UInt8>(bitPattern: pages[index])!.pointee
++            }
++            sums[part] = sum
++        }
++    }
++    // Using the bytes keeps the compiler from dropping the reads.
++    prefetchSink.store(sums.reduce(0, &+))
++}
++
++private let prefetchSink = PrefetchSink()
++
++/// Holds the last sum of prefetched bytes, so the reads that produce it have an effect.
++private final class PrefetchSink: @unchecked Sendable {
++    private let lock = NSLock()
++    private var value: UInt8 = 0
++
++    /// Keeps `value`, the sum of the bytes of one batch.
++    func store(_ value: UInt8) {
++        lock.withLock { self.value = value }
++    }
+ }
+ 
+ func supportsFileBackedStorage(_ embedding: Embedding) -> Bool {
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 110ba69..06ab4e9 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -1788,7 +1788,8 @@ private final class Qwen4ExpNGramEmbedding: Module {
+     }
+ 
+     func callAsFunction(
+-        _ ids: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
++        _ ids: MLXArray, cache: ArraysCache?, checkpoint: Qwen4ExpRecurrentCheckpoint? = nil,
++        prefetchedRows: [Int64]? = nil
+     ) -> MLXArray {
+         let n = ngramSize
+         // Slot 3 holds `token ^ eos`: XOR with eos again gives the token, and the
+@@ -1807,6 +1808,12 @@ private final class Qwen4ExpNGramEmbedding: Module {
+             checkpoint.slots[3] = checkpoint.window(history, n: n - 1) ^ eosTokenId
+         }
+ 
++        if let rowsPerShard, let prefetchedRows, prefetchedRows.count == ids.size * ngramHeads {
++            return shardedLookup(
++                globalRows: prefetchedRows, outputPrefixShape: ids.shape, headCount: ngramHeads,
++                rowsPerShard: rowsPerShard)
++        }
++
+         if ngramSize >= 2, rowsPerShard == nil,
+             qwen4ExpSupportsNGramEmbedding(ngramEmbedding, headsPerNgram: headsPerNgram)
+         {
+@@ -1815,24 +1822,56 @@ private final class Qwen4ExpNGramEmbedding: Module {
+                 sizes: headVocabSizes, ngramSize: n, headsPerNgram: headsPerNgram,
+                 eos: eosTokenId)
+         }
+-        let tokens = ngramTokens(history.asType(.int64))
++        let hashed = hash(history)
++
++        if let rowsPerShard {
++            return shardedLookup(hashed, rowsPerShard: rowsPerShard)
++        }
++        return concatenated(
++            ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
++            axis: -1)
++    }
+ 
++    /// The hashed row of each n-gram head (`[..., heads]`), each within its head's table, for
++    /// the tokens of `history` after its first n-1.
++    private func hash(_ history: MLXArray) -> MLXArray {
++        let tokens = ngramTokens(history.asType(.int64))
+         // Step s gives the hash of the (s+1)-gram.
+         var mixed = tokens[0] * _mults[0]
+         var rows: [MLXArray] = []
+-        for s in 1 ..< n {
++        for s in 1 ..< ngramSize {
+             mixed = mixed ^ (tokens[s] * _mults[s])
+             let lo = (s - 1) * headsPerNgram
+             rows.append(mixed[.ellipsis, .newAxis] % _sizes[lo ..< (lo + headsPerNgram)])
+         }
+-        let hashed = concatenated(rows, axis: -1)
++        return concatenated(rows, axis: -1)
++    }
+ 
+-        if let rowsPerShard {
+-            return shardedLookup(hashed, rowsPerShard: rowsPerShard)
++    /// Adds to `batch` the rows that a prompt step looks up in file-backed shards, so they can
++    /// be read in the background, and returns those global row indices so the step's lookup can
++    /// reuse them without hashing a second time. `history` holds the n-1 tokens before the step,
++    /// then the step's tokens.
++    ///
++    /// A table larger than the free memory does not keep its rows between prompts. Read during
++    /// the lookup, they would keep the GPU idle for the whole read in every prompt step. Read
++    /// while the GPU runs the step before, they are in memory when the lookup needs them.
++    @discardableResult
++    func addRows(history: [Int32], to batch: inout PagePrefetchBatch) -> [Int64]? {
++        guard let rowsPerShard, history.count >= ngramSize else { return nil }
++        let tables = ngramEmbedding.compactMap { $0 as? FileBackedQuantizedEmbedding }
++        guard tables.count == ngramEmbedding.count else { return nil }
++        // Hashed on the CPU stream, so the rows do not wait for the GPU work queued before.
++        let rows = Device.withDefaultDevice(.cpu) {
++            (hash(MLXArray(history).reshaped(1, -1)) + _offsets).flattened().asArray(Int64.self)
+         }
+-        return concatenated(
+-            ngramEmbedding.enumerated().map { h, table in table(hashed[.ellipsis, h]) },
+-            axis: -1)
++        var locals = [[Int]](repeating: [], count: tables.count)
++        for row in rows where row >= 0 && Int(row) / rowsPerShard < tables.count {
++            locals[Int(row) / rowsPerShard].append(Int(row) % rowsPerShard)
++        }
++        for (table, rows) in zip(tables, locals) {
++            table.addRows(rows, to: &batch)
++        }
++        return rows
+     }
+ 
+     /// The rows of `hashed` (`[..., heads]`, each within its head's table) from the shards.
+@@ -1842,15 +1881,23 @@ private final class Qwen4ExpNGramEmbedding: Module {
+     /// shard then touches only the pages of those rows. This costs one CPU-GPU
+     /// synchronization per forward pass.
+     private func shardedLookup(_ hashed: MLXArray, rowsPerShard: Int) -> MLXArray {
+-        precondition(rowsPerShard > 0, "rowsPerShard must be positive")
+-        let outputPrefixShape = Array(hashed.shape.dropLast())
+         let global = (hashed + _offsets).flattened().asArray(Int64.self)
++        return shardedLookup(
++            globalRows: global, outputPrefixShape: Array(hashed.shape.dropLast()),
++            headCount: hashed.dim(-1), rowsPerShard: rowsPerShard)
++    }
++
++    /// Looks up pre-computed global row indices from the shards without re-hashing on the GPU.
++    func shardedLookup(
++        globalRows global: [Int64], outputPrefixShape: [Int], headCount: Int, rowsPerShard: Int
++    ) -> MLXArray {
++        precondition(rowsPerShard > 0, "rowsPerShard must be positive")
+         if global.isEmpty {
+             let outputDType =
+                 (ngramEmbedding.first as? QuantizedEmbedding)?.scales.dtype
+                 ?? ngramEmbedding.first?.weight.dtype ?? .float32
+             return MLXArray.zeros(
+-                outputPrefixShape + [hashed.dim(-1) * headDim], dtype: outputDType)
++                outputPrefixShape + [headCount * headDim], dtype: outputDType)
+         }
+         let shardCount = ngramEmbedding.count
+         let totalRows = Int64(shardCount) * Int64(rowsPerShard)
+@@ -1961,14 +2008,16 @@ private final class Qwen4ExpPLELayer: Module {
+ 
+     func callAsFunction(
+         _ hidden: MLXArray, ids: MLXArray, cache: ArraysCache?, mask: MLXArray?,
+-        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil
++        checkpoint: Qwen4ExpRecurrentCheckpoint? = nil, prefetchedRows: [Int64]? = nil
+     ) -> MLXArray {
+         var ids = ids
+         if let mask {
+             // Padding reads as EOS, like the start of a prompt.
+             ids = MLX.where(mask, ids, MLXArray(pleEmbedding.eosTokenId, dtype: ids.dtype))
+         }
+-        let embedding = pleEmbedding(ids, cache: cache, checkpoint: checkpoint)
++        let embedding = pleEmbedding(
++            ids, cache: cache, checkpoint: checkpoint,
++            prefetchedRows: mask == nil ? prefetchedRows : nil)
+ 
+         let prefix = Array(hidden.shape.dropLast())
+         let key = normKey(keyProj(embedding)).reshaped(prefix + [hc, d])
+@@ -2024,7 +2073,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+         cache: KVCache?,
+         ids: MLXArray,
+         rotary: Qwen4ExpRotary,
+-        checkpointAfter: Int? = nil
++        checkpointAfter: Int? = nil,
++        prefetchedNgramRows: [Int64]? = nil
+     ) -> MLXArray {
+         // Decoding one token runs the layer as compiled traces, which merge the elementwise
+         // steps. The attention and its caches stay outside: the caches grow every token.
+@@ -2033,7 +2083,10 @@ private final class Qwen4ExpDecoderLayer: Module {
+             if isLinear, let cache = cache as? ArraysCache, cache.currentLengths == nil,
+                 ple == nil || (checkpointAfter ?? h.dim(1)) >= h.dim(1) || !(cache is MambaCache)
+             {
+-                let h = ple.map { h + $0(h, ids: ids, cache: cache, mask: nil) } ?? h
++                let h =
++                    ple.map {
++                        h + $0(h, ids: ids, cache: cache, mask: nil, prefetchedRows: prefetchedNgramRows)
++                    } ?? h
+                 if let out = decodeLinearLayer(h, cache: cache, checkpointAfter: checkpointAfter) {
+                     return out
+                 }
+@@ -2062,7 +2115,11 @@ private final class Qwen4ExpDecoderLayer: Module {
+                     nil
+                 }
+             if let ple {
+-                h = h + ple(h, ids: ids, cache: cache, mask: convMask, checkpoint: checkpoint)
++                h =
++                    h
++                    + ple(
++                        h, ids: ids, cache: cache, mask: convMask, checkpoint: checkpoint,
++                        prefetchedRows: prefetchedNgramRows)
+             }
+             let (x, inject) = attnHyperConnection(h)
+             h = attnHyperConnection.injectResidual(
+@@ -2199,6 +2256,8 @@ package final class Qwen4ExpModelInner: Module {
+     // No final norm: the mixer normalizes the streams before it merges them.
+     @ModuleInfo(key: "hyper_connection_mixer") fileprivate var hyperConnectionMixer:
+         Qwen4ExpGatedResidual
++    // Reads the n-gram rows of the next prompt step ahead, for file-backed shards.
++    private let pagePrefetcher = PagePrefetcher()
+ 
+     package init(_ args: Qwen4ExpTextConfiguration) {
+         configuration = args
+@@ -2268,7 +2327,8 @@ package final class Qwen4ExpModelInner: Module {
+     ///   recurrent caches keep their state after them.
+     package func forward(
+         _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache]?,
+-        positions: MLXArray? = nil, checkpointAfter: Int? = nil
++        positions: MLXArray? = nil, checkpointAfter: Int? = nil,
++        prefetchedNgramRows: [Int: [Int64]]? = nil
+     ) -> (mixed: MLXArray, streams: MLXArray) {
+         var h = embeddings ?? embedTokens(ids)
+ 
+@@ -2287,7 +2347,7 @@ package final class Qwen4ExpModelInner: Module {
+         for (i, layer) in layers.enumerated() {
+             h = layer(
+                 h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
+-                checkpointAfter: checkpointAfter)
++                checkpointAfter: checkpointAfter, prefetchedNgramRows: prefetchedNgramRows?[i])
+             if submitsInGroups, (i + 1) % Self.layersPerSubmit == 0, i + 1 < layers.count {
+                 asyncEval(h)
+             }
+@@ -2302,22 +2362,77 @@ package final class Qwen4ExpModelInner: Module {
+     ) throws -> (mixed: MLXArray, streams: MLXArray) {
+         var streams = [MLXArray]()
+         let total = ids.dim(1)
++        let ngram = layers.indices.compactMap { index in
++            layers[index].ple.map {
++                (layer: index, table: $0.pleEmbedding, cache: cache[index] as? ArraysCache)
++            }
++        }
++        // Read on the CPU stream, before any GPU work of this prompt is queued.
++        let tokens =
++            ids.dim(0) == 1 && !ngram.isEmpty
++            ? Device.withDefaultDevice(.cpu) { ids[0].asType(.int32).asArray(Int32.self) } : nil
++        // Queues the reads of the rows of the prompt tokens `step` on background threads and
++        // returns any layer's complete row table so `shardedLookup` reuses it without hashing
++        // a second time. Each row hashes a token with the n-1 tokens before it. Before the first
++        // prompt token of a new conversation, those are EOS, as in the lookup. After an earlier
++        // turn, they are in the layer's cache on the GPU, and reading them back would wait for
++        // the GPU, so the lookup hashes and reads those few rows itself.
++        func prefetch(_ step: Range<Int>) -> [Int: [Int64]] {
++            guard let tokens, !step.isEmpty else { return [:] }
++            var batch = PagePrefetchBatch()
++            var hashedRows = [Int: [Int64]]()
++            for (layer, table, layerCache) in ngram {
++                let first = step.lowerBound - (table.ngramSize - 1)
++                let completeHistory: Bool
++                let history: [Int32]
++                if first >= 0 {
++                    history = Array(tokens[first ..< step.upperBound])
++                    completeHistory = true
++                } else if layerCache?[3] == nil {
++                    history =
++                        Array(repeating: Int32(table.eosTokenId), count: -first)
++                        + tokens[0 ..< step.upperBound]
++                    completeHistory = true
++                } else {
++                    history = Array(tokens[0 ..< step.upperBound])
++                    completeHistory = false
++                }
++                if let rows = table.addRows(history: history, to: &batch), completeHistory {
++                    hashedRows[layer] = rows
++                }
++            }
++            pagePrefetcher.prefetch(batch)
++            return hashedRows
++        }
++        var currentRows: [Int: [Int64]] = [:]
+         let processed = try prefill.forEachChunk(total: total) { range in
++            // The first step has no step before it to read behind, so it queues its own reads:
++            // 32 threads still bring the rows in faster than the lookup's faults one at a time.
++            // A long prompt reaches here more than once, split at the turn cache's snapshots.
++            if range.lowerBound == 0 { currentRows = prefetch(range) }
++            // The rows of the next step are read while the GPU runs this one. Queued here,
++            // because `asyncEval` returns only once the GPU has room, near the step's end. The
++            // queue reads one batch at a time, so this batch starts after the first step's.
++            let nextRows = prefetch(
++                range.upperBound ..< Swift.min(range.upperBound + range.count, total))
+             streams.append(
+                 forward(
+                     ids[0..., range],
+                     embeddings: embeddings.map { $0[0..., range, 0...] },
+                     cache: cache,
+-                    positions: positions.map { $0[0..., range, 0...] }
++                    positions: positions.map { $0[0..., range, 0...] },
++                    prefetchedNgramRows: currentRows.isEmpty ? nil : currentRows
+                 ).streams)
++            currentRows = nextRows
+             asyncEval(cache, streams)
+         }
+-        if processed > 0 { eval(cache) }
++        if processed > 0 { eval(cache) } else { currentRows = prefetch(0 ..< total) }
+         let last = forward(
+             ids[0..., processed...],
+             embeddings: embeddings.map { $0[0..., processed..., 0...] },
+             cache: cache,
+-            positions: positions.map { $0[0..., processed..., 0...] })
++            positions: positions.map { $0[0..., processed..., 0...] },
++            prefetchedNgramRows: currentRows.isEmpty ? nil : currentRows)
+         streams.append(last.streams)
+         prefill.progress?(total, total)
+         return (last.mixed[0..., (-1)..., 0...], concatenated(streams, axis: 1))
+diff --git a/Tests/MLXLMTests/PagePrefetcherTests.swift b/Tests/MLXLMTests/PagePrefetcherTests.swift
+new file mode 100644
+index 0000000..e1414c5
+--- /dev/null
++++ b/Tests/MLXLMTests/PagePrefetcherTests.swift
+@@ -0,0 +1,112 @@
++// Copyright © 2026 Apple Inc.
++
++#if canImport(Darwin)
++import Darwin
++import Foundation
++import MLX
++import Testing
++
++@testable import MLXLMCommon
++
++/// A page prefetcher reads file-backed tables on background threads while the model that owns
++/// them can go away. These tests hold a batch before its first read, drop everything the caller
++/// holds, and then check when the mapping goes.
++@Suite(.serialized) struct PagePrefetcherTests {
++
++    /// Events from the prefetch queue and from the mapping's release, in the order they happen.
++    private final class Events: @unchecked Sendable {
++        private let lock = NSLock()
++        private var list: [String] = []
++
++        /// Records `event`.
++        func add(_ event: String) { lock.withLock { list.append(event) } }
++
++        /// The events so far.
++        var values: [String] { lock.withLock { list } }
++    }
++
++    /// An anonymous mapping of `pages` pages wrapped in an array that records its release.
++    private func mapping(pages: Int, events: Events, name: String) throws -> (MLXArray, PagePrefetchBatch) {
++        let page = Int(getpagesize())
++        let length = pages * page
++        guard
++            let pointer = mmap(nil, length, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
++            pointer != MAP_FAILED
++        else { throw POSIXError(.ENOMEM) }
++        let array = MLXArray(rawPointer: pointer, [length], dtype: .uint8) {
++            events.add("released \(name)")
++            munmap(pointer, length)
++        }
++        var batch = PagePrefetchBatch()
++        batch.addresses = (0 ..< pages).map { UInt(bitPattern: pointer) + UInt($0 * page) }
++        batch.owners = [array]
++        return (array, batch)
++    }
++
++    @Test func mappingStaysUntilTheLastReadOfADroppedModel() throws {
++        let events = Events()
++        let entered = DispatchSemaphore(value: 0)
++        let gate = DispatchSemaphore(value: 0)
++        var prefetcher: PagePrefetcher? = PagePrefetcher(workers: 2) {
++            entered.signal()
++            gate.wait()
++            events.add("read")
++        }
++        do {
++            let (_, batch) = try mapping(pages: 4, events: events, name: "table")
++            prefetcher?.prefetch(batch)
++        }
++        entered.wait()
++        // The model goes away while its batch waits to read.
++        prefetcher = nil
++        #expect(events.values.isEmpty)
++        gate.signal()
++        waitForPagePrefetches()
++        #expect(events.values == ["read", "released table"])
++    }
++
++    @Test func waitingBatchesOfADroppedModelAreSkippedAndReleased() throws {
++        let events = Events()
++        let entered = DispatchSemaphore(value: 0)
++        let gate = DispatchSemaphore(value: 0)
++        var prefetcher: PagePrefetcher? = PagePrefetcher(workers: 2) {
++            entered.signal()
++            gate.wait()
++            events.add("read")
++        }
++        do {
++            let (_, first) = try mapping(pages: 2, events: events, name: "first")
++            let (_, second) = try mapping(pages: 2, events: events, name: "second")
++            prefetcher?.prefetch(first)
++            entered.wait()
++            prefetcher?.prefetch(second)
++        }
++        prefetcher = nil
++        gate.signal()
++        waitForPagePrefetches()
++        #expect(events.values.filter { $0 == "read" }.count == 1)
++        #expect(Set(events.values) == ["read", "released first", "released second"])
++    }
++
++    @Test func atMostTwoBatchesWaitBehindTheOneThatReads() throws {
++        let events = Events()
++        let entered = DispatchSemaphore(value: 0)
++        let gate = DispatchSemaphore(value: 0)
++        let prefetcher = PagePrefetcher(workers: 2) {
++            entered.signal()
++            gate.wait()
++            events.add("read")
++        }
++        do {
++            let batches = try (0 ..< 5).map { try mapping(pages: 1, events: events, name: "\($0)").1 }
++            prefetcher.prefetch(batches[0])
++            entered.wait()
++            for batch in batches.dropFirst() { prefetcher.prefetch(batch) }
++        }
++        for _ in 0 ..< 3 { gate.signal() }
++        waitForPagePrefetches()
++        #expect(events.values.filter { $0 == "read" }.count == 3)
++        #expect(events.values.filter { $0.hasPrefix("released") }.count == 5)
++    }
++}
++#endif

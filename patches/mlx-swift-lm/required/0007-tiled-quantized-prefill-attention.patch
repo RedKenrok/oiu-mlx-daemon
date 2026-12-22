@@ -1,0 +1,69 @@
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index 812a9db..1f64252 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -3281,6 +3281,64 @@ public func quantizedScaledDotProductAttention(
+ ) -> MLXArray {
+ 
+     let (B, nQHeads, L, D) = (queries.dim(0), queries.dim(1), queries.dim(2), queries.dim(3))
++    let kL = quantizedKeys.0.dim(-2)
++    // Tile long prefill queries into 64-row blocks so materialized `[B, nQHeads, tileL, kL]`
++    // attention score and softmax buffers stay bounded (8x-32x smaller on 512/2048-token prefill
++    // chunks, especially for `head_dim = 256` models like Qwen3.5 and Qwen3.8). Evaluating each
++    // tile lets MLX recycle its score buffers before allocating the next tile.
++    let queryTileSize = 64
++    if L > queryTileSize && kL >= 2048 {
++        var tiles: [MLXArray] = []
++        tiles.reserveCapacity((L + queryTileSize - 1) / queryTileSize)
++        var qStart = 0
++        while qStart < L {
++            let qEnd = Swift.min(qStart + queryTileSize, L)
++            let tileQueries = queries[0..., 0..., qStart ..< qEnd, 0...]
++            let tileMask: MLXFast.ScaledDotProductAttentionMaskMode
++            switch mask {
++            case .causal:
++                let tileL = qEnd - qStart
++                let qIndices = MLXArray(0 ..< tileL) + MLXArray(kL - L + qStart)
++                let kIndices = MLXArray(0 ..< kL)
++                let causal = greaterEqual(
++                    expandedDimensions(qIndices, axis: -1), expandedDimensions(kIndices, axis: -2))
++                tileMask = .array(causal)
++            case .array(let maskArray):
++                if maskArray.ndim >= 2 && maskArray.dim(-2) == L {
++                    tileMask = .array(maskArray[.ellipsis, qStart ..< qEnd, 0...])
++                } else {
++                    tileMask = .array(maskArray)
++                }
++            case .arrays(let maskArrays):
++                if let first = maskArrays.first {
++                    if first.ndim >= 2 && first.dim(-2) == L {
++                        tileMask = .array(first[.ellipsis, qStart ..< qEnd, 0...])
++                    } else {
++                        tileMask = .array(first)
++                    }
++                } else {
++                    tileMask = .none
++                }
++            case .none:
++                tileMask = .none
++            }
++            let tileOut = quantizedScaledDotProductAttention(
++                queries: tileQueries,
++                quantizedKeys: quantizedKeys,
++                quantizedValues: quantizedValues,
++                scale: scale,
++                mask: tileMask,
++                groupSize: groupSize,
++                bits: bits,
++                mode: mode,
++                sinks: sinks)
++            eval(tileOut)
++            tiles.append(tileOut)
++            qStart = qEnd
++        }
++        return concatenated(tiles, axis: 2)
++    }
++
+     let nKVHeads = quantizedKeys.0.dim(-3)
+     let nRepeats = nQHeads / nKVHeads
+ 

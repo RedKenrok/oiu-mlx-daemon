@@ -1,0 +1,232 @@
+import Foundation
+import OIUProtocol
+
+/// Start and end markers that bound a model family's reasoning block inside rendered prompts and output.
+public struct ReasoningDelimiters: Equatable, Sendable {
+    public let start: String
+    public let end: String
+
+    /// Creates a reasoning delimiter pair.
+    public init(start: String, end: String) {
+        self.start = start
+        self.end = end
+    }
+}
+
+/// Template variables computed by a `ModelFamily` for one request, plus an optional warning when
+/// the template lacks a feature the family or request asked for.
+public struct TemplateThinkingResult: Equatable, Sendable {
+    public let arguments: OrderedObject
+    public let warning: String?
+
+    /// Creates a template thinking result.
+    public init(arguments: OrderedObject = OrderedObject(), warning: String? = nil) {
+        self.arguments = arguments
+        self.warning = warning
+    }
+}
+
+/// Encapsulates all model-family-specific conventions so adding a new family is one file plus tests.
+///
+/// Selected once from the checkpoint's `config.json` (`model_type` and `architectures`) and logged
+/// at model load (`model family: ...`).
+public protocol ModelFamily: Sendable {
+    /// Short stable identifier logged at load (for example `"qwen35"`, `"qwen4"`, `"inkling2"`, `"gemma"`, `"generic"`).
+    var identifier: String { get }
+    /// Human-readable family name used in user-facing descriptions.
+    var displayName: String { get }
+    /// Start and end reasoning markers used to detect primed reasoning blocks in rendered prompts.
+    var reasoningDelimiters: ReasoningDelimiters? { get }
+    /// Default tool-call format identifier written by this family (matches `MLXLMCommon.ToolCallFormat.rawValue`).
+    var preferredToolCallFormat: String { get }
+    /// Auxiliary relative MTP weight paths checked inside a checkpoint folder when `mtp_file` is absent.
+    var auxiliaryMTPFiles: [String] { get }
+    /// Whether the checkpoint's own MTP head drafts when no setting says so. A family turns this off
+    /// when its head makes decoding slower.
+    var draftsByDefault: Bool { get }
+    /// Whether speculative verify warm-up should run after a short 16-token prompt instead of an empty cache.
+    var warmUpNeedsPrimedCache: Bool { get }
+    /// The projections whose activations `int8_prefill` may round to 8 bits, by module path below a
+    /// decoder layer. A family that names none keeps 16-bit prefill.
+    var int8PrefillProjections: [String] { get }
+    /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
+    var hasSlidingWindowLayers: Bool { get }
+
+    /// Normalizes one validated OpenAI-shape message into the shape this family's chat template expects.
+    func normalizeMessage(_ message: OrderedJSON, index: Int) -> OrderedJSON
+
+    /// Maps a request's `reasoningEffort` and `thinkingRequested` onto template variables for `templateSource`.
+    func templateArguments(for request: ChatRequest, templateSource: String) -> TemplateThinkingResult
+
+    /// Checks `templateSource` at renderer initialization and returns warnings for expected features that are absent.
+    func validateTemplate(_ templateSource: String, modelName: String) -> [String]
+
+    /// Returns the `ImageSizeRule` for a checkpoint in `modelDirectory`, falling back to uio's `claude-high` rule.
+    func imageSizeRule(in modelDirectory: URL) -> any ImageSizeRule
+
+    /// Whether checkpoints in this family support reasoning even when the template does not mention `<think>`.
+    func hasBuiltinReasoning(templateSource: String?) -> Bool
+
+    /// Returns the opening text prefix that begins a tool call in this family's native tool-call format,
+    /// optionally fixing the target function `toolName` when `tool_choice` names a specific tool.
+    func forcedToolCallPrefix(named toolName: String?) -> String
+
+    /// Closing suffix emitted after a schema-constrained JSON arguments object for a forced named
+    /// tool call, or `nil` when this family does not place raw JSON arguments directly after
+    /// `forcedToolCallPrefix(named:)`.
+    var forcedJSONToolArgumentsSuffix: String? { get }
+
+    /// True when this family emits Qwen XML tool calls (`<tool_call>\n<function=NAME>\n<parameter=KEY>...`)
+    /// so forced named tool calls can constrain parameter tags and typed values against the tool schema.
+    var supportsQwenXMLToolSchema: Bool { get }
+}
+
+extension ModelFamily {
+    /// Normalizes every message in `request` for this model family.
+    public func adapt(_ request: ChatRequest) -> ChatRequest {
+        var adapted = request
+        adapted.messages = request.messages.enumerated().map { index, message in
+            normalizeMessage(message, index: index)
+        }
+        return adapted
+    }
+
+    /// Default message normalization leaves messages untouched.
+    public func normalizeMessage(_ message: OrderedJSON, index: Int) -> OrderedJSON {
+        message
+    }
+
+    /// Default auxiliary MTP paths list is empty.
+    public var auxiliaryMTPFiles: [String] { [] }
+
+    /// Most heads make decoding faster.
+    public var draftsByDefault: Bool { true }
+
+    /// Default warm-up does not require a primed prefix before verify steps.
+    public var warmUpNeedsPrimedCache: Bool { false }
+
+    /// No projections: a family uses INT8 prefill only after its drift has been measured.
+    public var int8PrefillProjections: [String] { [] }
+
+    /// Default families do not require sliding-window snapshot handling beyond standard `KVCache.isTrimmable`.
+    public var hasSlidingWindowLayers: Bool { false }
+
+    /// Default template validation produces no warnings.
+    public func validateTemplate(_ templateSource: String, modelName: String) -> [String] {
+        []
+    }
+
+    /// Default image size rule is uio's `claude-high` fallback.
+    public func imageSizeRule(in modelDirectory: URL) -> any ImageSizeRule {
+        FallbackImageSizeRule.claudeHigh
+    }
+
+    /// Default reasoning check looks for common reasoning markers or variables in the chat template.
+    public func hasBuiltinReasoning(templateSource: String?) -> Bool {
+        guard let templateSource else { return false }
+        return templateSource.contains("<think>")
+            || templateSource.contains("<|thought>")
+            || templateSource.contains("enable_thinking")
+            || templateSource.contains("reasoning_effort")
+    }
+
+    /// Default Hermes JSON tool-call prefix for forced `tool_choice`.
+    public func forcedToolCallPrefix(named toolName: String?) -> String {
+        if let toolName {
+            return "<tool_call>\n{\"name\": \"\(toolName)\", \"arguments\": "
+        }
+        return "<tool_call>\n{\"name\": \""
+    }
+
+    /// Default closing suffix for families whose forced tool-call prefix opens a Hermes JSON object.
+    public var forcedJSONToolArgumentsSuffix: String? {
+        (preferredToolCallFormat == "json" || preferredToolCallFormat == "gemma") ? "}\n</tool_call>" : nil
+    }
+
+    /// True for Qwen XML families (`qwen3_5`), whose forced named tool calls accept Qwen XML parameter constraints.
+    public var supportsQwenXMLToolSchema: Bool {
+        preferredToolCallFormat == "qwen3_5"
+    }
+}
+
+/// Selects the `ModelFamily` once from a checkpoint's `config.json` (`model_type` and `architectures`).
+public enum ModelFamilyRegistry {
+    /// Reads `config.json` in `directory` and returns the matching `ModelFamily`.
+    public static func detect(in directory: URL) -> any ModelFamily {
+        let configuration =
+            (try? Data(contentsOf: directory.appendingPathComponent("config.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        let modelType = (configuration["model_type"] as? String) ?? ""
+        let architectures = (configuration["architectures"] as? [String]) ?? []
+        return detect(modelType: modelType, architectures: architectures)
+    }
+
+    /// Returns the matching `ModelFamily` for `modelType` and `architectures`.
+    public static func detect(modelType: String, architectures: [String] = []) -> any ModelFamily {
+        let normalizedType = modelType.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedArchitectures = architectures.map { $0.lowercased() }
+
+        if normalizedType.hasPrefix("qwen4")
+            || normalizedArchitectures.contains(where: { $0.contains("qwen4") })
+        {
+            return Qwen4Family()
+        }
+        if normalizedType.hasPrefix("qwen")
+            || normalizedArchitectures.contains(where: { $0.contains("qwen") })
+        {
+            return Qwen35Family()
+        }
+        if normalizedType.hasPrefix("inkling2")
+            || normalizedArchitectures.contains(where: { $0.contains("inkling2") })
+        {
+            return Inkling2Family()
+        }
+        if normalizedType.hasPrefix("gemma")
+            || normalizedType == "diffusion_gemma"
+            || normalizedArchitectures.contains(where: { $0.contains("gemma") })
+        {
+            let isGemma4 =
+                normalizedType.hasPrefix("gemma4")
+                || normalizedType == "diffusion_gemma"
+                || normalizedArchitectures.contains(where: { $0.contains("gemma4") })
+            return GemmaFamily(isGemma4: isGemma4)
+        }
+        return GenericFamily()
+    }
+
+    /// Reads a `QwenVLImageSizeRule` from `preprocessor_config.json` or `processor_config.json` when present.
+    static func loadQwenImageSizeRule(in modelDirectory: URL) -> QwenVLImageSizeRule? {
+        let preprocessorURL = modelDirectory.appendingPathComponent("preprocessor_config.json")
+        let processorURL = modelDirectory.appendingPathComponent("processor_config.json")
+        guard let processorData = (try? Data(contentsOf: preprocessorURL)) ?? (try? Data(contentsOf: processorURL)),
+            let raw = (try? JSONSerialization.jsonObject(with: processorData)) as? [String: Any]
+        else { return nil }
+        let config = (raw["image_processor"] as? [String: Any]) ?? raw
+        guard let patchSize = (config["patch_size"] as? NSNumber)?.intValue,
+            let mergeSize = (config["merge_size"] as? NSNumber)?.intValue,
+            patchSize > 0, mergeSize > 0
+        else { return nil }
+        let size = config["size"] as? [String: Any]
+        let minPixels =
+            (config["min_pixels"] as? NSNumber)?.intValue
+            ?? (size?["min_pixels"] as? NSNumber)?.intValue
+            ?? (size?["shortest_edge"] as? NSNumber)?.intValue
+            ?? (4 * 28 * 28)
+        let maxPixels =
+            (config["max_pixels"] as? NSNumber)?.intValue
+            ?? (size?["max_pixels"] as? NSNumber)?.intValue
+            ?? (size?["longest_edge"] as? NSNumber)?.intValue
+            ?? (16_384 * 28 * 28)
+        let factor = patchSize * mergeSize
+        let budgetedMaxPixels = QwenVLImageSizeRule.defaultVisionTokenBudgetPixels(
+            factor: factor, ceiling: maxPixels)
+        return QwenVLImageSizeRule(
+            patchSize: patchSize, mergeSize: mergeSize,
+            minPixels: minPixels, maxPixels: budgetedMaxPixels)
+    }
+
+    /// Determines whether an effort string requests thinking (`true`) or disables it (`false`).
+    static func effortEnablesThinking(_ effort: String) -> Bool {
+        !["none", "off", "minimal"].contains(effort)
+    }
+}

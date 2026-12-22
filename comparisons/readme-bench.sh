@@ -1,0 +1,275 @@
+#!/bin/sh
+# Unified comparison benchmark for the README performance table (docs/plans/readme-performance.md).
+# Runs decode (story, paragraph, edit), agent-turn cache reuse (turn 2 of Tests/Fixtures/qwen4-session after turn 1),
+# long prefill (~21,000 tokens), and peak physical footprint on one model and one program at a time,
+# restarting the server between runs and writing JSON lines to comparisons/out/readme-bench/.
+#
+# Usage: comparisons/readme-bench.sh MODEL PROGRAM [RUNS]
+#   MODEL   folder name inside MODELS_DIR (default $HOME/Code/_models)
+#   PROGRAM oiu | oiu-baseline | omlx
+#   RUNS    number of full server restarts (default 2)
+#
+# Environment overrides:
+#   MODELS_DIR          checkpoint parent directory (default $HOME/Code/_models)
+#   OIU_BINARY          path to oiu Release binary (default .build/xcode/Build/Products/Release/oiu)
+#   OIU_BASELINE_BINARY path to PATCH_SET=required oiu binary (default .build/xcode-required/Build/Products/Release/oiu)
+#   OUT_FILE            JSONL output file (default comparisons/out/readme-bench/<MODEL>-<PROGRAM>.jsonl)
+#   PREFILL_CHARS       characters sliced from MLX C++ sources for long prefill (default 68000, ~21k tokens)
+#   DECODE_MAX_TOKENS   optional cap on max_tokens for decode prompts (unset uses each fixture's value)
+#   OMLX_PORT           TCP port for temporary oMLX server (default 8010)
+#
+# For omlx, OMLX_API_KEY is read from .env in the repository root, and a8_prefill_enabled is forced
+# to false so INT8 activation prefill stays off. The script backs up and restores ~/.omlx settings.
+set -eu
+
+if [ $# -lt 2 ] || [ $# -gt 3 ]; then
+    echo "usage: $0 MODEL oiu|oiu-baseline|omlx [RUNS]" >&2
+    exit 1
+fi
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+cd "$root"
+
+model=$1
+program=$2
+runs=${3:-2}
+models_dir=${MODELS_DIR:-"$HOME/Code/_models"}
+model_path="$models_dir/$model"
+out_file=${OUT_FILE:-"comparisons/out/readme-bench/${model}-${program}.jsonl"}
+prefill_chars=${PREFILL_CHARS:-68000}
+decode_max_tokens=${DECODE_MAX_TOKENS:-}
+omlx_port=${OMLX_PORT:-8010}
+
+case "$program" in
+oiu)
+    binary=${OIU_BINARY:-.build/xcode/Build/Products/Release/oiu}
+    ;;
+oiu-baseline)
+    binary=${OIU_BASELINE_BINARY:-.build/xcode-required/Build/Products/Release/oiu}
+    ;;
+omlx)
+    binary=omlx
+    ;;
+*)
+    echo "unknown program '$program': expected oiu, oiu-baseline, or omlx" >&2
+    exit 1
+    ;;
+esac
+
+if [ ! -d "$model_path" ]; then
+    echo "model directory not found: $model_path" >&2
+    exit 1
+fi
+
+if [ "$program" != "omlx" ] && [ ! -x "$binary" ]; then
+    echo "binary not found or not executable: $binary" >&2
+    exit 1
+fi
+
+omlx_running() {
+    pgrep -x omlx-server >/dev/null 2>&1 || pgrep -f "omlx serve" >/dev/null 2>&1
+}
+
+if pgrep -x oiu >/dev/null 2>&1 || pgrep -x oiud >/dev/null 2>&1 || omlx_running \
+    || pgrep -x oiu-compare >/dev/null 2>&1; then
+    echo "another inference program is running; stop it first" >&2
+    exit 1
+fi
+
+if [ "$program" = "omlx" ] && lsof -ti "tcp:$omlx_port" >/dev/null 2>&1; then
+    echo "TCP port $omlx_port is already in use; stop the running server first" >&2
+    exit 1
+fi
+
+mkdir -p "$(dirname "$out_file")"
+work=$(mktemp -d)
+server_pid=
+omlx_backed_up=0
+omlx_backup="$HOME/.omlx/oiu-bench-backup"
+
+stop_server() {
+    if [ "$program" = "omlx" ]; then
+        pid=$(lsof -ti "tcp:$omlx_port" 2>/dev/null | head -1 || true)
+        if [ -n "$pid" ]; then
+            kill "$pid" 2>/dev/null || true
+            while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
+        fi
+        while omlx_running; do sleep 0.5; done
+    elif [ -n "$server_pid" ]; then
+        kill "$server_pid" 2>/dev/null || true
+        while kill -0 "$server_pid" 2>/dev/null; do sleep 0.5; done
+    fi
+    server_pid=
+}
+
+cleanup() {
+    stop_server
+    if [ "$omlx_backed_up" = "1" ]; then
+        cp "$omlx_backup/settings.json" "$omlx_backup/model_settings.json" "$HOME/.omlx/" 2>/dev/null || true
+        rm -f "$HOME/.omlx/oiu-run.lock"
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# Prepare request payloads with the selected model ID and streaming usage enabled.
+prepare_decode_body() {
+    src=$1
+    dst=$2
+    if [ -n "$decode_max_tokens" ]; then
+        jq --arg model "$model" --argjson max "$decode_max_tokens" \
+            '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = $max' \
+            "$src" > "$dst"
+    else
+        jq --arg model "$model" \
+            '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0' \
+            "$src" > "$dst"
+    fi
+}
+
+prepare_session_body() {
+    src=$1
+    dst=$2
+    jq --arg model "$model" \
+        '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = 1' \
+        "$src" > "$dst"
+}
+
+prepare_source_body() {
+    offset=$1
+    chars=$2
+    max_tok=$3
+    dst=$4
+    comparisons/source-prompt.sh "$offset" "$chars" "$max_tok" \
+        | jq --arg model "$model" '.model = $model' > "$dst"
+}
+
+prepare_source_body 50000 2000 8 "$work/warm.json"
+for name in story paragraph edit; do
+    prepare_decode_body "$root/comparisons/requests/$name.json" "$work/$name.json"
+done
+prepare_session_body "$root/Tests/Fixtures/qwen4-session/1-change.json" "$work/session-1.json"
+prepare_session_body "$root/Tests/Fixtures/qwen4-session/2-test.json" "$work/session-2.json"
+
+if [ "$program" = "omlx" ]; then
+    set -a
+    # shellcheck source=/dev/null
+    . "$root/.env"
+    set +a
+    mkdir -p "$omlx_backup" "$work/models"
+    cp "$HOME/.omlx/settings.json" "$HOME/.omlx/model_settings.json" "$omlx_backup/"
+    touch "$HOME/.omlx/oiu-run.lock"
+    omlx_backed_up=1
+    ln -s "$model_path" "$work/models/$model"
+    # Force INT8 activation prefill off so comparison uses exact prompt math.
+    jq --arg model "$model" \
+        '.models[$model] = ((.models[$model] // {}) + {a8_prefill_enabled: false})' \
+        "$omlx_backup/model_settings.json" > "$HOME/.omlx/model_settings.json"
+    program_version=$(omlx --version 2>&1 | tail -1)
+else
+    printf 'models_directory = "%s"\nmemory_guard = "aggressive"\n' "$models_dir" > "$work/config.toml"
+    # Fetch an external chat template only if the checkpoint lacks one (e.g., Qwen4).
+    if [ ! -f "$model_path/chat_template.jinja" ]; then
+        "$binary" models template "$model" --yes --config "$work/config.toml" >/dev/null 2>&1 || true
+    fi
+    program_version=$("$binary" --version --json | jq -r '"\(.version) (\(.revision))"' 2>/dev/null || "$binary" --version 2>&1 | head -1)
+fi
+
+timestamp=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+revision=$(git describe --always --dirty 2>/dev/null || echo unknown)
+wired_limit_mb=$(sysctl -n iogpu.wired_limit_mb 2>/dev/null || echo 0)
+mac_model=$(sysctl -n hw.model 2>/dev/null || echo unknown)
+mem_gb=$(( $(sysctl -n hw.memsize 2>/dev/null || echo 0) / 1073741824 ))
+
+jq -cn \
+    --arg ts "$timestamp" \
+    --arg model "$model" \
+    --arg program "$program" \
+    --arg version "$program_version" \
+    --arg rev "$revision" \
+    --arg mac "$mac_model" \
+    --argjson mem_gb "$mem_gb" \
+    --argjson wired_limit_mb "$wired_limit_mb" \
+    --argjson runs "$runs" \
+    --argjson prefill_chars "$prefill_chars" \
+    '{type:"meta",timestamp:$ts,model:$model,program:$program,version:$version,revision:$rev,mac:$mac,memory_gb:$mem_gb,wired_limit_mb:$wired_limit_mb,runs:$runs,prefill_chars:$prefill_chars}' \
+    >> "$out_file"
+
+emit_record() {
+    metric=$1
+    case_name=$2
+    run_idx=$3
+    timing_json=$4
+    extra_json=${5:-'{}'}
+    jq -cn \
+        --arg ts "$(date -u +"%Y-%m-%dT%H:%M:%SZ")" \
+        --arg model "$model" \
+        --arg program "$program" \
+        --arg metric "$metric" \
+        --arg case "$case_name" \
+        --argjson run "$run_idx" \
+        --argjson timing "$timing_json" \
+        --argjson extra "$extra_json" \
+        '({type:"sample",timestamp:$ts,model:$model,program:$program,run:$run,metric:$metric,case:$case} + $timing + $extra)' \
+        >> "$out_file"
+}
+
+run=1
+while [ "$run" -le "$runs" ]; do
+    echo "=== $model / $program run $run/$runs ==="
+    # Use a distinct source-text offset on every run so long prefill never hits a prefix cache.
+    prefill_offset=$(( 2600000 + (run - 1) * 150000 ))
+    prepare_source_body "$prefill_offset" "$prefill_chars" 1 "$work/prefill-$run.json"
+
+    if [ "$program" = "omlx" ]; then
+        omlx serve --model-dir "$work/models" --port "$omlx_port" --memory-guard aggressive \
+            > "$work/server-$run.log" 2>&1 < /dev/null &
+        until lsof -ti "tcp:$omlx_port" >/dev/null 2>&1; do sleep 0.5; done
+        server_pid=$(lsof -ti "tcp:$omlx_port" | head -1)
+        target="http://127.0.0.1:$omlx_port"
+    else
+        socket="$work/oiu-$run.sock"
+        "$binary" serve --config "$work/config.toml" --model "$model_path" --socket "$socket" \
+            --ssd-cache-gb 0 --cache-directory "$work/cache-$run" \
+            > "$work/server-$run.log" 2>&1 < /dev/null &
+        server_pid=$!
+        until [ -S "$socket" ]; do
+            if ! kill -0 "$server_pid" 2>/dev/null; then
+                cat "$work/server-$run.log" >&2
+                exit 1
+            fi
+            sleep 0.5
+        done
+        target="unix:$socket"
+    fi
+
+    # Warm up weights and kernels.
+    comparisons/stream-time.sh "$work/warm.json" "$target" >/dev/null
+
+    # 1. Decode prompts (story, paragraph, edit).
+    for name in story paragraph edit; do
+        timing=$(comparisons/stream-time.sh "$work/$name.json" "$target")
+        emit_record "decode" "$name" "$run" "$timing"
+        echo "  decode/$name: $timing"
+    done
+
+    # 2. Agent turn 2 TTFT after turn 1 populates the turn cache.
+    t1=$(comparisons/stream-time.sh "$work/session-1.json" "$target")
+    emit_record "agent_turn_warmup" "1-change" "$run" "$t1"
+    t2=$(comparisons/stream-time.sh "$work/session-2.json" "$target")
+    emit_record "agent_turn" "2-test" "$run" "$t2"
+    echo "  agent_turn/2-test: $t2"
+
+    # 3. Cold long prefill (~21k tokens) and physical memory footprint.
+    pf=$(comparisons/stream-time.sh "$work/prefill-$run.json" "$target")
+    fp_line=$(footprint -p "$server_pid" 2>/dev/null | grep "phys_footprint:" | head -1 | sed 's/^[[:space:]]*//' || true)
+    extra=$(jq -cn --arg fp "$fp_line" '{phys_footprint:$fp}')
+    emit_record "prefill" "long" "$run" "$pf" "$extra"
+    echo "  prefill/long: $pf ($fp_line)"
+
+    stop_server
+    run=$((run + 1))
+done
+
+echo "wrote JSONL results to $out_file"

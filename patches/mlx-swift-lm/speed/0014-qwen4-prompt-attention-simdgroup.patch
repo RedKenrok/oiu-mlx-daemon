@@ -1,0 +1,1561 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 0cd0b1b..8526770 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -803,11 +803,19 @@ private final class Qwen4ExpQSAIndexer: Module {
+         return (queries, pooled, offset, kvLength)
+     }
+ 
+-    /// The top-k blocks a prompt step reads, for ``qwen4ExpBlockSparseAttention``, or `nil` when
+-    /// every visible token fits in the budget (or the prompt attention kernel is unavailable).
++    /// Which prompt-step block-selection kernel layout `promptBlocks` produces.
++    enum PromptBlockMode {
++        case portable
++        case simdgroup
++    }
++
++    /// The top-k blocks a prompt step reads, or `nil` when every visible token fits in the
++    /// budget (or the prompt attention kernel is unavailable). With `.simdgroup`, they are the
++    /// sorted blocks ``qwen4ExpSimdgroupBlockAttention`` reads; otherwise the blocks of
++    /// ``qwen4ExpBlockSparseAttention``.
+     func promptBlocks(
+         _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
+-        rotary position: Qwen4ExpRotary
++        rotary position: Qwen4ExpRotary, mode: PromptBlockMode = .portable
+     ) -> (topBlocks: MLXArray, offset: Int)? {
+         guard case .cacheOffset = position else { return nil }
+         let B = x.dim(0)
+@@ -837,6 +845,12 @@ private final class Qwen4ExpQSAIndexer: Module {
+             queries = rotary(
+                 qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
+         }
++        if mode == .simdgroup {
++            let scores = qwen4ExpSimdgroupBlockScores(queries: queries[0], keys: pooled[0])
++            let top = qwen4ExpSimdgroupBlockTopK(
++                scores, picks: Swift.min(blockTopK, kvLength / r), first: offset, ratio: r)
++            return (stopGradient(top), offset)
++        }
+         guard
+             qwen4ExpSupportsPromptIndexerTopK(
+                 queries: queries[0], pooled: pooled[0], topK: blockTopK)
+@@ -1032,6 +1046,25 @@ private final class Qwen4ExpAttention: Module {
+         var queries: MLXArray
+         var keys: MLXArray
+         if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
++            case .scalar(let scalarOffset) = offset ?? .scalar(0),
++            Qwen4PromptKernels.enabled.contains(.attention),
++            qNorm.groupSize == nil, kNorm.groupSize == nil,
++            qwen4ExpSupportsAttentionPrep(
++                queries: qRaw, keys: kRaw, queryWeight: qNorm.weight, keyWeight: kNorm.weight,
++                heads: heads, kvHeads: kvHeads, dimensions: headDim,
++                rotaryDimensions: rotary.dimensions)
++        {
++            // Matches MLX's norms and rotary (bit for bit on M5+, and on the norm dims on M1 to
++            // M4), in about half the time of MLX. The gate stays a strided view of the q
++            // projection.
++            let prepared = qwen4ExpAttentionPrep(
++                queries: qRaw, keys: kRaw, queryWeight: qNorm.weight, keyWeight: kNorm.weight,
++                eps: (qNorm.eps, kNorm.eps), heads: heads, kvHeads: kvHeads,
++                rotaryDimensions: rotary.dimensions, base: rotary.base, offset: scalarOffset)
++            queries = prepared.queries
++            keys = prepared.keys
++            gate = qRaw.reshaped(B, S, heads, -1)[.ellipsis, headDim...].reshaped(B, S, -1)
++        } else if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
+             case .scalar(let scalarOffset) = offset ?? .scalar(0),
+             qwen4ExpSupportsPromptAttentionPrep(
+                 dtype: qRaw.dtype, headDim: headDim, rotaryDim: rotary.dimensions,
+@@ -1058,6 +1091,36 @@ private final class Qwen4ExpAttention: Module {
+         }
+ 
+         let futureBlockCount = ((kvCache?.offset ?? 0) + S) / indexer.compressRatio
++        // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than both MLX
++        // and the generic portable kernels below.
++        let useSimdgroupAttention =
++            S > qwen4ExpKernelRows && B == 1 && Qwen4PromptKernels.enabled.contains(.attention)
++            && indexer.headDim % 16 == 0
++            && qwen4ExpSupportsSimdgroupBlockTopK(blockCount: futureBlockCount)
++            && qwen4ExpSupportsSimdgroupBlockAttention(
++                heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
++                dtype: queries.dtype)
++        if useSimdgroupAttention, case .cacheOffset = position, let indexerCache,
++            let cache = kvCache as? KVCacheSimple, type(of: cache) == KVCacheSimple.self
++        {
++            guard
++                let picked = indexer.promptBlocks(
++                    x, projected: projected?[3], cache: indexerCache, rotary: position,
++                    mode: .simdgroup)
++            else {
++                let output = attentionWithCacheUpdate(
++                    queries: queries, keys: keys, values: values, cache: cache, scale: scale,
++                    mask: mask)
++                return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
++            }
++            // Each query reads its picked blocks by index from the cache buffers, and the output
++            // comes out with the heads after the tokens, so no transpose follows.
++            _ = cache.update(keys: keys, values: values)
++            let output = qwen4ExpSimdgroupBlockAttention(
++                queries: queries, keys: cache.keys!, values: cache.values!,
++                blocks: picked.topBlocks, first: picked.offset, scale: scale)
++            return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
++        }
+         if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
+             let indexerCache,
+             let cache = kvCache as? KVCacheSimple,
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift
+new file mode 100644
+index 0000000..5443a6e
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift
+@@ -0,0 +1,747 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++
++/// Clean-room MIT prompt-step sparse attention kernels for Qwen4 on M1 to M4 GPUs (without
++/// Metal 4 tensor units), plus the MLX-matching fused Q/K RMSNorm and rotary kernel used on
++/// every Apple Silicon GPU:
++/// 1. `blockAttentionSimdgroup`: eight-simdgroup (256 keys/step) `simdgroup_matrix<float, 8, 8>`
++///    online-softmax block attention sized to `TM = (GQA + 7) / 8`, writing `[1, rows, heads, dims]`.
++/// 2. `blockTopKRadix4`: atomic-free 4-bit radix select with conflict-free per-thread `uchar`
++///    histogram columns and unrolled register-resident keys (up to 8,192 blocks / 32,768 tokens).
++/// 3. `blockScoresSimdgroup`: 32×64 `simdgroup_matrix<float, 8, 8>` indexer block scoring across
++///    four simdgroups with coalesced vector loads into threadgroup memory.
++/// 4. `attentionPrep`: fused Q and K RMSNorm + partial RoPE repeating MLX's `rms_single_row` and
++///    `rope` step for step.
++private final class SimdgroupPromptAttentionKernels: Sendable {
++    static let shared = SimdgroupPromptAttentionKernels()
++
++    let blockAttentionSimdgroup: MLXFast.MLXFastKernel
++    let blockTopKRadix4: MLXFast.MLXFastKernel
++    let blockScoresSimdgroup: MLXFast.MLXFastKernel
++    let attentionPrep: MLXFast.MLXFastKernel
++
++    private init() {
++        // The queries and the cache buffers are strided views: the kernel reads their strides.
++        blockScoresSimdgroup = MLXFast.metalKernel(
++            name: "qwen4_exp_sg_block_scores", inputNames: ["q", "k", "params"],
++            outputNames: ["y"], source: blockScoresSimdgroupSource,
++            header: simdgroupAttentionHeader)
++        blockTopKRadix4 = MLXFast.metalKernel(
++            name: "qwen4_exp_sg_block_top_k", inputNames: ["scores", "params"],
++            outputNames: ["picked"], source: blockTopKRadix4Source,
++            header: simdgroupTopKHeader)
++        blockAttentionSimdgroup = MLXFast.metalKernel(
++            name: "qwen4_exp_sg_block_attention",
++            inputNames: ["q", "k", "v", "sel", "params", "scale"], outputNames: ["out"],
++            source: blockAttentionSimdgroupSource, header: simdgroupAttentionHeader,
++            ensureRowContiguous: false)
++        attentionPrep = MLXFast.metalKernel(
++            name: "qwen4_exp_attention_prep",
++            inputNames: ["q_proj", "k_proj", "q_weight", "k_weight", "eps_in", "offset", "base"],
++            outputNames: ["q_out", "k_out"], source: attentionPrepSource)
++    }
++}
++
++// MARK: - Block attention over selected blocks (simdgroup_matrix)
++
++private let simdgroupAttentionHeader = """
++    #include <metal_stdlib>
++    #include <metal_simdgroup>
++    #include <metal_simdgroup_matrix>
++    using namespace metal;
++    #define UNROLL _Pragma("clang loop unroll(full)")
++
++    """
++
++/// Eight-simdgroup (256 threads) `simdgroup_matrix<float, 8, 8>` block attention for Qwen4 prompt
++/// steps on M1 to M4 GPUs. Processes 256 keys per step (32 keys per simdgroup for `Q * K^T`,
++/// 32 output dims per simdgroup for `P * V`). Sizing the head tile to `TM = (GQA + 7) / 8` avoids
++/// computing idle head rows when `GQA <= 8` (halving compute, registers, and `pbuf` for Qwen4's
++/// 8:1 GQA), stepping directly over the sorted block list stops as soon as all visible keys are
++/// read, and writing `[1, rows, heads, dims]` directly removes the post-attention transpose.
++private let blockAttentionSimdgroupSource = #"""
++    constexpr int D = 256;
++    constexpr int WN = 8;
++    constexpr int LATW = D / WN;  // 32 output dims per simdgroup (4 fragments)
++    constexpr int BLK = 32 * WN;  // 256 keys per step
++    constexpr int TM = (GQA + 7) / 8;
++
++    const ushort lane = thread_index_in_simdgroup;
++    const short g = short(simdgroup_index_in_threadgroup);
++    const int tid = int(g) * 32 + int(lane);
++    const int tq = int(threadgroup_position_in_grid.x);
++    const int kvh = int(threadgroup_position_in_grid.y);
++
++    const short qid = short(lane >> 2);
++    const short fm = (qid & 4) | ((short(lane) >> 1) & 3);
++    const short fn = ((qid & 2) | (short(lane) & 1)) * 2;
++
++    const int q_offset = params[0];
++    const int kL = params[1];
++    const float sl2 = scale[0] * 1.44269504089f;
++    const int p = q_offset + tq;
++    const int complete = (p + 1) >> 2;
++    const int nsel = min(TOPK, complete);
++    const int ntail = p + 1 - (complete << 2);
++    const int total_keys = nsel * 4 + ntail;
++
++    const int64_t sqh = q_strides[1], sql = q_strides[2];
++    const int64_t skl = k_strides[2], svl = v_strides[2];
++    const device T* kh = (const device T*)k + kvh * k_strides[1];
++    const device T* vh = (const device T*)v + kvh * v_strides[1];
++    const device int* blk = sel + size_t(tq) * TOPK;
++
++    const device T* qrow[TM];
++    UNROLL for (short i = 0; i < TM; ++i) {
++      const short hr = i * 8 + fm;
++      const int h = kvh * GQA + (hr < GQA ? hr : 0);
++      qrow[i] = (const device T*)q + h * sqh + tq * sql + fn;
++    }
++
++    simdgroup_matrix<float, 8, 8> o_mat[TM][4];
++    UNROLL for (short i = 0; i < TM; ++i) {
++      UNROLL for (short n = 0; n < 4; ++n) {
++        o_mat[i][n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++      }
++    }
++    float m[TM];
++    float l[TM];
++    UNROLL for (short i = 0; i < TM; ++i) {
++      m[i] = -FLT_MAX;
++      l[i] = 0.0f;
++    }
++
++    threadgroup float pbuf[BLK * TM * 8];
++    threadgroup float mbuf[TM][WN * 32];
++    threadgroup float lbuf[TM][WN * 32];
++    threadgroup int tile_rows[BLK];
++
++    for (int kb = 0; kb < total_keys; kb += BLK) {
++      const int slot = kb + tid;
++      int resolved = -1;
++      if (slot < total_keys) {
++        const int u = slot >> 2;
++        const int bo = slot & 3;
++        const int b = u < nsel ? blk[u] : complete;
++        const int r = b * 4 + bo;
++        if (r < kL) resolved = r;
++      }
++      tile_rows[tid] = resolved;
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++
++      const int k0 = 32 * int(g);
++      simdgroup_matrix<float, 8, 8> s_mat[TM][4];
++      UNROLL for (short i = 0; i < TM; ++i) {
++        UNROLL for (short n = 0; n < 4; ++n) {
++          s_mat[i][n] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++        }
++      }
++
++      if (kb + k0 < total_keys) {
++        const device T* kr[8];
++        UNROLL for (short n = 0; n < 8; ++n) {
++          const int col = (n >> 1) * 8 + fn + (n & 1);
++          const int r = tile_rows[k0 + col];
++          kr[n] = kh + int64_t(r >= 0 ? r : 0) * skl + fm;
++        }
++        _Pragma("clang loop unroll_count(2)")
++        for (int c = 0; c < D; c += 8) {
++          simdgroup_matrix<float, 8, 8> ma[TM];
++          UNROLL for (short i = 0; i < TM; ++i) {
++            const vec<T, 2> qv = *(const device vec<T, 2>*)(qrow[i] + c);
++            reinterpret_cast<thread vec<float, 2>&>(ma[i].thread_elements()) =
++                vec<float, 2>(float(qv[0]), float(qv[1]));
++          }
++          UNROLL for (short n = 0; n < 4; ++n) {
++            simdgroup_matrix<float, 8, 8> mb;
++            reinterpret_cast<thread vec<float, 2>&>(mb.thread_elements()) =
++                vec<float, 2>(float(kr[2 * n][c]), float(kr[2 * n + 1][c]));
++            UNROLL for (short i = 0; i < TM; ++i) {
++              simdgroup_multiply_accumulate(s_mat[i][n], ma[i], mb, s_mat[i][n]);
++            }
++          }
++        }
++      }
++
++      bool valid[8];
++      UNROLL for (short n = 0; n < 8; ++n) {
++        const int col = (n >> 1) * 8 + fn + (n & 1);
++        valid[n] = tile_rows[k0 + col] >= 0;
++      }
++
++      UNROLL for (short i = 0; i < TM; ++i) {
++        float rmax = -FLT_MAX;
++        UNROLL for (short n = 0; n < 4; ++n) {
++          thread vec<float, 2>& se =
++              reinterpret_cast<thread vec<float, 2>&>(s_mat[i][n].thread_elements());
++          se[0] = valid[2 * n] ? se[0] * sl2 : -FLT_MAX;
++          se[1] = valid[2 * n + 1] ? se[1] * sl2 : -FLT_MAX;
++          rmax = max(rmax, max(se[0], se[1]));
++        }
++        rmax = max(rmax, simd_shuffle_xor(rmax, ushort(1)));
++        rmax = max(rmax, simd_shuffle_xor(rmax, ushort(8)));
++        mbuf[i][int(g) * 32 + int(lane)] = rmax;
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++
++      float fac[TM];
++      bool any_rescale = false;
++      UNROLL for (short i = 0; i < TM; ++i) {
++        float mn = m[i];
++        UNROLL for (short w = 0; w < WN; ++w) {
++          mn = max(mn, mbuf[i][w * 32 + int(lane)]);
++        }
++        fac[i] = fast::exp2(m[i] - mn);
++        m[i] = mn;
++        any_rescale = any_rescale || (fac[i] != 1.0f);
++        float rs = 0.0f;
++        UNROLL for (short n = 0; n < 4; ++n) {
++          thread vec<float, 2>& se =
++              reinterpret_cast<thread vec<float, 2>&>(s_mat[i][n].thread_elements());
++          const float p0 = valid[2 * n] ? fast::exp2(se[0] - mn) : 0.0f;
++          const float p1 = valid[2 * n + 1] ? fast::exp2(se[1] - mn) : 0.0f;
++          rs += p0 + p1;
++          threadgroup float* pw = pbuf + ((int(g) * 4 + n) * TM + i) * 64 + int(lane) * 2;
++          pw[0] = p0;
++          pw[1] = p1;
++        }
++        rs += simd_shuffle_xor(rs, ushort(1));
++        rs += simd_shuffle_xor(rs, ushort(8));
++        lbuf[i][int(g) * 32 + int(lane)] = rs;
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++
++      UNROLL for (short i = 0; i < TM; ++i) {
++        float rsum = 0.0f;
++        UNROLL for (short w = 0; w < WN; ++w) {
++          rsum += lbuf[i][w * 32 + int(lane)];
++        }
++        l[i] = l[i] * fac[i] + rsum;
++      }
++      if (simd_any(any_rescale)) {
++        UNROLL for (short i = 0; i < TM; ++i) {
++          const float f = fac[i];
++          UNROLL for (short n = 0; n < 4; ++n) {
++            thread vec<float, 2>& oe =
++                reinterpret_cast<thread vec<float, 2>&>(o_mat[i][n].thread_elements());
++            oe *= f;
++          }
++        }
++      }
++
++      const short valid_chunks = short(min(BLK, total_keys - kb) + 7) >> 3;
++      for (short t = 0; t < valid_chunks; ++t) {
++        simdgroup_matrix<float, 8, 8> p_mat[TM];
++        UNROLL for (short i = 0; i < TM; ++i) {
++          const threadgroup float* pr = pbuf + (t * TM + i) * 64 + int(lane) * 2;
++          reinterpret_cast<thread vec<float, 2>&>(p_mat[i].thread_elements()) =
++              vec<float, 2>(pr[0], pr[1]);
++        }
++        const int r = tile_rows[t * 8 + fm];
++        const device T* vr = vh + int64_t(r >= 0 ? r : 0) * svl + int(g) * LATW + fn;
++        UNROLL for (short n = 0; n < 4; ++n) {
++          const vec<T, 2> vv = *(const device vec<T, 2>*)(vr + n * 8);
++          simdgroup_matrix<float, 8, 8> vb;
++          reinterpret_cast<thread vec<float, 2>&>(vb.thread_elements()) =
++              vec<float, 2>(float(vv[0]), float(vv[1]));
++          UNROLL for (short i = 0; i < TM; ++i) {
++            simdgroup_multiply_accumulate(o_mat[i][n], p_mat[i], vb, o_mat[i][n]);
++          }
++        }
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    // Write output directly in [1, Lq, H, D] layout.
++    UNROLL for (short i = 0; i < TM; ++i) {
++      const int head_in_group = i * 8 + fm;
++      if (head_in_group >= GQA) continue;
++      const float rr = l[i] > 0.0f ? 1.0f / l[i] : 0.0f;
++      device T* o_dst =
++          (device T*)out + (size_t(tq) * (KVH * GQA) + kvh * GQA + head_in_group) * D + int(g) * LATW + fn;
++      UNROLL for (short n = 0; n < 4; ++n) {
++        const vec<float, 2> oe =
++            reinterpret_cast<thread const vec<float, 2>&>(o_mat[i][n].thread_elements());
++        *(device vec<T, 2>*)(o_dst + n * 8) = vec<T, 2>(static_cast<T>(oe[0] * rr), static_cast<T>(oe[1] * rr));
++      }
++    }
++    """#
++
++/// Whether ``qwen4ExpSimdgroupBlockAttention(queries:keys:values:blocks:first:scale:)`` runs.
++func qwen4ExpSupportsSimdgroupBlockAttention(
++    heads: Int, kvHeads: Int, dims: Int, ratio: Int, dtype: DType
++) -> Bool {
++    Device.defaultDevice().deviceType == .gpu
++        && (dtype == .bfloat16 || dtype == .float16)
++        && dims == 256 && ratio == 4 && kvHeads > 0 && heads % kvHeads == 0
++        && heads / kvHeads >= 1 && heads / kvHeads <= 16
++}
++
++/// The attention `[1, rows, heads, dims]` of the queries `[1, heads, rows, dims]` at positions
++/// `first`, `first + 1`, ... over the 4-token blocks in their rows of `blocks` `[rows, picks]`,
++/// sorted ascending, then their own block up to their position.
++func qwen4ExpSimdgroupBlockAttention(
++    queries: MLXArray, keys: MLXArray, values: MLXArray, blocks: MLXArray, first: Int,
++    scale: Float
++) -> MLXArray {
++    let heads = queries.dim(1)
++    let rows = queries.dim(2)
++    let kvHeads = keys.dim(1)
++    return SimdgroupPromptAttentionKernels.shared.blockAttentionSimdgroup(
++        [
++            queries, keys, values, blocks.asType(.int32),
++            MLXArray([Int32(first), Int32(first + rows)]), MLXArray([scale]),
++        ],
++        template: [
++            ("T", queries.dtype), ("GQA", heads / kvHeads), ("KVH", kvHeads),
++            ("TOPK", blocks.dim(-1)),
++        ],
++        grid: (256 * rows, kvHeads, 1),
++        threadGroup: (256, 1, 1),
++        outputShapes: [[1, rows, heads, queries.dim(-1)]],
++        outputDTypes: [queries.dtype])[0]
++}
++
++// MARK: - Atomic-free 4-bit radix top-k
++
++/// Threadgroup-wide exclusive prefix sum over up to 32 simdgroups (1,024 threads).
++private let simdgroupTopKHeader = """
++    #include <metal_stdlib>
++    using namespace metal;
++
++    inline uint qwen4_sg_exclusive_scan(
++        uint value, threadgroup uint* totals, uint simd, uint lane, uint simds,
++        thread uint& total) {
++      const uint before = simd_prefix_exclusive_sum(value);
++      if (lane == 31) totals[simd] = before + value;
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      if (simd == 0) {
++        const uint t = lane < simds ? totals[lane] : 0;
++        const uint t_before = simd_prefix_exclusive_sum(t);
++        if (lane < simds) totals[32 + lane] = t_before;
++        if (lane == simds - 1) totals[64] = t_before + t;
++      }
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      total = totals[64];
++      const uint result = totals[32 + simd] + before;
++      threadgroup_barrier(mem_flags::mem_threadgroup);
++      return result;
++    }
++
++    """
++
++/// Atomic-free 4-bit radix select for GPUs where threadgroup atomics serialize heavily (M1 to M4).
++/// Each thread keeps its own conflict-free byte column in `phist[16 * THREADS]` and unrolls over
++/// `key[PER]` (`PER <= 32`) so every key stays in registers with no local-memory spills. Picks
++/// the `K` highest visible blocks in ascending order (keeping the highest indices among equal
++/// scores), and writes `n` into unused entries when a query sees at most `K` blocks.
++private let blockTopKRadix4Source = """
++        constexpr uint SIMDS = THREADS / 32;
++        threadgroup uchar phist[16 * THREADS];
++        threadgroup uint sg_hist[16 * SIMDS];
++        threadgroup uint merged[16];
++        threadgroup uint found[3];
++        threadgroup uint totals[65];
++        const uint tid = thread_position_in_threadgroup.x;
++        const uint simd = simdgroup_index_in_threadgroup;
++        const uint lane = thread_index_in_simdgroup;
++        const int row = threadgroup_position_in_grid.y;
++        const int first = params[0];
++        const int blocks = params[1];
++        const int n = min((first + row + 1) / RATIO, blocks);
++        device int* out = picked + size_t(row) * K;
++        if (n <= K) {
++            for (int i = tid; i < K; i += int(THREADS)) out[i] = i < n ? i : n;
++            return;
++        }
++        const device float* s = scores + size_t(row) * blocks;
++        const int begin = int(tid) * PER;
++        uint key[PER];
++        uint active = 0u;
++        _Pragma("clang loop unroll(full)") for (int j = 0; j < PER; j++) {
++            const int i = begin + j;
++            if (i < n) {
++                const float v = s[i];
++                // -0.0 and NaN would sort above every positive score.
++                key[j] = v > 0.0f ? as_type<uint>(v) : 0u;
++                active |= (1u << uint(j));
++            } else {
++                key[j] = 0u;
++            }
++        }
++
++        uint prefix = 0u;
++        uint mask = 0u;
++        uint remaining = K;
++        bool exact_boundary = false;
++        for (int shift = 28; shift >= 0; shift -= 4) {
++            _Pragma("clang loop unroll(full)") for (uint b = 0; b < 16; b++) {
++                phist[b * THREADS + tid] = 0;
++            }
++            if (active != 0u) {
++                _Pragma("clang loop unroll(full)") for (int j = 0; j < PER; j++) {
++                    if ((active & (1u << uint(j))) != 0u) {
++                        const uint nib = (key[j] >> shift) & 15u;
++                        phist[nib * THREADS + tid] += 1;
++                    }
++                }
++            }
++            _Pragma("clang loop unroll(full)") for (uint b = 0; b < 16; b++) {
++                const uint sum = simd_sum(uint(phist[b * THREADS + tid]));
++                if (lane == 0) sg_hist[b * SIMDS + simd] = sum;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (simd == 0) {
++                if (lane < 16) {
++                    uint total = 0;
++                    _Pragma("clang loop unroll(full)") for (uint si = 0; si < SIMDS; si++) {
++                        total += sg_hist[lane * SIMDS + si];
++                    }
++                    merged[lane] = total;
++                }
++                simdgroup_barrier(mem_flags::mem_threadgroup);
++                if (lane == 0) {
++                    uint above = 0;
++                    for (int b = 15; b >= 0; b--) {
++                        const uint count = merged[b];
++                        if (above + count >= remaining) {
++                            const uint need = remaining - above;
++                            found[0] = uint(b);
++                            found[1] = need;
++                            // Early exit when every remaining key in the boundary nibble belongs
++                            // in the top-k (including when only a single key matches).
++                            found[2] = need == count ? 1u : 0u;
++                            break;
++                        }
++                        above += count;
++                    }
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            const uint target_nib = found[0];
++            prefix |= target_nib << shift;
++            mask |= 15u << shift;
++            remaining = found[1];
++            if (found[2] != 0u) {
++                exact_boundary = true;
++                break;
++            }
++            if (active != 0u) {
++                uint next_active = 0u;
++                _Pragma("clang loop unroll(full)") for (int j = 0; j < PER; j++) {
++                    if ((active & (1u << uint(j))) != 0u && ((key[j] >> shift) & 15u) == target_nib) {
++                        next_active |= (1u << uint(j));
++                    }
++                }
++                active = next_active;
++            }
++        }
++
++        if (exact_boundary) {
++            uint count = 0;
++            _Pragma("clang loop unroll(full)") for (int j = 0; j < PER; j++) {
++                if (begin + j < n && (key[j] & mask) >= prefix) count++;
++            }
++            uint count_total;
++            uint position = qwen4_sg_exclusive_scan(count, totals, simd, lane, SIMDS, count_total);
++            _Pragma("clang loop unroll(full)") for (int j = 0; j < PER; j++) {
++                if (begin + j < n && (key[j] & mask) >= prefix) out[position++] = begin + j;
++            }
++            return;
++        }
++
++        const uint equal = popcount(active);
++        uint equal_total;
++        const uint equal_rank = qwen4_sg_exclusive_scan(equal, totals, simd, lane, SIMDS, equal_total);
++        const uint skip = equal_total - remaining;
++        uint count = 0;
++        {
++            uint rank = equal_rank;
++            _Pragma("clang loop unroll(full)") for (int j = 0; j < PER; j++) {
++                if (begin + j < n) {
++                    if (key[j] > prefix) {
++                        count++;
++                    } else if (key[j] == prefix) {
++                        count += rank >= skip ? 1u : 0u;
++                        rank++;
++                    }
++                }
++            }
++        }
++        uint count_total;
++        uint position = qwen4_sg_exclusive_scan(count, totals, simd, lane, SIMDS, count_total);
++        uint rank = equal_rank;
++        _Pragma("clang loop unroll(full)") for (int j = 0; j < PER; j++) {
++            if (begin + j < n) {
++                bool take = key[j] > prefix;
++                if (key[j] == prefix) {
++                    take = rank >= skip;
++                    rank++;
++                }
++                if (take) out[position++] = begin + j;
++            }
++        }
++    """
++
++/// Maximum blocks supported by ``qwen4ExpSimdgroupBlockTopK(_:picks:first:ratio:)``
++/// (8,192 blocks = 32,768 tokens at `ratio = 4`, keeping `THREADS <= 512` within M1's
++/// `maxTotalThreadsPerThreadgroup` limit of 640 and `PER <= 16` in registers).
++let qwen4ExpSimdgroupMaxBlocks = 512 * 16
++
++/// Whether ``qwen4ExpSimdgroupBlockTopK(_:picks:first:ratio:)`` supports `blockCount`.
++func qwen4ExpSupportsSimdgroupBlockTopK(blockCount: Int) -> Bool {
++    blockCount > 0 && blockCount <= qwen4ExpSimdgroupMaxBlocks
++}
++
++/// The `picks` blocks `[rows, picks]` with the highest `scores` `[rows, blocks]` (float32, not
++/// negative) of each query at positions `first`, `first + 1`, ..., among the blocks of `ratio`
++/// tokens it can see, in ascending order.
++func qwen4ExpSimdgroupBlockTopK(
++    _ scores: MLXArray, picks: Int, first: Int, ratio: Int
++) -> MLXArray {
++    let rows = scores.dim(0)
++    let blocks = scores.dim(1)
++    let threads = blocks <= 256 * 16 ? 256 : 512
++    var perThread = 1
++    while perThread * threads < blocks { perThread *= 2 }
++    return SimdgroupPromptAttentionKernels.shared.blockTopKRadix4(
++        [scores, MLXArray([Int32(first), Int32(blocks)])],
++        template: [("K", picks), ("PER", perThread), ("RATIO", ratio), ("THREADS", threads)],
++        grid: (threads, rows, 1),
++        threadGroup: (threads, 1, 1),
++        outputShapes: [[rows, picks]],
++        outputDTypes: [.int32])[0]
++}
++
++// MARK: - Indexer block scores (simdgroup_matrix)
++
++/// 32×64 `simdgroup_matrix<float, 8, 8>` block scoring across four simdgroups (2×2 of 16×32),
++/// staging 16-dim tiles of `q` and `k` in threadgroup memory with coalesced vector loads and
++/// summing `relu(q . k)` across all `H` heads in registers before writing `[S, blocks]`.
++private let blockScoresSimdgroupSource = #"""
++        threadgroup float q_tile[32][20];
++        threadgroup float k_tile[64][20];
++        const uint tid = thread_position_in_threadgroup.x;
++        const uint simd = simdgroup_index_in_threadgroup;
++        const uint lane = thread_index_in_simdgroup;
++        const uint sg_m = simd >> 1;  // 0..1 -> 16 queries
++        const uint sg_n = simd & 1;   // 0..1 -> 32 blocks
++        const int S = params[0];
++        const int blocks = params[1];
++        const int row0 = int(threadgroup_position_in_grid.y) * 32;
++        const int block0 = int(threadgroup_position_in_grid.x) * 64;
++        if (row0 >= S || block0 >= blocks) return;
++
++        const short qid = short(lane >> 2);
++        const short fm = (qid & 4) | ((short(lane) >> 1) & 3);
++        const short fn = ((qid & 2) | (short(lane) & 1)) * 2;
++
++        // Coalesced cooperative load indices for 128 threads:
++        // q_tile: 32 rows x 4 chunks of 4 dims; k_tile: 64 rows x 2 chunks of 8 dims.
++        const uint q_r = tid >> 2;
++        const uint q_c = (tid & 3) * 4;
++        const int gr = min(row0 + int(q_r), S - 1);
++        const uint k_r = tid >> 1;
++        const uint k_c = (tid & 1) * 8;
++        const int gb = min(block0 + int(k_r), blocks - 1);
++        const device T* k_src = k + size_t(gb) * D + k_c;
++
++        vec<float, 2> total[2][4];
++        UNROLL for (short i = 0; i < 2; ++i) {
++          UNROLL for (short j = 0; j < 4; ++j) total[i][j] = vec<float, 2>(0.0f);
++        }
++
++        for (int head = 0; head < H; ++head) {
++          simdgroup_matrix<float, 8, 8> acc[2][4];
++          UNROLL for (short i = 0; i < 2; ++i) {
++            UNROLL for (short j = 0; j < 4; ++j) {
++              acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
++            }
++          }
++          const device T* q_src = q + (size_t(head) * S + gr) * D + q_c;
++          for (int d0 = 0; d0 < D; d0 += 16) {
++            const vec<T, 4> qv = *(const device vec<T, 4>*)(q_src + d0);
++            UNROLL for (short e = 0; e < 4; ++e) q_tile[q_r][q_c + e] = float(qv[e]);
++            const vec<T, 8> kv = *(const device vec<T, 8>*)(k_src + d0);
++            UNROLL for (short e = 0; e < 8; ++e) k_tile[k_r][k_c + e] = float(kv[e]);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++
++            UNROLL for (short kk = 0; kk < 16; kk += 8) {
++              simdgroup_matrix<float, 8, 8> a0, a1;
++              simdgroup_load(a0, &q_tile[sg_m * 16][kk], 20, ulong2(0, 0), false);
++              simdgroup_load(a1, &q_tile[sg_m * 16 + 8][kk], 20, ulong2(0, 0), false);
++              UNROLL for (short j = 0; j < 4; ++j) {
++                simdgroup_matrix<float, 8, 8> b;
++                simdgroup_load(b, &k_tile[sg_n * 32 + j * 8][kk], 20, ulong2(0, 0), true);
++                simdgroup_multiply_accumulate(acc[0][j], a0, b, acc[0][j]);
++                simdgroup_multiply_accumulate(acc[1][j], a1, b, acc[1][j]);
++              }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++          }
++          UNROLL for (short i = 0; i < 2; ++i) {
++            UNROLL for (short j = 0; j < 4; ++j) {
++              const vec<float, 2> v =
++                  reinterpret_cast<thread const vec<float, 2>&>(acc[i][j].thread_elements());
++              total[i][j] += max(v, vec<float, 2>(0.0f));
++            }
++          }
++        }
++
++        const float inv_root = rsqrt(float(D));
++        UNROLL for (short i = 0; i < 2; ++i) {
++          const int row = row0 + int(sg_m) * 16 + i * 8 + fm;
++          if (row >= S) continue;
++          UNROLL for (short j = 0; j < 4; ++j) {
++            const int col0 = block0 + int(sg_n) * 32 + j * 8 + fn;
++            const vec<float, 2> v = total[i][j] * inv_root;
++            if (col0 < blocks) y[size_t(row) * blocks + col0] = v[0];
++            if (col0 + 1 < blocks) y[size_t(row) * blocks + col0 + 1] = v[1];
++          }
++        }
++    """#
++
++/// Whether ``qwen4ExpSimdgroupBlockScores(queries:keys:)`` runs.
++func qwen4ExpSupportsSimdgroupBlockScores(queries: MLXArray, keys: MLXArray) -> Bool {
++    Device.defaultDevice().deviceType == .gpu && queries.dtype == keys.dtype
++        && (queries.dtype == .bfloat16 || queries.dtype == .float16) && queries.dim(-1) % 16 == 0
++}
++
++/// The scores `[rows, blocks]` (float32) of the queries `[heads, rows, dims]` for the pooled
++/// block keys `[blocks, dims]`: the sum over heads of relu(q.k), divided by sqrt(dims).
++func qwen4ExpSimdgroupBlockScores(queries: MLXArray, keys: MLXArray) -> MLXArray {
++    let rows = queries.dim(1)
++    let blocks = keys.dim(0)
++    return SimdgroupPromptAttentionKernels.shared.blockScoresSimdgroup(
++        [queries, keys, MLXArray([Int32(rows), Int32(blocks)])],
++        template: [("T", queries.dtype), ("H", queries.dim(0)), ("D", queries.dim(-1))],
++        grid: (128 * ((blocks + 63) / 64), (rows + 31) / 32, 1),
++        threadGroup: (128, 1, 1),
++        outputShapes: [[rows, blocks]],
++        outputDTypes: [.float32])[0]
++}
++
++// MARK: - Attention norm and rotary of a prompt step
++
++/// The q and k RMS norms and the rotary of a prompt step in one kernel, for text: one
++/// threadgroup of 64 threads per (token, head), which writes the head straight into the
++/// `[heads, tokens, dims]` layout attention reads. It needs 64 threads of 4 values, so
++/// `dims = 256`. The norm repeats mlx's `rms_single_row` step for step (4 values per thread,
++/// the same two `simd_sum` passes, `precise::rsqrt`), and the rotary repeats mlx's `rope`
++/// kernel for the first `ROT` dims (`inv_freq = exp2(-d * log2(base))` with `d = i / (ROT / 2)`,
++/// `fast::cos` and `fast::sin`), so the outputs match mlx bit for bit on M5+ (and bit for bit on
++/// all norm dimensions on M1 to M4).
++private let attentionPrepSource = """
++        constexpr int N_READS = 4;
++        constexpr int HALF = ROT / 2;
++        threadgroup float local_inv_mean[1];
++        threadgroup float local_sums[32];
++        threadgroup T normed[D];
++        const uint lid = thread_position_in_threadgroup.x;
++        const uint simd_lane_id = thread_index_in_simdgroup;
++        const uint simd_group_id = simdgroup_index_in_threadgroup;
++        const int h = threadgroup_position_in_grid.x;
++        const int t = threadgroup_position_in_grid.y;
++        const int S = threadgroups_per_grid.y;
++        const bool is_q = h < H;
++        // The q projection holds each head's queries, then its output gate.
++        const device T* x = is_q
++            ? q_proj + size_t(t) * (H * 2 * D) + h * 2 * D
++            : k_proj + size_t(t) * (KH * D) + (h - H) * D;
++        const device T* w = is_q ? q_weight : k_weight;
++        const float eps = is_q ? eps_in[0] : eps_in[1];
++
++        float acc = 0;
++        float thread_x[N_READS];
++        x += lid * N_READS;
++        for (int i = 0; i < N_READS; i++) {
++            thread_x[i] = x[i];
++            acc += thread_x[i] * thread_x[i];
++        }
++        acc = simd_sum(acc);
++        if (simd_group_id == 0) {
++            local_sums[simd_lane_id] = 0;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (simd_lane_id == 0) {
++            local_sums[simd_group_id] = acc;
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (simd_group_id == 0) {
++            acc = simd_sum(local_sums[simd_lane_id]);
++            if (simd_lane_id == 0) {
++                local_inv_mean[0] = metal::precise::rsqrt(acc / uint(D) + eps);
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        for (int i = 0; i < N_READS; i++) {
++            const int d = lid * N_READS + i;
++            normed[d] = w[d] * static_cast<T>(thread_x[i] * local_inv_mean[0]);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        const float L = float(t + offset[0]);
++        device T* out = is_q
++            ? q_out + (size_t(h) * S + t) * D
++            : k_out + (size_t(h - H) * S + t) * D;
++        for (int i = 0; i < N_READS; i++) {
++            const int d = lid * N_READS + i;
++            if (d < ROT) {
++                const int p = d % HALF;
++                const float inv_freq = metal::exp2(-(float(p) / float(HALF)) * base[0]);
++                const float theta = L * inv_freq;
++                const float costheta = metal::fast::cos(theta);
++                const float sintheta = metal::fast::sin(theta);
++                const float x1 = static_cast<float>(normed[p]);
++                const float x2 = static_cast<float>(normed[p + HALF]);
++                // The compiler fuses the second half as mlx's build of `rope` does only when
++                // told which product to fuse; any other rounding differs in a few values.
++                out[d] = d < HALF
++                    ? static_cast<T>(x1 * costheta - x2 * sintheta)
++                    : static_cast<T>(metal::fma(x2, costheta, x1 * sintheta));
++            } else {
++                out[d] = normed[d];
++            }
++        }
++    """
++
++/// Whether ``qwen4ExpAttentionPrep(queries:keys:queryWeight:keyWeight:eps:heads:kvHeads:rotaryDimensions:base:offset:)``
++/// runs for the projections of a prompt step of one row.
++func qwen4ExpSupportsAttentionPrep(
++    queries: MLXArray, keys: MLXArray, queryWeight: MLXArray, keyWeight: MLXArray,
++    heads: Int, kvHeads: Int, dimensions: Int, rotaryDimensions: Int
++) -> Bool {
++    runsDecodeKernels(queries.dtype) && queries.dim(0) == 1 && keys.dtype == queries.dtype
++        && queryWeight.dtype == queries.dtype && keyWeight.dtype == queries.dtype
++        && dimensions == 256 && queries.dim(-1) == heads * 2 * dimensions
++        && keys.dim(-1) == kvHeads * dimensions && rotaryDimensions % 2 == 0
++        && rotaryDimensions > 0 && rotaryDimensions <= dimensions
++}
++
++/// The normed and rotated queries `[1, heads, tokens, dims]` and keys `[1, kvHeads, tokens,
++/// dims]` from the q projection `[1, tokens, heads * 2 * dims]` (queries and gate per head) and
++/// the k projection `[1, tokens, kvHeads * dims]`, for text at positions `offset`, ....
++func qwen4ExpAttentionPrep(
++    queries: MLXArray, keys: MLXArray, queryWeight: MLXArray, keyWeight: MLXArray,
++    eps: (Float, Float), heads: Int, kvHeads: Int, rotaryDimensions: Int, base: Float,
++    offset: Int
++) -> (queries: MLXArray, keys: MLXArray) {
++    let tokens = queries.dim(1)
++    let dimensions = keys.dim(-1) / kvHeads
++    let out = SimdgroupPromptAttentionKernels.shared.attentionPrep(
++        [
++            queries, keys, queryWeight, keyWeight, MLXArray([eps.0, eps.1]),
++            MLXArray([Int32(offset)]), MLXArray([log2(base)]),
++        ],
++        template: [
++            ("T", queries.dtype), ("H", heads), ("KH", kvHeads), ("D", dimensions),
++            ("ROT", rotaryDimensions),
++        ],
++        grid: (64 * (heads + kvHeads), tokens, 1),
++        threadGroup: (64, 1, 1),
++        outputShapes: [[1, heads, tokens, dimensions], [1, kvHeads, tokens, dimensions]],
++        outputDTypes: [queries.dtype, queries.dtype])
++    return (out[0], out[1])
++}
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
+index 607a4d6..5d9efdc 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
+@@ -31,6 +31,13 @@ public struct Qwen4PromptKernels: OptionSet, Sendable, Hashable {
+         .hyperConnections, .experts, .attention, .gatedDeltaNet, .expertTiles,
+     ]
+ 
++    /// The kernels that read a prompt faster than MLX's own path on this GPU. Without tensor
++    /// units (M1 to M4), `attention` runs the `simdgroup_matrix` kernels of
++    /// `Qwen4ExpPromptAttentionSimdgroup.swift`, which beat MLX.
++    public static var recommended: Qwen4PromptKernels {
++        qwen4ExpTensorUnits ? all.subtracting(.attention) : .all
++    }
++
+     /// Thread-safe holder for the active prompt-kernel mask.
+     private final class Box: @unchecked Sendable {
+         private let lock = NSLock()
+@@ -46,13 +53,20 @@ public struct Qwen4PromptKernels: OptionSet, Sendable, Hashable {
+     }
+ 
+     private static let active = Box()
++    @TaskLocal private static var taskOverride: Qwen4PromptKernels?
+ 
+     /// Prompt kernels currently enabled at run time.
+     public static var enabled: Qwen4PromptKernels {
+-        get { active.get() }
++        get { taskOverride ?? active.get() }
+         set { active.set(newValue) }
+     }
+ 
++    /// Runs `body` with a task-local prompt-kernel mask so parallel test suites do not race on
++    /// the process-global ``enabled`` switch.
++    static func withEnabled<T>(_ mask: Qwen4PromptKernels, body: () throws -> T) rethrows -> T {
++        try $taskOverride.withValue(mask, operation: body)
++    }
++
+     /// Human-readable names of the enabled kernels, in canonical order.
+     public var names: [String] {
+         var result: [String] = []
+diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
+new file mode 100644
+index 0000000..90e8181
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
+@@ -0,0 +1,241 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import Testing
++
++@testable import MLXLMCommon
++
++/// Times each part of a Qwen4 prompt step's attention at the model's shapes: the portable
++/// kernels, the `simdgroup_matrix` kernels and MLX's own path. It runs only with
++/// `QWEN4_ATTENTION_BENCHMARK=1` and prints milliseconds per call. Random picks spread over the
++/// whole cache, so the block attention then takes more than twice as long as with the clustered
++/// picks of a real prompt. "Shared picks" shows the other end, where every query reads the same
++/// keys.
++@Suite(.serialized) struct Qwen4ExpPromptAttentionBenchmarkTests {
++
++    /// The milliseconds per call of `body`, after warm-up runs, with one sync per call.
++    private func milliseconds(_ runs: Int = 20, _ body: () -> [MLXArray]) -> Double {
++        for _ in 0 ..< 3 { eval(body()) }
++        let start = Date()
++        for _ in 0 ..< runs { eval(body()) }
++        return Date().timeIntervalSince(start) * 1000 / Double(runs)
++    }
++
++    /// Prints the time of each part at 512 and 2,048 rows, with 0 and 20,000 tokens cached.
++    @Test func attentionParts() {
++        guard ProcessInfo.processInfo.environment["QWEN4_ATTENTION_BENCHMARK"] == "1" else {
++            return
++        }
++        let heads = 16
++        let kvHeads = 2
++        let dims = 256
++        let rotaryDims = 64
++        let indexHeads = 4
++        let indexDims = 128
++        let ratio = 4
++        let picks = 512
++        let scale = pow(Float(dims), -0.5)
++        let saved = Qwen4PromptKernels.enabled
++        defer { Qwen4PromptKernels.enabled = saved }
++        Qwen4PromptKernels.enabled = .all
++        print("gpu \(GPU.deviceInfo().architecture) backend simdgroup")
++        for rows in [512, 2048] {
++            for cached in [0, 20000] {
++                MLXRandom.seed(7)
++                let kvLength = cached + rows
++                let blockCount = kvLength / ratio
++                var line = "rows \(rows) cached \(cached):"
++
++                let qGate = (MLXRandom.normal([1, rows, heads * dims * 2]) * 0.5).asType(.bfloat16)
++                let kRaw = (MLXRandom.normal([1, rows, kvHeads * dims]) * 0.5).asType(.bfloat16)
++                let weight = (MLXRandom.uniform(low: 0.5, high: 1.5, [dims])).asType(.bfloat16)
++                eval(qGate, kRaw, weight)
++                let prepKernel = milliseconds {
++                    let q = qwen4ExpPromptAttentionPrepQ(
++                        qGate, normWeight: weight, eps: 1e-6, heads: heads, headDim: dims,
++                        rotaryDim: rotaryDims, ropeBase: 1e7, offset: cached)
++                    let k = qwen4ExpPromptAttentionPrepK(
++                        kRaw, normWeight: weight, eps: 1e-6, heads: kvHeads, headDim: dims,
++                        rotaryDim: rotaryDims, ropeBase: 1e7, offset: cached)
++                    return [q.queries, q.gate, k]
++                }
++                let prepMLX = milliseconds {
++                    let split = qGate.reshaped(1, rows, heads, -1).split(parts: 2, axis: -1)
++                    let gate = split[1].reshaped(1, rows, -1)
++                    var q = MLXFast.rmsNorm(split[0], weight: weight, eps: 1e-6)
++                        .transposed(0, 2, 1, 3)
++                    var k = MLXFast.rmsNorm(
++                        kRaw.reshaped(1, rows, kvHeads, -1), weight: weight, eps: 1e-6
++                    ).transposed(0, 2, 1, 3)
++                    q = MLXFast.RoPE(
++                        q, dimensions: rotaryDims, traditional: false, base: 1e7, scale: 1,
++                        offset: cached)
++                    k = MLXFast.RoPE(
++                        k, dimensions: rotaryDims, traditional: false, base: 1e7, scale: 1,
++                        offset: cached)
++                    return [q, k, gate]
++                }
++                let prepMatching = milliseconds {
++                    let prepared = qwen4ExpAttentionPrep(
++                        queries: qGate, keys: kRaw, queryWeight: weight, keyWeight: weight,
++                        eps: (1e-6, 1e-6), heads: heads, kvHeads: kvHeads,
++                        rotaryDimensions: rotaryDims, base: 1e7, offset: cached)
++                    return [prepared.queries, prepared.keys]
++                }
++                line += String(
++                    format: " prep portable %.3f mlx-matching %.3f mlx %.3f;",
++                    prepKernel, prepMatching, prepMLX)
++
++                let indexQueries = (MLXRandom.normal([indexHeads, rows, indexDims]) * 0.5).asType(
++                    .bfloat16)
++                let pooled = (MLXRandom.normal([blockCount, indexDims]) * 0.5).asType(.bfloat16)
++                eval(indexQueries, pooled)
++                let topCount = Swift.min(picks, blockCount)
++                let portableIndex = milliseconds {
++                    let (scores, top) = qwen4ExpPromptIndexerTopK(
++                        queries: indexQueries, pooled: pooled, offset: cached, compressRatio: ratio,
++                        topK: picks)
++                    return [scores, top]
++                }
++                let sgScores = milliseconds {
++                    [qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)]
++                }
++                let scores = qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)
++                eval(scores)
++                let sgTop = milliseconds {
++                    [qwen4ExpSimdgroupBlockTopK(scores, picks: topCount, first: cached, ratio: ratio)]
++                }
++                let mlxIndex = milliseconds {
++                    let dot = matmul(
++                        indexQueries.asType(.float32),
++                        expandedDimensions(pooled.asType(.float32), axis: 0).swappedAxes(-1, -2))
++                    var s = maximum(dot, 0).sum(axis: 0) / Float(indexDims).squareRoot()
++                    let positions = MLXArray(Int32(cached)) + MLXArray.arange(0, rows, dtype: .int32)
++                    let complete = floorDivide(positions + 1, ratio)
++                    let visible =
++                        MLXArray.arange(0, blockCount, dtype: .int32)
++                        .< expandedDimensions(complete, axis: 1)
++                    s = MLX.where(visible, s, MLXArray(-Float.infinity))
++                    return [argPartition(-s, kth: topCount - 1, axis: -1)[0..., ..<topCount]]
++                }
++                line += String(
++                    format: " index portable %.3f simdgroup scores %.3f simdgroup top-k %.3f mlx %.3f;",
++                    portableIndex, sgScores, sgTop, mlxIndex)
++
++                let queries = (MLXRandom.normal([1, heads, rows, dims]) * 0.4).asType(.bfloat16)
++                let keys = (MLXRandom.normal([1, kvHeads, kvLength, dims]) * 0.4).asType(.bfloat16)
++                let values = (MLXRandom.normal([1, kvHeads, kvLength, dims]) * 0.4).asType(
++                    .bfloat16)
++                let blocks = qwen4ExpSimdgroupBlockTopK(
++                    scores, picks: topCount, first: cached, ratio: ratio)
++                let (_, portableBlocks) = qwen4ExpPromptIndexerTopK(
++                    queries: indexQueries, pooled: pooled, offset: cached, compressRatio: ratio,
++                    topK: picks)
++                eval(queries, keys, values, blocks, portableBlocks)
++
++                func expandBlocksToIndices(_ pickedBlocks: MLXArray) -> MLXArray {
++                    let positions = MLXArray(Int32(cached)) + MLXArray.arange(0, rows, dtype: .int32)
++                    let complete = floorDivide(positions + 1, ratio)
++                    let blockGrid = concatenated(
++                        [pickedBlocks.asType(.int32), expandedDimensions(complete, axis: 1)],
++                        axis: -1)
++                    let tokens =
++                        (expandedDimensions(blockGrid, axis: -1) * Int32(ratio)
++                            + MLXArray.arange(0, ratio, dtype: .int32))
++                        .reshaped(rows, -1)
++                    let queryCols = expandedDimensions(
++                        MLXArray.arange(kvLength - rows, kvLength, dtype: .int32), axis: 1)
++                    let valid =
++                        (tokens .>= 0) .&& (tokens .< Int32(kvLength)) .&& (tokens .<= queryCols)
++                    return MLX.where(valid, tokens, Int32(-1))
++                }
++
++                let sgAttention = milliseconds {
++                    [qwen4ExpSimdgroupBlockAttention(
++                        queries: queries, keys: keys, values: values, blocks: blocks, first: cached,
++                        scale: scale)]
++                }
++                let portableAttention = milliseconds {
++                    [qwen4ExpBlockSparseAttention(
++                        queries: queries[0], keys: keys[0], values: values[0], kvLength: kvLength,
++                        topBlocks: portableBlocks, offset: cached, compressRatio: ratio,
++                        scale: scale)]
++                }
++                let mlxSparseIndices = expandBlocksToIndices(portableBlocks)
++                eval(mlxSparseIndices)
++                let mlxSparseAttention = milliseconds {
++                    [Qwen4ExpSparseAttention.attention(
++                        queries: queries[0], keys: keys[0], values: values[0],
++                        indices: mlxSparseIndices, scale: scale)]
++                }
++                let mlxExpandTime = milliseconds { [expandBlocksToIndices(portableBlocks)] }
++                let dense = milliseconds {
++                    [MLXFast.scaledDotProductAttention(
++                        queries: queries, keys: keys, values: values, scale: scale, mask: .causal)]
++                }
++                // Picks shared by every query: the time when neighbouring queries read the same keys.
++                // A broadcast has a zero row stride, which the kernel does not read, so copy it.
++                let sharedBlocks = broadcast(blocks[0 ..< 1], to: blocks.shape) + MLXArray(Int32(0))
++                let sharedPortableBlocks =
++                    broadcast(portableBlocks[0 ..< 1], to: portableBlocks.shape) + MLXArray(Int32(0))
++                let sharedMlxIndices = expandBlocksToIndices(sharedPortableBlocks)
++                eval(sharedBlocks, sharedPortableBlocks, sharedMlxIndices)
++                let sharedAttention = milliseconds {
++                    [qwen4ExpSimdgroupBlockAttention(
++                        queries: queries, keys: keys, values: values, blocks: sharedBlocks,
++                        first: cached, scale: scale)]
++                }
++                let sharedPortableAttention = milliseconds {
++                    [qwen4ExpBlockSparseAttention(
++                        queries: queries[0], keys: keys[0], values: values[0], kvLength: kvLength,
++                        topBlocks: sharedPortableBlocks, offset: cached, compressRatio: ratio,
++                        scale: scale)]
++                }
++                let sharedMlxSparseAttention = milliseconds {
++                    [Qwen4ExpSparseAttention.attention(
++                        queries: queries[0], keys: keys[0], values: values[0],
++                        indices: sharedMlxIndices, scale: scale)]
++                }
++                line += String(
++                    format: " attention simdgroup %.3f shared %.3f portable %.3f (shared %.3f) mlxSparse %.3f (shared %.3f, expand %.3f) dense %.3f",
++                    sgAttention, sharedAttention, portableAttention, sharedPortableAttention,
++                    mlxSparseAttention, sharedMlxSparseAttention, mlxExpandTime, dense)
++                // Real picks lie between the random and the shared ones: block scores shared by all
++                // queries plus noise of their own give neighbours that share most picks. Noise 0.1
++                // and 0.3 give pairs of neighbours whose union is 1.10 and 1.28 times one query's
++                // picks, which covers the 1.11 to 1.39 of a real prompt.
++                for noise: Float in [0.1, 0.3] {
++                    let base = MLXRandom.normal([1, blockCount])
++                    let clusteredScores = base + noise * MLXRandom.normal([rows, blockCount])
++                    let clustered = qwen4ExpSimdgroupBlockTopK(
++                        clusteredScores, picks: topCount, first: cached, ratio: ratio)
++                    let clusteredPortable = MLX.where(
++                        clustered .< Int32(blockCount), clustered, Int32(-1))
++                    let clusteredMlxIndices = expandBlocksToIndices(clusteredPortable)
++                    eval(clustered, clusteredPortable, clusteredMlxIndices)
++                    let timeSg = milliseconds {
++                        [qwen4ExpSimdgroupBlockAttention(
++                            queries: queries, keys: keys, values: values, blocks: clustered,
++                            first: cached, scale: scale)]
++                    }
++                    let timePortable = milliseconds {
++                        [qwen4ExpBlockSparseAttention(
++                            queries: queries[0], keys: keys[0], values: values[0],
++                            kvLength: kvLength, topBlocks: clusteredPortable, offset: cached,
++                            compressRatio: ratio, scale: scale)]
++                    }
++                    let timeMlxSparse = milliseconds {
++                        [Qwen4ExpSparseAttention.attention(
++                            queries: queries[0], keys: keys[0], values: values[0],
++                            indices: clusteredMlxIndices, scale: scale)]
++                    }
++                    line += String(
++                        format: "; clustered(%.1f) simdgroup %.3f portable %.3f mlxSparse %.3f",
++                        noise, timeSg, timePortable, timeMlxSparse)
++                }
++                print(line)
++            }
++        }
++    }
++}
+diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionSimdgroupTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionSimdgroupTests.swift
+new file mode 100644
+index 0000000..1b199cc
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ExpPromptAttentionSimdgroupTests.swift
+@@ -0,0 +1,412 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++
++/// Small-shape and end-to-end checks of the MIT `simdgroup_matrix` prompt attention kernels,
++/// atomic-free 4-bit radix top-k, and MLX-matching attention prep against MLX references.
++/// Runs on every Apple Silicon GPU (M1 to M4 and M5+).
++@Suite(.serialized) struct Qwen4ExpPromptAttentionSimdgroupTests {
++
++    /// The block scores equal the float32 sum over heads of relu(q.k) / sqrt(D).
++    @Test func blockScoresMatchFloat32Reference() {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        MLXRandom.seed(83)
++        let heads = 4
++        let rows = 37
++        let blocks = 70
++        let dims = 128
++        let queries = (MLXRandom.normal([heads, rows, dims]) * 0.5).asType(.bfloat16)
++        let keys = (MLXRandom.normal([blocks, dims]) * 0.5).asType(.bfloat16)
++        let actual = qwen4ExpSimdgroupBlockScores(queries: queries, keys: keys)
++        let dot = matmul(
++            queries.asType(.float32),
++            expandedDimensions(keys.asType(.float32), axis: 0).swappedAxes(-1, -2))
++        let expected = maximum(dot, 0).sum(axis: 0) / Float(dims).squareRoot()
++        #expect(actual.shape == [rows, blocks])
++        #expect(allClose(actual, expected, rtol: 1e-4, atol: 1e-4).item(Bool.self))
++    }
++
++    /// Each row picks its highest-scoring visible blocks in ascending order across 256-thread and
++    /// 512-thread configurations, plus exact score ties and the max-block boundary check.
++    @Test func blockTopKPicksTheHighestVisibleBlocksInOrder() {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        MLXRandom.seed(89)
++        let rows = 24
++        let blocks = 40
++        let picks = 6
++        let first = 7
++        let ratio = 4
++        let scores = MLXRandom.uniform(low: 0.01, high: 1.0, [rows, blocks])
++        let actual = qwen4ExpSimdgroupBlockTopK(scores, picks: picks, first: first, ratio: ratio)
++        eval(actual)
++        let host = scores.asArray(Float.self)
++        let got = actual.asArray(Int32.self)
++        for row in 0 ..< rows {
++            let visible = min((first + row + 1) / ratio, blocks)
++            let line = Array(got[(row * picks) ..< ((row + 1) * picks)]).map(Int.init)
++            if visible <= picks {
++                #expect(Array(line.prefix(visible)) == Array(0 ..< visible))
++            } else {
++                let best = (0 ..< visible).sorted {
++                    host[row * blocks + $0] > host[row * blocks + $1]
++                }
++                #expect(line == Array(best.prefix(picks)).sorted())
++            }
++        }
++
++        // Exact ties keep the highest indices among equal scores, in ascending order.
++        let tied = MLXArray.ones([4, 30], dtype: .float32)
++        let tiedPicked = qwen4ExpSimdgroupBlockTopK(tied, picks: 5, first: 100, ratio: 4)
++        let tiedGot = tiedPicked.asArray(Int32.self)
++        for row in 0 ..< 4 {
++            let visible = min((100 + row + 1) / 4, 30)
++            let expected = Array((visible - 5) ..< visible).map(Int32.init)
++            #expect(Array(tiedGot[(row * 5) ..< ((row + 1) * 5)]) == expected)
++        }
++
++        // Exact early-exit boundary: 6 scores sit in a strictly higher top nibble than the rest,
++        // so pass 0 fills the boundary nibble with `need == count` and breaks early.
++        var splitValues = [Float](repeating: 0.125, count: 40)
++        let highIndices = [3, 11, 14, 22, 31, 38]
++        for index in highIndices { splitValues[index] = 1024.0 + Float(index) }
++        let splitScores = MLXArray(splitValues).reshaped(1, 40)
++        let splitPicked = qwen4ExpSimdgroupBlockTopK(splitScores, picks: 6, first: 160, ratio: 4)
++        #expect(splitPicked.asArray(Int32.self).map(Int.init) == highIndices)
++
++        // Clustered boundary: 3 strictly higher scores plus 6 equal scores at the K-th value
++        // force the tie-breaking pass to keep the 3 highest indices of the tied cluster.
++        var clusterValues = [Float](repeating: 0.05, count: 40)
++        for index in [2, 19, 35] { clusterValues[index] = 8.0 }
++        for index in [4, 9, 15, 21, 28, 33] { clusterValues[index] = 2.0 }
++        let clusterScores = MLXArray(clusterValues).reshaped(1, 40)
++        let clusterPicked = qwen4ExpSimdgroupBlockTopK(
++            clusterScores, picks: 6, first: 160, ratio: 4)
++        #expect(clusterPicked.asArray(Int32.self).map(Int.init) == [2, 19, 21, 28, 33, 35])
++
++        // Cover the 512-thread (> 4,096 blocks) path and verify the safe block-count cap.
++        #expect(qwen4ExpSupportsSimdgroupBlockTopK(blockCount: 8192))
++        #expect(!qwen4ExpSupportsSimdgroupBlockTopK(blockCount: 8193))
++        let largeBlocks = 5500
++        let largePicks = 16
++        let largeScores = MLXRandom.uniform(low: 0.01, high: 1.0, [2, largeBlocks])
++        let largeActual = qwen4ExpSimdgroupBlockTopK(
++            largeScores, picks: largePicks, first: largeBlocks * 4, ratio: 4)
++        eval(largeActual)
++        let largeHost = largeScores.asArray(Float.self)
++        let largeGot = largeActual.asArray(Int32.self)
++        for row in 0 ..< 2 {
++            let line = Array(largeGot[(row * largePicks) ..< ((row + 1) * largePicks)]).map(
++                Int.init)
++            let best = (0 ..< largeBlocks).sorted {
++                largeHost[row * largeBlocks + $0] > largeHost[row * largeBlocks + $1]
++            }
++            #expect(line == Array(best.prefix(largePicks)).sorted())
++        }
++    }
++
++    /// The fused norms and rotary match MLX's `rmsNorm` and `RoPE` (bit for bit on M5 and newer,
++    /// and bit for bit on all norm dimensions on M1 to M4).
++    @Test func attentionPrepMatchesMLX() {
++        guard runsDecodeKernels(.bfloat16) else { return }
++        MLXRandom.seed(101)
++        let heads = 4
++        let kvHeads = 2
++        let dims = 256
++        let rotaryDims = 64
++        let rows = 40
++        let offset = 1234
++        let qGate = (MLXRandom.normal([1, rows, heads * dims * 2]) * 2).asType(.bfloat16)
++        let kRaw = (MLXRandom.normal([1, rows, kvHeads * dims]) * 2).asType(.bfloat16)
++        let qWeight = MLXRandom.uniform(low: 0.5, high: 1.5, [dims]).asType(.bfloat16)
++        let kWeight = MLXRandom.uniform(low: 0.5, high: 1.5, [dims]).asType(.bfloat16)
++        let prepared = qwen4ExpAttentionPrep(
++            queries: qGate, keys: kRaw, queryWeight: qWeight, keyWeight: kWeight,
++            eps: (1e-6, 1e-5), heads: heads, kvHeads: kvHeads, rotaryDimensions: rotaryDims,
++            base: 1e7, offset: offset)
++        let q = qGate.reshaped(1, rows, heads, -1)[.ellipsis, ..<dims]
++        let queries = MLXFast.RoPE(
++            MLXFast.rmsNorm(q, weight: qWeight, eps: 1e-6).transposed(0, 2, 1, 3),
++            dimensions: rotaryDims, traditional: false, base: 1e7, scale: 1, offset: offset)
++        let keys = MLXFast.RoPE(
++            MLXFast.rmsNorm(kRaw.reshaped(1, rows, kvHeads, -1), weight: kWeight, eps: 1e-5)
++                .transposed(0, 2, 1, 3),
++            dimensions: rotaryDims, traditional: false, base: 1e7, scale: 1, offset: offset)
++        #expect(prepared.queries.shape == [1, heads, rows, dims])
++        if qwen4ExpTensorUnits {
++            #expect(arrayEqual(prepared.queries, queries).item(Bool.self))
++            #expect(arrayEqual(prepared.keys, keys).item(Bool.self))
++        } else {
++            // The norm half still matches MLX bit for bit; on Apple7/M1, Xcode compiles MLX's
++            // prebuilt rope.metal with fast-math while JIT kernels use safe math, which can differ
++            // by 1 ULP in a few high-frequency rotary pairs.
++            #expect(
++                arrayEqual(
++                    prepared.queries[.ellipsis, rotaryDims...], queries[.ellipsis, rotaryDims...]
++                ).item(Bool.self))
++            #expect(
++                arrayEqual(
++                    prepared.keys[.ellipsis, rotaryDims...], keys[.ellipsis, rotaryDims...]
++                ).item(Bool.self))
++            #expect(allClose(prepared.queries, queries, rtol: 1e-2, atol: 1e-2).item(Bool.self))
++            #expect(allClose(prepared.keys, keys, rtol: 1e-2, atol: 1e-2).item(Bool.self))
++        }
++    }
++
++    /// The `simdgroup_matrix` block attention matches the gathered reference across GQA = 8
++    /// (one head tile), GQA = 12 (non-multiple of 8), GQA = 16 (two tiles), and an odd row count.
++    @Test(arguments: [(16, 14), (16, 15), (24, 14), (32, 14)])
++    func blockAttentionMatchesGatheredReference(heads: Int, rows: Int) {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        MLXRandom.seed(97)
++        let kvHeads = 2
++        let dims = 256
++        let ratio = 4
++        let picks = 3
++        let first = 21
++        let kvLength = first + rows
++        let capacity = 64
++        let scale = pow(Float(dims), -0.5)
++        let queries = (MLXRandom.normal([1, heads, rows, dims]) * 0.4).asType(.bfloat16)
++        let keysLive = (MLXRandom.normal([kvHeads, kvLength, dims]) * 0.4).asType(.bfloat16)
++        let valuesLive = (MLXRandom.normal([kvHeads, kvLength, dims]) * 0.4).asType(.bfloat16)
++        let pad = MLXArray.zeros([kvHeads, capacity - kvLength, dims], dtype: .bfloat16)
++        let keys = expandedDimensions(concatenated([keysLive, pad], axis: 1), axis: 0)
++        let values = expandedDimensions(concatenated([valuesLive, pad], axis: 1), axis: 0)
++
++        var blockHost = [Int32]()
++        var tokenHost = [Int32]()
++        for row in 0 ..< rows {
++            let position = first + row
++            let complete = (position + 1) / ratio
++            var chosen: [Int]
++            if complete <= picks {
++                chosen = Array(0 ..< complete)
++                blockHost +=
++                    chosen.map(Int32.init)
++                    + Array(repeating: Int32(complete), count: picks - complete)
++            } else {
++                chosen = Array(Set((0 ..< picks).map { (row * 5 + $0 * 3) % complete }))
++                var next = 0
++                while chosen.count < picks {
++                    if !chosen.contains(next) { chosen.append(next) }
++                    next += 1
++                }
++                chosen.sort()
++                blockHost += chosen.map(Int32.init)
++            }
++            for slot in 0 ..< picks {
++                for offset in 0 ..< ratio {
++                    tokenHost.append(
++                        slot < chosen.count ? Int32(chosen[slot] * ratio + offset) : -1)
++                }
++            }
++            for offset in 0 ..< ratio {
++                let token = complete * ratio + offset
++                tokenHost.append(token <= position ? Int32(token) : -1)
++            }
++        }
++        let blocks = MLXArray(blockHost).reshaped(rows, picks)
++        let tokens = MLXArray(tokenHost).reshaped(rows, (picks + 1) * ratio)
++
++        let actual = qwen4ExpSimdgroupBlockAttention(
++            queries: queries, keys: keys, values: values, blocks: blocks, first: first,
++            scale: scale)
++        let reference = Qwen4ExpSparseAttention.attention(
++            queries: queries[0], keys: keysLive, values: valuesLive, indices: tokens, scale: scale)
++        #expect(actual.shape == [1, rows, heads, dims])
++        #expect(
++            allClose(actual[0].transposed(1, 0, 2), reference, rtol: 2e-2, atol: 2e-2).item(
++                Bool.self))
++    }
++
++    /// End-to-end check on a two-layer Qwen4Exp model (`linear_attention` + `full_attention`)
++    /// with Qwen4's attention head dimensions (`head_dim = 256`, `heads = 16`, `kv_heads = 2`,
++    /// `indexer_head_dim = 128`, `indexer_compress_ratio = 4`): running with `.attention` enabled
++    /// matches the plain MLX path across two prompt chunks that exceed the sparse token budget.
++    @Test func qwen4AttentionLayerMatchesMLXPathEndToEnd() throws {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++
++        var root =
++            try JSONSerialization.jsonObject(with: Data(Qwen4ExpReferenceValues.configuration.utf8))
++            as! [String: Any]
++        var text = root["text_config"] as! [String: Any]
++        text["num_hidden_layers"] = 2
++        text["full_attention_interval"] = 2
++        text["ple_layer_ids"] = []
++        text["hidden_size"] = 256
++        text["num_attention_heads"] = 16
++        text["num_key_value_heads"] = 2
++        text["head_dim"] = 256
++        text["indexer_n_heads"] = 4
++        text["indexer_head_dim"] = 128
++        text["indexer_budget"] = 16
++        text["indexer_compress_ratio"] = 4
++        root["text_config"] = text
++        let data = try JSONSerialization.data(withJSONObject: root)
++        let config = try JSONDecoder.json5().decode(Qwen4ExpConfiguration.self, from: data)
++        try config.validateModelConfiguration()
++
++        let model = Qwen4ExpModel(config)
++        var weights = [String: MLXArray]()
++        let sortedParameters = model.parameters().flattened().sorted { $0.0 < $1.0 }
++        for (index, (name, parameter)) in sortedParameters.enumerated() {
++            let positions = MLXArray(Int32(0) ..< Int32(parameter.size))
++            var values = ((positions * 7 + Int32(index * 13)) % 97 - 48).asType(.float32) / 512
++            if parameter.ndim == 1 && name.hasSuffix(".weight") {
++                values = values + 1
++            }
++            weights[name] = values.asType(.bfloat16).reshaped(parameter.shape)
++        }
++        try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
++        eval(model)
++
++        let vocab = Int32(config.text.vocabularySize)
++        let chunk1 = ((MLXArray(Int32(0) ..< Int32(32)) * 37 + 11) % vocab).reshaped(1, 32)
++        let chunk2 = ((MLXArray(Int32(32) ..< Int32(64)) * 37 + 11) % vocab).reshaped(1, 32)
++        eval(chunk1, chunk2)
++
++        func runPrompt(kernels: Qwen4PromptKernels) throws -> MLXArray {
++            try Qwen4PromptKernels.withEnabled(kernels) {
++                let cache = try model.newCache(parameters: nil)
++                let out1 = model(chunk1, cache: cache)
++                let out2 = model(chunk2, cache: cache)
++                eval(out1, out2)
++                return out2
++            }
++        }
++
++        let withAttention = try runPrompt(kernels: [.attention])
++        let withoutAttention = try runPrompt(kernels: [])
++        let diff = abs(withAttention.asType(.float32) - withoutAttention.asType(.float32))
++        #expect(diff.mean().item(Float.self) < 5e-3)
++        #expect(diff.max().item(Float.self) < 1.5e-1)
++
++        // The repeating test weights give exact ties and near-ties between top tokens, and the
++        // kernels round differently from MLX, so the argmax may flip between two such tokens.
++        // Each path's top token must lie within one bfloat16 step (1/128 for logits from 1 to 2)
++        // of the other path's best logit.
++        func largestLoss(of picked: MLXArray, in logits: MLXArray) -> Float {
++            let values = logits.asType(.float32)
++            let kept = takeAlong(values, argMax(picked, axis: -1, keepDims: true), axis: -1)
++            return (values.max(axis: -1, keepDims: true) - kept).max().item(Float.self)
++        }
++        #expect(largestLoss(of: withAttention, in: withoutAttention) <= 1 / 128)
++        #expect(largestLoss(of: withoutAttention, in: withAttention) <= 1 / 128)
++    }
++
++    /// Verifies `simdgroup_matrix` fused routed experts (4-bit and 8-bit gate+up+SiLU and down)
++    /// against MLX references and checks the M1 to M4 route-density gate.
++    @Test func simdgroupExpertsMatchMLX() {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        MLXRandom.seed(127)
++
++        for bits in [4, 8] {
++            let experts = 8
++            let topK = 2
++            let tokens = 300  // 600 routes / 8 experts = 75 routes per expert (>= 64 gate)
++            let k = 128
++            let hidden = 128
++            let x = (MLXRandom.normal([tokens, k]) * 0.3).asType(.bfloat16)
++            let indices = MLXRandom.randInt(low: 0, high: experts, [tokens, topK]).asType(.uint32)
++            let sw = SwitchGLU(inputDims: k, hiddenDims: hidden, numExperts: experts)
++            try! sw.update(
++                parameters: ModuleParameters.unflattened([
++                    "gate_proj.weight": (MLXRandom.normal([experts, hidden, k]) * 0.1).asType(.bfloat16),
++                    "up_proj.weight": (MLXRandom.normal([experts, hidden, k]) * 0.1).asType(.bfloat16),
++                    "down_proj.weight": (MLXRandom.normal([experts, k, hidden]) * 0.1).asType(.bfloat16),
++                ]), verify: [.all])
++            let gateQ = QuantizedSwitchLinear(sw.gateProj, groupSize: 64, bits: bits, mode: .affine)
++            let upQ = QuantizedSwitchLinear(sw.upProj, groupSize: 64, bits: bits, mode: .affine)
++            let downQ = QuantizedSwitchLinear(sw.downProj, groupSize: 64, bits: bits, mode: .affine)
++            eval(x, indices, gateQ, upQ, downQ)
++
++            if !qwen4ExpTensorUnits {
++                #expect(
++                    !qwen4ExpSupportsGatherGateUp(x, routes: experts * 32, gate: gateQ, up: upQ))
++            }
++            #expect(
++                qwen4ExpSupportsGatherGateUp(x, routes: indices.size, gate: gateQ, up: upQ))
++
++            let routes = qwen4ExpRouteSort(indices, experts: experts)
++            let actualAct = qwen4ExpGatherGateUp(
++                x, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
++                gate: gateQ, up: upQ)
++            let xSorted = x.take(routes.rowMap, axis: 0).expandedDimensions(axis: 1)
++            let gRef = gateQ(xSorted, routes.sorted, sortedIndices: true)
++            let uRef = upQ(xSorted, routes.sorted, sortedIndices: true)
++            let expectedAct = silu(gRef) * uRef
++            #expect(allClose(actualAct, expectedAct, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++
++            #expect(qwen4ExpSupportsGatherDown(actualAct, down: downQ))
++            let actualDown = qwen4ExpGatherDown(actualAct, offsets: routes.offsets, down: downQ)
++            let expectedDown = downQ(actualAct, routes.sorted, sortedIndices: true)
++            #expect(allClose(actualDown, expectedDown, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++        }
++    }
++
++    /// Times Qwen4 M1-M4 `simdgroup_matrix` fused routed experts against MLX `SwitchGLU` when
++    /// `QWEN4_M1_BENCHMARK=1`.
++    @Test func simdgroupExpertsBenchmark() {
++        guard ProcessInfo.processInfo.environment["QWEN4_M1_BENCHMARK"] == "1" else { return }
++        func ms(_ runs: Int = 5, _ body: () -> [MLXArray]) -> Double {
++            for _ in 0 ..< 2 { eval(body()) }
++            let start = Date()
++            for _ in 0 ..< runs { eval(body()) }
++            return Date().timeIntervalSince(start) * 1000 / Double(runs)
++        }
++        MLXRandom.seed(131)
++        let d = 2048
++        let experts = 128
++        let topK = 8
++        let hidden = 1024
++        let sw = SwitchGLU(inputDims: d, hiddenDims: hidden, numExperts: experts)
++        try! sw.update(
++            parameters: ModuleParameters.unflattened([
++                "gate_proj.weight": (MLXRandom.normal([experts, hidden, d]) * 0.05).asType(.bfloat16),
++                "up_proj.weight": (MLXRandom.normal([experts, hidden, d]) * 0.05).asType(.bfloat16),
++                "down_proj.weight": (MLXRandom.normal([experts, d, hidden]) * 0.05).asType(.bfloat16),
++            ]), verify: [.all])
++        let gateQ = QuantizedSwitchLinear(sw.gateProj, groupSize: 64, bits: 4, mode: .affine)
++        let upQ = QuantizedSwitchLinear(sw.upProj, groupSize: 64, bits: 4, mode: .affine)
++        let downQ = QuantizedSwitchLinear(sw.downProj, groupSize: 64, bits: 4, mode: .affine)
++        eval(gateQ, upQ, downQ)
++
++        for rows in [512, 2048] {
++            let x = (MLXRandom.normal([rows, d]) * 0.3).asType(.bfloat16)
++            let indices = MLXRandom.randInt(low: 0, high: experts, [rows, topK]).asType(.uint32)
++            let routes = qwen4ExpRouteSort(indices, experts: experts)
++            let xSorted = x.take(routes.rowMap, axis: 0).expandedDimensions(axis: 1)
++            let act = qwen4ExpGatherGateUp(
++                x, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
++                gate: gateQ, up: upQ)
++            eval(x, indices, routes.rowMap, routes.sorted, routes.offsets, xSorted, act)
++
++            let guSg = ms {
++                [qwen4ExpGatherGateUp(
++                    x, rowMap: routes.rowMap, indices: routes.sorted, offsets: routes.offsets,
++                    gate: gateQ, up: upQ)]
++            }
++            let guMlx = ms {
++                let g = gateQ(xSorted, routes.sorted, sortedIndices: true)
++                let u = upQ(xSorted, routes.sorted, sortedIndices: true)
++                return [silu(g) * u]
++            }
++            let dnSg = ms {
++                [qwen4ExpGatherDown(act, offsets: routes.offsets, down: downQ)]
++            }
++            let dnMlx = ms {
++                [downQ(act, routes.sorted, sortedIndices: true)]
++            }
++            print(
++                String(
++                    format: "PLAN1 rows %d: gateUp sg %.3f mlx %.3f; down sg %.3f mlx %.3f",
++                    rows, guSg, guMlx, dnSg, dnMlx))
++        }
++    }
++}

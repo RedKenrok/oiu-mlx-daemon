@@ -1,0 +1,172 @@
+diff --git a/Libraries/MLXLLM/Models/FalconH1.swift b/Libraries/MLXLLM/Models/FalconH1.swift
+index 16fafd8..cdc7a0d 100644
+--- a/Libraries/MLXLLM/Models/FalconH1.swift
++++ b/Libraries/MLXLLM/Models/FalconH1.swift
+@@ -438,7 +438,10 @@ class FalconH1Mixer: Module {
+                 let positions = (ends[0..., .newAxis] + MLXArray(0 ..< nKeep))[.ellipsis, .newAxis]
+                 cache[0] = contiguous(MLX.takeAlong(paddedInput, positions, axis: 1))
+             } else {
+-                cache[0] = contiguous(paddedInput[0..., (-nKeep)..., 0...])
++                // A slice of the last rows is already contiguous, so contiguous() would keep it as a view
++                // of the whole input. The cache would then hold the input alive. take() copies.
++                let t = Int32(paddedInput.dim(1))
++                cache[0] = paddedInput.take(MLXArray((t - Int32(nKeep)) ..< t), axis: 1)
+             }
+         }
+ 
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 16ee64e..5ba9269 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -528,7 +528,9 @@ final class Qwen35GatedDeltaNet: Module {
+             let positions = (ends[0..., .newAxis] + MLXArray(0 ..< nKeep))[.ellipsis, .newAxis]
+             state = takeAlong(convInput, positions, axis: 1)
+         } else {
+-            state = contiguous(convInput[0..., (-nKeep)..., 0...])
++            // A slice of the last rows is already contiguous, so contiguous() would keep it as a view
++            // of the whole prompt chunk. A cached state would then hold the chunk alive. take() copies.
++            state = convInput.take(MLXArray(Int32(convInput.dim(1) - nKeep) ..< Int32(convInput.dim(1))), axis: 1)
+         }
+         return (conv1d(convInput), state)
+     }
+diff --git a/Libraries/MLXLLM/Models/Qwen3Next.swift b/Libraries/MLXLLM/Models/Qwen3Next.swift
+index c033d77..fb2f8d8 100644
+--- a/Libraries/MLXLLM/Models/Qwen3Next.swift
++++ b/Libraries/MLXLLM/Models/Qwen3Next.swift
+@@ -372,7 +372,9 @@ public final class Qwen3NextGatedDeltaNet: Module {
+             let positions = (ends[0..., .newAxis] + MLXArray(0 ..< nKeep))[.ellipsis, .newAxis]
+             state = takeAlong(convInput, positions, axis: 1)
+         } else {
+-            state = contiguous(convInput[0..., (-nKeep)..., 0...])
++            // A slice of the last rows is already contiguous, so contiguous() would keep it as a view
++            // of the whole prompt chunk. A cached state would then hold the chunk alive. take() copies.
++            state = convInput.take(MLXArray(Int32(convInput.dim(1) - nKeep) ..< Int32(convInput.dim(1))), axis: 1)
+         }
+         return (conv1d(convInput), state)
+     }
+diff --git a/Libraries/MLXLMCommon/CopyRows.swift b/Libraries/MLXLMCommon/CopyRows.swift
+new file mode 100644
+index 0000000..4953368
+--- /dev/null
++++ b/Libraries/MLXLMCommon/CopyRows.swift
+@@ -0,0 +1,12 @@
++// Copyright © 2026 Apple Inc.
++
++import MLX
++
++/// Rows `range` of `x` along axis 1, in a buffer of their own.
++///
++/// A slice of whole rows of a row-major array is already contiguous, so `contiguous` returns it as
++/// a view. The view keeps all of `x` alive while it reports only its own size, so a cache that
++/// stores it holds the whole source, such as a prompt chunk. `take` always writes a new array.
++package func copyRows(_ x: MLXArray, _ range: Range<Int>) -> MLXArray {
++    x.take(MLXArray(Int32(range.lowerBound) ..< Int32(range.upperBound)), axis: 1)
++}
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index 1eacee6..812a9db 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -2236,7 +2236,7 @@ public final class RewindableConvolutionCache: MambaCache {
+ 
+         let retainedLength = min(timeline.dim(1), stateLength + rollbackCapacity)
+         self[0] = currentState
+-        self[1] = contiguous(timeline[0..., (timeline.dim(1) - retainedLength)..., 0...])
++        self[1] = copyRows(timeline, (timeline.dim(1) - retainedLength) ..< timeline.dim(1))
+         offset += input.dim(1)
+         advance(input.dim(1))
+     }
+@@ -2263,9 +2263,9 @@ public final class RewindableConvolutionCache: MambaCache {
+     public override func trim(_ n: Int) -> Int {
+         guard n > 0, canRewind(n), let history = self[1] else { return 0 }
+ 
+-        let retained = history[0..., ..<(history.dim(1) - n), 0...]
+-        self[0] = contiguous(retained[0..., (retained.dim(1) - stateLength)..., 0...])
+-        self[1] = contiguous(retained)
++        let kept = history.dim(1) - n
++        self[0] = copyRows(history, (kept - stateLength) ..< kept)
++        self[1] = copyRows(history, 0 ..< kept)
+         offset -= n
+         return n
+     }
+@@ -2413,7 +2413,7 @@ public final class ConvolutionStatesCache: ArraysCache, KVCacheRetainedArrays {
+         guard n > 0, n <= rewindable, let windows else { return 0 }
+         rewindable -= n
+         for (slot, window) in windows.enumerated() {
+-            self[slot] = contiguous(window[0..., rewindable ..< (rewindable + stateLength), 0...])
++            self[slot] = copyRows(window, rewindable ..< (rewindable + stateLength))
+         }
+         offset -= n
+         return n
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 28c4c9c..64e35fd 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -1029,8 +1029,7 @@ private final class Qwen4ExpRecurrentCheckpoint {
+ /// The last `n` steps of `x`; a right-padded row ends at its length.
+ private func keepLast(_ x: MLXArray, n: Int, lengths: MLXArray?) -> MLXArray {
+     guard let lengths else {
+-        // A copy: a slice would keep all of `x` alive in the cache.
+-        return contiguous(x[0..., (x.dim(1) - n)...])
++        return copyRows(x, (x.dim(1) - n) ..< x.dim(1))
+     }
+     var positions =
+         clip(lengths, min: 0, max: x.dim(1) - n)[0..., .newAxis]
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 2fe8d48..1a04056 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -817,8 +817,10 @@ public enum Qwen35Language {
+                         .ellipsis, .newAxis]
+                 newConvState = takeAlong(convInput, positions, axis: 1)
+             } else if convKernelSize > 1 {
+-                newConvState = contiguous(
+-                    convInput[0..., (-(convKernelSize - 1))..., 0...])
++                // A slice of the last rows is already contiguous, so contiguous() would keep it as a
++                // view of the whole prompt chunk. A cached state would then hold the chunk alive.
++                let end = Int32(convInput.dim(1))
++                newConvState = convInput.take(MLXArray((end - Int32(convKernelSize - 1)) ..< end), axis: 1)
+             } else {
+                 newConvState = MLXArray.zeros([B, 0, convDim], dtype: mixedQKV.dtype)
+             }
+diff --git a/Tests/MLXLMTests/CopyRowsTests.swift b/Tests/MLXLMTests/CopyRowsTests.swift
+new file mode 100644
+index 0000000..865cd2e
+--- /dev/null
++++ b/Tests/MLXLMTests/CopyRowsTests.swift
+@@ -0,0 +1,36 @@
++// Copyright © 2026 Apple Inc.
++
++import MLX
++import Testing
++
++@testable import MLXLMCommon
++
++/// Caches keep the last rows of large arrays, such as a prompt chunk. These tests check that
++/// `copyRows` gives those rows a buffer of their own, where `contiguous` keeps a view.
++@Suite struct CopyRowsTests {
++
++    /// The address range of the bytes of `x`.
++    private func bytes(of x: MLXArray) -> ClosedRange<UInt> {
++        let start = x.asData(access: .noCopy).data.withUnsafeBytes { UInt(bitPattern: $0.baseAddress) }
++        return start ... start + UInt(x.nbytes)
++    }
++
++    @Test func lastRowsGetABufferOfTheirOwn() {
++        // One sequence, as in a prompt step: its last rows lie next to each other in memory.
++        let chunk = MLXArray((0 ..< 64 * 8).map(Float.init), [1, 64, 8])
++        eval(chunk)
++        let view = contiguous(chunk[0..., 61..., 0...])
++        let copy = copyRows(chunk, 61 ..< 64)
++        eval(view, copy)
++        // The pitfall this helper exists for: the slice stays inside the chunk.
++        #expect(bytes(of: chunk).contains(bytes(of: view).lowerBound))
++        #expect(!bytes(of: chunk).contains(bytes(of: copy).lowerBound))
++        #expect(copy.shape == [1, 3, 8])
++        #expect(arrayEqual(copy, chunk[0..., 61..., 0...]).item(Bool.self))
++    }
++
++    @Test func positionsInTheMiddleOfATwoDimensionalArray() {
++        let x = MLXArray((0 ..< 40).map(Int32.init), [4, 10])
++        #expect(copyRows(x, 2 ..< 5).asArray(Int32.self) == [2, 3, 4, 12, 13, 14, 22, 23, 24, 32, 33, 34])
++    }
++}

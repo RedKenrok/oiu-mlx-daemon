@@ -1,0 +1,973 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 5ba9269..9aa4a3b 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -1282,6 +1282,25 @@ public class Qwen35TextModelInner: Module {
+ 
+         return carry
+     }
++
++    /// Prefill `ids` in chunks and collect the final-normed hidden row for every token so an MTP
++    /// drafter can follow chunked prompt prefill without running the prompt unchunked.
++    func prefillHiddenStates(
++        _ ids: MLXArray, cache: [KVCache], prefill: PrefillParameters
++    ) throws -> (lastHidden: MLXArray, allHidden: MLXArray) {
++        var pieces = [MLXArray]()
++        let total = ids.dim(1)
++        let processed = try prefill.forEachChunk(total: total) { range in
++            pieces.append(forward(ids[0..., range], cache: cache, applyFinalNorm: true))
++            asyncEval(cache, pieces)
++        }
++        if processed > 0 { eval(cache) }
++        let last = forward(ids[0..., processed...], cache: cache, applyFinalNorm: true)
++        pieces.append(last)
++        prefill.progress?(total, total)
++        let allHidden = pieces.count == 1 ? pieces[0] : concatenated(pieces, axis: 1)
++        return (last[0..., (-1)..., 0...], allHidden)
++    }
+ }
+ 
+ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+@@ -1336,6 +1355,39 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+         forward(input, cache: cache, state: state, lastTokenOnly: true)
+     }
+ 
++    /// With an MTP drafter, collect the final-normed hidden states across prompt chunks and project
++    /// only the last token to logits.
++    public func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        guard state?[mtpEmitFlagKey] == true else {
++            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
++        }
++        let tokens = input.text.tokens.ndim == 1 ? input.text.tokens[.newAxis] : input.text.tokens
++        guard !cache.isEmpty, tokens.dim(0) == 1, input.text.mask == nil else {
++            var prefill = prefill
++            prefill.chunking = .unchunked
++            return try prepareInChunks(input, cache: cache, state: state, prefill: prefill)
++        }
++        let (lastHidden, allHidden) = try model.prefillHiddenStates(
++            tokens, cache: cache, prefill: prefill)
++        let logits: MLXArray
++        if let lmHead {
++            logits = lmHead(lastHidden)
++        } else {
++            logits = model.embedTokens.asLinear(lastHidden)
++        }
++        var outState = state ?? LMOutput.State()
++        outState[mtpLastHiddenStatesKey] = allHidden
++        outState[mtpSharedKVStatesKey] = qwen35SharedKVState(
++            cache: cache, fullAttentionIndex: model.faIdx)
++        outState[mtpSharedKVOffsetsKey] = qwen35SharedKVOffsets(
++            cache: cache, fullAttentionIndex: model.faIdx)
++        outState[mtpSharedKVSourceIndicesKey] =
++            model.faIdx.map { ["full_attention": $0] } ?? [:]
++        return .logits(LMOutput(logits: logits, state: outState))
++    }
++
+     private func forward(
+         _ input: LMInput.Text, cache: [KVCache]?, state: LMOutput.State?, lastTokenOnly: Bool
+     ) -> LMOutput {
+@@ -1493,6 +1545,8 @@ extension Qwen35TextModel: SpeculativeCacheRewindModel {
+     public var maximumNativeTargetCacheRewind: Int { 1 }
+ }
+ 
++extension Qwen35TextModel: MTPChunkedPromptPrefillModel {}
++
+ // MARK: - Top-level Model
+ 
+ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyEmbeddingsProviding {
+@@ -1530,6 +1584,12 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider, InputOnlyE
+         languageModel.nextTokenLogits(input, cache: cache, state: state)
+     }
+ 
++    public func prepare(
++        _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
++    ) throws -> PrepareResult {
++        try languageModel.prepare(input, cache: cache, state: state, prefill: prefill)
++    }
++
+     public func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+         try languageModel.newCache(parameters: parameters)
+     }
+@@ -1575,6 +1635,8 @@ extension Qwen35Model: SpeculativeCacheRewindModel {
+     public var maximumNativeTargetCacheRewind: Int { 1 }
+ }
+ 
++extension Qwen35Model: MTPChunkedPromptPrefillModel {}
++
+ // MARK: - Chat conventions
+ 
+ // `Qwen35MoEModel` subclasses `Qwen35Model` and inherits both declarations.
+diff --git a/Libraries/MLXLLM/Models/Qwen35MTP.swift b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+index b676689..b5ded16 100644
+--- a/Libraries/MLXLLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXLLM/Models/Qwen35MTP.swift
+@@ -75,6 +75,8 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+     public let requiresSharedTargetKV = false
+     public let requiresPromptPrefill = true
+     private let checkpointPolicy: Qwen35CheckpointPolicy
++    private let mtpFile: String?
++    private let mtpQuantization: BaseConfiguration.Quantization?
+ 
+     @ModuleInfo(key: "mtp") var mtp: Qwen35MTPPredictor
+ 
+@@ -90,10 +92,15 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ 
+     private init(
+-        _ configuration: Qwen35TextConfiguration, checkpointPolicy: Qwen35CheckpointPolicy
++        _ configuration: Qwen35TextConfiguration,
++        checkpointPolicy: Qwen35CheckpointPolicy,
++        mtpFile: String? = nil,
++        mtpQuantization: BaseConfiguration.Quantization? = nil
+     ) {
+         self.configuration = configuration
+         self.checkpointPolicy = checkpointPolicy
++        self.mtpFile = mtpFile
++        self.mtpQuantization = mtpQuantization
+         _mtp.wrappedValue = Qwen35MTPPredictor(configuration)
+         super.init()
+     }
+@@ -153,24 +160,19 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+     ) {
+         let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-        let prompt = normalizedMTPTokenBatch(promptTokens)
+-        let bonus = normalizedMTPColumn(firstBonus)
+-        guard prompt.dim(-1) > 0 else { return }
+-
+-        let shifted = concatenated([prompt[0..., 1...], bonus], axis: 1)
+-        let hidden = targetHidden[0..., ..<shifted.dim(1), 0...]
+-        state.nextPosition = 0
+-        let mtpHidden = mtp(
+-            inputsEmbeds: inputEmbedding(shifted),
+-            hiddenStates: hidden,
+-            cache: state.cache,
+-            positionOffset: 0)
+-        state.nextPosition = shifted.dim(1)
+-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead, sampler: sampler)
+-        state.proposalAppended = 0
++        Qwen35MTPShared.prepareDrafterState(
++            hiddenSize: configuration.hiddenSize,
++            targetEmbedTokens: targetEmbedTokens,
++            inputEmbedding: inputEmbedding,
++            lmHead: lmHead,
++            promptTokens: promptTokens,
++            targetHidden: targetHidden,
++            firstBonus: firstBonus,
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
++            mtp(inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache, positionOffset: offset)
++        }
+     }
+ 
+     public func finalizeDrafterState(
+@@ -197,31 +199,22 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+         state: inout MTPDrafterState,
+         sampler: any LogitSampler
+     ) -> Bool {
+-        let suffix = normalizedMTPTokenBatch(suffixTokens)
+-        let suffixLength = suffix.dim(-1)
+-        guard suffixLength > 0,
+-            suffixTargetHidden.dim(1) >= suffixLength,
+-            targetBoundaryHidden.dim(1) == 1,
+-            state.proposalAppended == 0,
+-            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+-        else { return false }
+-
+         let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-        let tokens = concatenated(
+-            [suffix, normalizedMTPColumn(firstBonus)], axis: 1)
+-        let hiddens = concatenated(
+-            [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
+-        let mtpHidden = mtp(
+-            inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
+-            cache: state.cache, positionOffset: state.nextPosition)
+-        state.nextPosition += tokens.dim(1)
+-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead, sampler: sampler)
+-        state.proposalAppended = 0
+-        return state.cache.allSatisfy { $0.offset == state.nextPosition }
++        return Qwen35MTPShared.resumeDrafterState(
++            hiddenSize: configuration.hiddenSize,
++            targetEmbedTokens: targetEmbedTokens,
++            inputEmbedding: inputEmbedding,
++            lmHead: lmHead,
++            suffixTokens: suffixTokens,
++            suffixTargetHidden: suffixTargetHidden,
++            targetBoundaryHidden: targetBoundaryHidden,
++            firstBonus: firstBonus,
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
++            mtp(inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache, positionOffset: offset)
++        }
+     }
+ 
+     public func draftBlock(
+@@ -260,34 +253,19 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+     ) -> MLXArray {
+         let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-
+-        if let seed = state.seedToken {
+-            state.seedToken = nil
+-            state.seedHidden = nil
+-            state.proposalAppended = 0
+-            return seed
+-        }
+-
+-        state.proposalAppended = blockSize - 1
+-        let proposed = draftMTPTokenBlock(
++        return Qwen35MTPShared.draftBlock(
+             targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead,
+             inputEmbedding: inputEmbedding,
++            lmHead: lmHead,
+             lastToken: lastToken,
+             lastHidden: lastHidden,
+             queryOffset: queryOffset,
+             blockSize: blockSize,
+-            sampler: sampler,
+-            cache: state.cache
+-        ) { inputsEmbeds, hiddenStates, cache, positionOffset in
+-            mtp(
+-                inputsEmbeds: inputsEmbeds,
+-                hiddenStates: hiddenStates,
+-                cache: cache,
+-                positionOffset: positionOffset)
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
++            mtp(inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache, positionOffset: offset)
+         }
+-        state.nextPosition += state.proposalAppended
+-        return proposed
+     }
+ 
+     public func commitDrafterState(
+@@ -300,37 +278,21 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+         state: inout MTPDrafterState,
+         sampler: any LogitSampler
+     ) {
+-        let keepAppended = Swift.min(acceptedCount, state.proposalAppended)
+-        let trim = state.proposalAppended - keepAppended
+-        if trim > 0 {
+-            trimPromptCache(state.cache, numTokens: trim)
+-            state.nextPosition -= trim
+-        }
+-
+-        var tokens = [MLXArray]()
+-        var hiddens = [MLXArray]()
+-        for index in keepAppended ..< acceptedCount {
+-            tokens.append(draftTokens[0..., index ..< (index + 1)])
+-            hiddens.append(targetHidden[0..., index ..< (index + 1), 0...])
+-        }
+-        tokens.append(normalizedMTPColumn(finalToken))
+-        hiddens.append(targetHidden[0..., acceptedCount ..< (acceptedCount + 1), 0...])
+-
+         let (targetEmbedTokens, lmHead) = targetEmbeddingAndHead(target)
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-        let committedTokens = concatenated(tokens, axis: 1)
+-        let committedHidden = concatenated(hiddens, axis: 1)
+-        let mtpHidden = mtp(
+-            inputsEmbeds: inputEmbedding(committedTokens),
+-            hiddenStates: committedHidden,
+-            cache: state.cache,
+-            positionOffset: state.nextPosition)
+-        state.nextPosition += committedTokens.dim(1)
+-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead, sampler: sampler)
+-        state.proposalAppended = 0
++        Qwen35MTPShared.commitDrafterState(
++            targetEmbedTokens: targetEmbedTokens,
++            inputEmbedding: inputEmbedding,
++            lmHead: lmHead,
++            targetHidden: targetHidden,
++            draftTokens: draftTokens,
++            acceptedCount: acceptedCount,
++            finalToken: finalToken,
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
++            mtp(inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache, positionOffset: offset)
++        }
+     }
+ 
+     public var excludedCheckpointNamespaces: [String] {
+@@ -338,9 +300,10 @@ public final class Qwen35MTPDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ 
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        try checkpointPolicy.prepare(
++        let prepared = try checkpointPolicy.prepare(
+             checkpoint, mtpNumHiddenLayers: configuration.mtpNumHiddenLayers,
+             numExperts: configuration.numExperts)
++        return Qwen35MTPShared.applyQuantization(prepared, mtpQuantization: mtpQuantization)
+     }
+ 
+     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+@@ -371,6 +334,23 @@ extension Qwen35MTPDraftModel: ModelConversionMetadataProvider {
+     }
+ }
+ 
++extension Qwen35MTPDraftModel: AdditionalWeightFilesProviding {
++    public var additionalWeightFiles: [String] {
++        Qwen35MTPShared.additionalWeightFiles(
++            mtpFile: mtpFile, isEmbedded: checkpointPolicy.layout == .embedded)
++    }
++}
++
++private struct Qwen35MTPExtras: Decodable {
++    let mtpFile: String?
++    let mtpQuantization: BaseConfiguration.Quantization?
++
++    enum CodingKeys: String, CodingKey {
++        case mtpFile = "mtp_file"
++        case mtpQuantization = "mtplx_mtp_quantization"
++    }
++}
++
+ extension Qwen35MTPDraftModel: MTPDrafterArchitecture {
+     /// How a checkpoint stores the drafter.
+     private enum Layout {
+@@ -393,15 +373,30 @@ extension Qwen35MTPDraftModel: MTPDrafterArchitecture {
+ 
+     public convenience init(modelType: String, configuration: Data) throws {
+         let decoder = JSONDecoder.json5()
++        let extras = try? decoder.decode(Qwen35MTPExtras.self, from: configuration)
++        let mtpFile = try Qwen35MTPShared.checkedMTPFile(extras?.mtpFile)
+         switch Self.layouts[modelType] {
+         case .text:
+-            self.init(try decoder.decode(Qwen35TextConfiguration.self, from: configuration))
++            let decoded = try decoder.decode(Qwen35TextConfiguration.self, from: configuration)
++            self.init(
++                decoded,
++                checkpointPolicy: .init(modelType: decoded.modelType, preconvertedNorms: false),
++                mtpFile: mtpFile,
++                mtpQuantization: extras?.mtpQuantization)
+         case .embedded:
+-            self.init(try decoder.decode(Qwen35Configuration.self, from: configuration))
++            let decoded = try decoder.decode(Qwen35Configuration.self, from: configuration)
++            self.init(
++                decoded.textConfig,
++                checkpointPolicy: .init(modelType: decoded.modelType, preconvertedNorms: false),
++                mtpFile: mtpFile,
++                mtpQuantization: extras?.mtpQuantization)
+         case .standalone:
++            let decoded = try decoder.decode(Qwen35Configuration.self, from: configuration)
+             self.init(
+-                try decoder.decode(Qwen35Configuration.self, from: configuration),
+-                preconvertedNorms: true)
++                decoded.textConfig,
++                checkpointPolicy: .init(modelType: decoded.modelType, preconvertedNorms: true),
++                mtpFile: mtpFile,
++                mtpQuantization: extras?.mtpQuantization)
+         case nil:
+             throw ModelFactoryError.unsupportedModelType(modelType)
+         }
+diff --git a/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift b/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
+new file mode 100644
+index 0000000..c7b2a99
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift
+@@ -0,0 +1,227 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++
++/// Shared Multi-Token Prediction (MTP) drafter routines used by both `MLXLLM.Qwen35MTPDraftModel`
++/// and `MLXVLM.Qwen35VLMNextNDraftModel`.
++///
++/// The text and VLM drafters run the same chunked prefill, warm resume, chained drafting,
++/// commit, and OptiQ auxiliary-file logic; they differ only in how each invokes its predictor
++/// (with or without M-RoPE `positionDeltas`).
++package enum Qwen35MTPShared {
++
++    /// Chunk size for drafter prompt prefill and warm resume.
++    private static let prefillChunkSize = 512
++
++    /// Validates that `mtp_file` names a relative path inside the checkpoint folder.
++    ///
++    /// A path starting with `/` or containing a `..` component would let a checkpoint make the
++    /// loader read an arbitrary file on disk, so it is refused.
++    package static func checkedMTPFile(_ path: String?) throws -> String? {
++        guard let path, !path.isEmpty else { return nil }
++        let components = path.split(separator: "/", omittingEmptySubsequences: false)
++        guard !path.hasPrefix("/"), !components.contains("..") else {
++            throw ModelFactoryError.invalidConfiguration(
++                "mtp_file must name a file inside the checkpoint folder, not \(path)")
++        }
++        return path
++    }
++
++    /// Returns the auxiliary safetensors files to load alongside a Qwen3.5 MTP checkpoint.
++    package static func additionalWeightFiles(mtpFile: String?, isEmbedded: Bool) -> [String] {
++        var files = [String]()
++        if let mtpFile, !mtpFile.isEmpty { files.append(mtpFile) }
++        if isEmbedded, !files.contains("optiq/mtp.safetensors") {
++            files.append("optiq/mtp.safetensors")
++        }
++        return files
++    }
++
++    /// Installs `mtpQuantization` as the default quantization on a prepared checkpoint so an
++    /// OptiQ 4-bit MTP head loads even beside an 8-bit target checkpoint.
++    package static func applyQuantization(
++        _ checkpoint: ModelCheckpoint, mtpQuantization: BaseConfiguration.Quantization?
++    ) -> ModelCheckpoint {
++        guard let mtpQuantization else { return checkpoint }
++        var prepared = checkpoint
++        var perLayer =
++            prepared.perLayerQuantization
++            ?? BaseConfiguration.PerLayerQuantization(quantization: nil, perLayerQuantization: [:])
++        perLayer.quantization = mtpQuantization
++        prepared.perLayerQuantization = perLayer
++        return prepared
++    }
++
++    /// Prefills the drafter cache over the shifted prompt and first bonus token in 512-token
++    /// chunks, using `asyncEval` between chunks to avoid stalling the GPU pipeline.
++    package static func prepareDrafterState(
++        hiddenSize: Int,
++        targetEmbedTokens: Embedding,
++        inputEmbedding: Embedding,
++        lmHead: Linear?,
++        promptTokens: MLXArray,
++        targetHidden: MLXArray,
++        firstBonus: MLXArray,
++        state: inout MTPDrafterState,
++        sampler: any LogitSampler,
++        predict: (MLXArray, MLXArray, [KVCache], Int) -> MLXArray
++    ) {
++        let prompt = normalizedMTPTokenBatch(promptTokens)
++        let bonus = normalizedMTPColumn(firstBonus)
++        guard prompt.dim(-1) > 0 else { return }
++
++        let shifted = concatenated([prompt[0..., 1...], bonus], axis: 1)
++        let hidden = targetHidden[0..., ..<shifted.dim(1), 0...]
++        state.nextPosition = 0
++        let total = shifted.dim(1)
++        var mtpHidden = MLXArray.zeros([1, 0, hiddenSize])
++        var start = 0
++        while start < total {
++            let end = Swift.min(start + prefillChunkSize, total)
++            mtpHidden = predict(
++                inputEmbedding(shifted[0..., start ..< end]),
++                hidden[0..., start ..< end, 0...],
++                state.cache,
++                start)
++            if end < total { asyncEval(state.cache) }
++            start = end
++        }
++        state.nextPosition = total
++        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
++        state.seedToken = sampleMTPSeed(
++            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++            lmHead: lmHead, sampler: sampler)
++        state.proposalAppended = 0
++    }
++
++    /// Resumes a warm drafter cache over a prompt suffix and first bonus token in 512-token
++    /// chunks, using `asyncEval` between chunks to keep the GPU fed.
++    package static func resumeDrafterState(
++        hiddenSize: Int,
++        targetEmbedTokens: Embedding,
++        inputEmbedding: Embedding,
++        lmHead: Linear?,
++        suffixTokens: MLXArray,
++        suffixTargetHidden: MLXArray,
++        targetBoundaryHidden: MLXArray,
++        firstBonus: MLXArray,
++        state: inout MTPDrafterState,
++        sampler: any LogitSampler,
++        predict: (MLXArray, MLXArray, [KVCache], Int) -> MLXArray
++    ) -> Bool {
++        let suffix = normalizedMTPTokenBatch(suffixTokens)
++        let suffixLength = suffix.dim(-1)
++        guard suffixLength > 0,
++            suffixTargetHidden.dim(1) >= suffixLength,
++            targetBoundaryHidden.dim(1) == 1,
++            state.proposalAppended == 0,
++            state.cache.allSatisfy({ $0.offset == state.nextPosition })
++        else { return false }
++
++        let tokens = concatenated([suffix, normalizedMTPColumn(firstBonus)], axis: 1)
++        let hiddens = concatenated(
++            [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
++        let total = tokens.dim(1)
++        var mtpHidden = MLXArray.zeros([1, 0, hiddenSize])
++        var start = 0
++        while start < total {
++            let end = Swift.min(start + prefillChunkSize, total)
++            mtpHidden = predict(
++                inputEmbedding(tokens[0..., start ..< end]),
++                hiddens[0..., start ..< end, 0...],
++                state.cache,
++                state.nextPosition + start)
++            if end < total { asyncEval(state.cache) }
++            start = end
++        }
++        state.nextPosition += total
++        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
++        state.seedToken = sampleMTPSeed(
++            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++            lmHead: lmHead, sampler: sampler)
++        state.proposalAppended = 0
++        return state.cache.allSatisfy { $0.offset == state.nextPosition }
++    }
++
++    /// Drafts one token from the cached seed or from a single predictor step.
++    package static func draftBlock(
++        targetEmbedTokens: Embedding,
++        inputEmbedding: Embedding,
++        lmHead: Linear?,
++        lastToken: MLXArray,
++        lastHidden: MLXArray,
++        queryOffset: Int,
++        blockSize _: Int,
++        state: inout MTPDrafterState,
++        sampler: any LogitSampler,
++        predict: (MLXArray, MLXArray, [KVCache], Int) -> MLXArray
++    ) -> MLXArray {
++        if let seed = state.seedToken {
++            state.seedToken = nil
++            state.seedHidden = nil
++            state.proposalAppended = 0
++            return seed
++        }
++        let offset = state.nextPosition > 0 ? state.nextPosition : queryOffset
++        let mtpHidden = predict(
++            inputEmbedding(normalizedMTPColumn(lastToken)),
++            lastHidden,
++            state.cache,
++            offset)
++        state.proposalAppended = 1
++        state.nextPosition = offset + 1
++        state.seedToken = nil
++        state.seedHidden = nil
++        let nextHidden = mtpHidden[0..., (-1)..., 0...]
++        return sampleMTPSeed(
++            hidden: nextHidden, targetEmbedTokens: targetEmbedTokens,
++            lmHead: lmHead, sampler: sampler)
++    }
++
++    /// Trims rejected tentative entries, commits accepted drafts and the bonus token,
++    /// and updates the drafter's seed token and hidden state.
++    package static func commitDrafterState(
++        targetEmbedTokens: Embedding,
++        inputEmbedding: Embedding,
++        lmHead: Linear?,
++        targetHidden: MLXArray,
++        draftTokens: MLXArray,
++        acceptedCount: Int,
++        finalToken: MLXArray,
++        state: inout MTPDrafterState,
++        sampler: any LogitSampler,
++        predict: (MLXArray, MLXArray, [KVCache], Int) -> MLXArray
++    ) {
++        let keepAppended = Swift.min(acceptedCount, state.proposalAppended)
++        let trim = state.proposalAppended - keepAppended
++        if trim > 0 {
++            trimPromptCache(state.cache, numTokens: trim)
++            state.nextPosition -= trim
++        }
++
++        var tokens = [MLXArray]()
++        var hiddens = [MLXArray]()
++        for index in keepAppended ..< acceptedCount {
++            tokens.append(draftTokens[0..., index ..< (index + 1)])
++            hiddens.append(targetHidden[0..., index ..< (index + 1), 0...])
++        }
++        tokens.append(normalizedMTPColumn(finalToken))
++        hiddens.append(targetHidden[0..., acceptedCount ..< (acceptedCount + 1), 0...])
++
++        let committedTokens = concatenated(tokens, axis: 1)
++        let committedHidden = concatenated(hiddens, axis: 1)
++        let mtpHidden = predict(
++            inputEmbedding(committedTokens),
++            committedHidden,
++            state.cache,
++            state.nextPosition)
++        state.nextPosition += committedTokens.dim(1)
++        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
++        state.seedToken = sampleMTPSeed(
++            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
++            lmHead: lmHead, sampler: sampler)
++        state.proposalAppended = 0
++    }
++}
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 1a04056..8b653e7 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -2083,6 +2083,8 @@ extension Qwen35: SpeculativeCacheRewindModel {
+     public var maximumNativeTargetCacheRewind: Int { 1 }
+ }
+ 
++extension Qwen35: MTPChunkedPromptPrefillModel {}
++
+ extension Qwen35: PreparedInputSplitting {
+ 
+     /// The vision tower is the Qwen3-VL one, which keeps each image to itself, so the
+diff --git a/Libraries/MLXVLM/Models/Qwen35MTP.swift b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+index 20d1c28..cd696c1 100644
+--- a/Libraries/MLXVLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+@@ -85,6 +85,8 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+     public let requiresSharedTargetKV = false
+     public let requiresPromptPrefill = true
+     private let checkpointPolicy: Qwen35CheckpointPolicy
++    private let mtpFile: String?
++    private let mtpQuantization: BaseConfiguration.Quantization?
+ 
+     @ModuleInfo(key: "mtp") var mtp: Qwen35VLMNextNPredictor
+ 
+@@ -101,10 +103,14 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+ 
+     package init(
+         _ configuration: Qwen35Configuration.TextConfiguration,
+-        checkpointPolicy: Qwen35CheckpointPolicy
++        checkpointPolicy: Qwen35CheckpointPolicy,
++        mtpFile: String? = nil,
++        mtpQuantization: BaseConfiguration.Quantization? = nil
+     ) {
+         self.configuration = configuration
+         self.checkpointPolicy = checkpointPolicy
++        self.mtpFile = mtpFile
++        self.mtpQuantization = mtpQuantization
+         _mtp.wrappedValue = Qwen35VLMNextNPredictor(configuration)
+         super.init()
+     }
+@@ -162,22 +168,21 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+         }
+         let targetEmbedTokens = target.languageModel.model.embedTokens
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-        let prompt = normalizedMTPTokenBatch(promptTokens)
+-        let bonus = normalizedMTPColumn(firstBonus)
+-        guard prompt.dim(-1) > 0 else { return }
+-
+-        let shifted = concatenated([prompt[0..., 1...], bonus], axis: 1)
+-        let hidden = targetHidden[0..., ..<shifted.dim(1), 0...]
+-        state.nextPosition = 0
+-        let mtpHidden = mtp(
+-            inputsEmbeds: inputEmbedding(shifted), hiddenStates: hidden,
+-            cache: state.cache, positionOffset: 0, positionDeltas: positionDeltas)
+-        state.nextPosition = shifted.dim(1)
+-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: target.languageModel.lmHead, sampler: sampler)
+-        state.proposalAppended = 0
++        Qwen35MTPShared.prepareDrafterState(
++            hiddenSize: configuration.hiddenSize,
++            targetEmbedTokens: targetEmbedTokens,
++            inputEmbedding: inputEmbedding,
++            lmHead: target.languageModel.lmHead,
++            promptTokens: promptTokens,
++            targetHidden: targetHidden,
++            firstBonus: firstBonus,
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
++            mtp(
++                inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache,
++                positionOffset: offset, positionDeltas: positionDeltas)
++        }
+     }
+ 
+     public func finalizeDrafterState(
+@@ -205,32 +210,24 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+         sampler: any LogitSampler
+     ) -> Bool {
+         guard let target = target as? Qwen35 else { return false }
+-        let suffix = normalizedMTPTokenBatch(suffixTokens)
+-        let suffixLength = suffix.dim(-1)
+-        guard suffixLength > 0,
+-            suffixTargetHidden.dim(1) >= suffixLength,
+-            targetBoundaryHidden.dim(1) == 1,
+-            state.proposalAppended == 0,
+-            state.cache.allSatisfy({ $0.offset == state.nextPosition })
+-        else { return false }
+-
+         let targetEmbedTokens = target.languageModel.model.embedTokens
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-        let tokens = concatenated(
+-            [suffix, normalizedMTPColumn(firstBonus)], axis: 1)
+-        let hiddens = concatenated(
+-            [targetBoundaryHidden, suffixTargetHidden[0..., ..<suffixLength, 0...]], axis: 1)
+-        let mtpHidden = mtp(
+-            inputsEmbeds: inputEmbedding(tokens), hiddenStates: hiddens,
+-            cache: state.cache, positionOffset: state.nextPosition,
+-            positionDeltas: positionDeltas)
+-        state.nextPosition += tokens.dim(1)
+-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: target.languageModel.lmHead, sampler: sampler)
+-        state.proposalAppended = 0
+-        return state.cache.allSatisfy { $0.offset == state.nextPosition }
++        return Qwen35MTPShared.resumeDrafterState(
++            hiddenSize: configuration.hiddenSize,
++            targetEmbedTokens: targetEmbedTokens,
++            inputEmbedding: inputEmbedding,
++            lmHead: target.languageModel.lmHead,
++            suffixTokens: suffixTokens,
++            suffixTargetHidden: suffixTargetHidden,
++            targetBoundaryHidden: targetBoundaryHidden,
++            firstBonus: firstBonus,
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
++            mtp(
++                inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache,
++                positionOffset: offset, positionDeltas: positionDeltas)
++        }
+     }
+ 
+     public func draftBlock(
+@@ -274,36 +271,21 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+ 
+         let targetEmbedTokens = target.languageModel.model.embedTokens
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-        let lmHead = target.languageModel.lmHead
+-
+-        if let seed = state.seedToken {
+-            state.seedToken = nil
+-            state.seedHidden = nil
+-            state.proposalAppended = 0
+-            return seed
+-        }
+-
+-        state.proposalAppended = blockSize - 1
+-        let proposed = draftMTPTokenBlock(
++        return Qwen35MTPShared.draftBlock(
+             targetEmbedTokens: targetEmbedTokens,
+-            lmHead: lmHead,
+             inputEmbedding: inputEmbedding,
++            lmHead: target.languageModel.lmHead,
+             lastToken: lastToken,
+             lastHidden: lastHidden,
+             queryOffset: queryOffset,
+             blockSize: blockSize,
+-            sampler: sampler,
+-            cache: state.cache
+-        ) { inputsEmbeds, hiddenStates, cache, positionOffset in
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
+             mtp(
+-                inputsEmbeds: inputsEmbeds,
+-                hiddenStates: hiddenStates,
+-                cache: cache,
+-                positionOffset: positionOffset,
+-                positionDeltas: positionDeltas)
++                inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache,
++                positionOffset: offset, positionDeltas: positionDeltas)
+         }
+-        state.nextPosition += state.proposalAppended
+-        return proposed
+     }
+ 
+     public func commitDrafterState(
+@@ -319,36 +301,23 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+         guard let target = target as? Qwen35 else {
+             fatalError("Qwen35VLMNextNDraftModel requires a Qwen35 VLM target")
+         }
+-        let keepAppended = Swift.min(acceptedCount, state.proposalAppended)
+-        let trim = state.proposalAppended - keepAppended
+-        if trim > 0 {
+-            trimPromptCache(state.cache, numTokens: trim)
+-            state.nextPosition -= trim
+-        }
+-
+-        var tokens = [MLXArray]()
+-        var hiddens = [MLXArray]()
+-        for index in keepAppended ..< acceptedCount {
+-            tokens.append(draftTokens[0..., index ..< (index + 1)])
+-            hiddens.append(targetHidden[0..., index ..< (index + 1), 0...])
+-        }
+-        tokens.append(normalizedMTPColumn(finalToken))
+-        hiddens.append(targetHidden[0..., acceptedCount ..< (acceptedCount + 1), 0...])
+-
+         let targetEmbedTokens = target.languageModel.model.embedTokens
+         let inputEmbedding = mtp.embedTokens ?? targetEmbedTokens
+-        let committedTokens = concatenated(tokens, axis: 1)
+-        let committedHidden = concatenated(hiddens, axis: 1)
+-        let mtpHidden = mtp(
+-            inputsEmbeds: inputEmbedding(committedTokens), hiddenStates: committedHidden,
+-            cache: state.cache, positionOffset: state.nextPosition,
+-            positionDeltas: positionDeltas)
+-        state.nextPosition += committedTokens.dim(1)
+-        state.seedHidden = mtpHidden[0..., (-1)..., 0...]
+-        state.seedToken = sampleMTPSeed(
+-            hidden: state.seedHidden!, targetEmbedTokens: targetEmbedTokens,
+-            lmHead: target.languageModel.lmHead, sampler: sampler)
+-        state.proposalAppended = 0
++        Qwen35MTPShared.commitDrafterState(
++            targetEmbedTokens: targetEmbedTokens,
++            inputEmbedding: inputEmbedding,
++            lmHead: target.languageModel.lmHead,
++            targetHidden: targetHidden,
++            draftTokens: draftTokens,
++            acceptedCount: acceptedCount,
++            finalToken: finalToken,
++            state: &state,
++            sampler: sampler
++        ) { embeds, hiddenStates, cache, offset in
++            mtp(
++                inputsEmbeds: embeds, hiddenStates: hiddenStates, cache: cache,
++                positionOffset: offset, positionDeltas: positionDeltas)
++        }
+     }
+ 
+     public var excludedCheckpointNamespaces: [String] {
+@@ -356,9 +325,10 @@ public final class Qwen35VLMNextNDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ 
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        try checkpointPolicy.prepare(
++        let prepared = try checkpointPolicy.prepare(
+             checkpoint, mtpNumHiddenLayers: configuration.mtpNumHiddenLayers,
+             numExperts: configuration.numExperts)
++        return Qwen35MTPShared.applyQuantization(prepared, mtpQuantization: mtpQuantization)
+     }
+ 
+     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
+@@ -403,6 +373,13 @@ extension Qwen35VLMNextNDraftModel: ModelConversionMetadataProvider {
+     }
+ }
+ 
++extension Qwen35VLMNextNDraftModel: AdditionalWeightFilesProviding {
++    public var additionalWeightFiles: [String] {
++        Qwen35MTPShared.additionalWeightFiles(
++            mtpFile: mtpFile, isEmbedded: checkpointPolicy.layout == .embedded)
++    }
++}
++
+ /// Standalone Qwen MTP checkpoints ship an empty `vision_config` for text and
+ /// multimodal targets alike. The multimodal drafter therefore lives in its own
+ /// registry, so neither configuration shape nor registration order selects it.
+@@ -428,13 +405,20 @@ extension Qwen35VLMNextNDraftModel: MTPDrafterArchitecture {
+     public convenience init(modelType: String, configuration: Data) throws {
+         let checkpoint = try JSONDecoder.json5().decode(
+             Qwen35MTPCheckpointConfiguration.self, from: configuration)
++        let mtpFile = try Qwen35MTPShared.checkedMTPFile(checkpoint.mtpFile)
+         switch Self.layouts[modelType] {
+         case .embedded:
+-            self.init(checkpoint.textConfiguration)
++            self.init(
++                checkpoint.textConfiguration,
++                checkpointPolicy: .init(modelType: checkpoint.modelType, preconvertedNorms: false),
++                mtpFile: mtpFile,
++                mtpQuantization: checkpoint.mtpQuantization)
+         case .standalone:
+             self.init(
+                 checkpoint.textConfiguration,
+-                checkpointPolicy: .init(modelType: checkpoint.modelType, preconvertedNorms: true))
++                checkpointPolicy: .init(modelType: checkpoint.modelType, preconvertedNorms: true),
++                mtpFile: mtpFile,
++                mtpQuantization: checkpoint.mtpQuantization)
+         case nil:
+             throw ModelFactoryError.unsupportedModelType(modelType)
+         }
+@@ -445,9 +429,13 @@ extension Qwen35VLMNextNDraftModel: MTPDrafterArchitecture {
+ private struct Qwen35MTPCheckpointConfiguration: Decodable {
+     let modelType: String
+     let textConfiguration: Qwen35Configuration.TextConfiguration
++    let mtpFile: String?
++    let mtpQuantization: BaseConfiguration.Quantization?
+ 
+     enum CodingKeys: String, CodingKey {
+         case modelType = "model_type"
+         case textConfiguration = "text_config"
++        case mtpFile = "mtp_file"
++        case mtpQuantization = "mtplx_mtp_quantization"
+     }
+ }
+diff --git a/Tests/MLXLMTests/Qwen35MTPTests.swift b/Tests/MLXLMTests/Qwen35MTPTests.swift
+index a21d0db..885444c 100644
+--- a/Tests/MLXLMTests/Qwen35MTPTests.swift
++++ b/Tests/MLXLMTests/Qwen35MTPTests.swift
+@@ -1291,6 +1291,69 @@ struct Qwen35CheckpointLoadingTests {
+         }
+     }
+ 
++    /// A checkpoint must not make the loader read a file outside its own folder.
++    @Test(arguments: ["../outside.safetensors", "/etc/outside.safetensors", "optiq/../../outside"])
++    func mtpFileOutsideTheCheckpointIsRefused(path: String) throws {
++        for vision in [false, true] {
++            var root = try #require(
++                JSONSerialization.jsonObject(
++                    with: try fixtureConfiguration(vision: vision, standalone: false, bits: nil))
++                    as? [String: Any])
++            root["mtp_file"] = path
++            let configuration = try JSONSerialization.data(withJSONObject: root)
++            #expect(throws: ModelFactoryError.self) {
++                if vision {
++                    _ = try MLXVLM.Qwen35VLMNextNDraftModel(
++                        modelType: "qwen3_5", configuration: configuration)
++                } else {
++                    _ = try MLXLLM.Qwen35MTPDraftModel(
++                        modelType: "qwen3_5", configuration: configuration)
++                }
++            }
++        }
++    }
++
++    @Test
++    func optiqAuxiliaryFileLoadsWithFactory() async throws {
++        let baseConfig = try fixtureConfiguration(
++            vision: false, standalone: false, bits: nil, prefix: "mtp.", family: "qwen3_5")
++        var root = try #require(
++            JSONSerialization.jsonObject(with: baseConfig) as? [String: Any])
++        root["mtp_file"] = "optiq/mtp.safetensors"
++        root["quantization"] = ["group_size": 32, "bits": 8]
++        root["mtplx_mtp_quantization"] = ["group_size": 32, "bits": 4, "mode": "affine"]
++        let configData = try JSONSerialization.data(withJSONObject: root)
++
++        let drafter = try MLXLLM.Qwen35MTPDraftModel(modelType: "qwen3_5", configuration: configData)
++        #expect(drafter.additionalWeightFiles == ["optiq/mtp.safetensors"])
++        quantize(model: drafter) { path, _ in
++            path == "mtp.fc" ? nil : (32, 4, .affine)
++        }
++        var mtpWeights = [String: MLXArray]()
++        for (name, array) in drafter.parameters().flattened() {
++            mtpWeights[name] = name.contains("norm") ? MLXArray.zeros(array.shape) : array
++        }
++
++        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
++            UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        try FileManager.default.createDirectory(
++            at: directory.appendingPathComponent("optiq"), withIntermediateDirectories: true)
++        try configData.write(to: directory.appendingPathComponent("config.json"))
++        try save(
++            arrays: ["language_model.model.embed_tokens.weight": MLXArray.zeros([16, 64])],
++            metadata: ["format": "mlx"],
++            url: directory.appendingPathComponent("model.safetensors"))
++        try save(
++            arrays: mtpWeights,
++            metadata: [:],
++            url: directory.appendingPathComponent("optiq/mtp.safetensors"))
++
++        let context = try await MTPDrafterModelFactory.shared.load(
++            from: directory, using: UnusedTokenizerLoader())
++        #expect(context.model is MLXLLM.Qwen35MTPDraftModel)
++    }
++
+     private struct Fixture {
+         let directory: URL
+         let factory: MTPDrafterModelFactory

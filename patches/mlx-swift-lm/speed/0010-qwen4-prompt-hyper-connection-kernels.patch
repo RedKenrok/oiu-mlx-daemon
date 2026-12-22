@@ -1,0 +1,443 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index c368a6b..5820914 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -1539,6 +1539,9 @@ private final class Qwen4ExpGatedResidual: Module {
+                 useCombine ? down[0..., lowrank...].reshaped(prefix + [hc]) : nil
+             )
+         }
++        if let prompt = promptStep(hyper, injecting: nil) {
++            return (prompt.mixed, prompt.inject)
++        }
+         let normed = hcNorm(hyper)
+         let down = inputMixWeightDown(normed)
+         let up = inputMixWeightUp(fusions.lowrankGate(down[.ellipsis, ..<lowrank]))
+@@ -1566,11 +1569,43 @@ private final class Qwen4ExpGatedResidual: Module {
+                 step.down[0..., lowrank...].reshaped(prefix + [hc])
+             )
+         }
++        if let prompt = promptStep(hyper, injecting: (x, inject)) {
++            return (prompt.hyper!, prompt.mixed, prompt.inject)
++        }
+         let updated = injectResidual(hyper, x, inject)
+         let (mixed, newInject) = self(updated)
+         return (updated, mixed, newInject)
+     }
+ 
++    /// The mixer of a prompt step: the norm, with the inject of `injecting` when given, and the
++    /// mix run as kernels that read and write the streams once each, the projections as mlx
++    /// runs them. Nil when the kernels do not take these rows.
++    private func promptStep(_ hyper: MLXArray, injecting: (y: MLXArray, inject: MLXArray)?)
++        -> (hyper: MLXArray?, mixed: MLXArray, inject: MLXArray?)?
++    {
++        guard hyper.size / hyper.dim(-1) > qwen4ExpKernelRows, blockInjectWeight == nil,
++            qwen4ExpSupportsHyperConnectionPrefill(hyper, normWeight: hcNorm.weight, streams: hc),
++            injecting.map({
++                $0.y.dtype == hyper.dtype && $0.inject.dtype == hyper.dtype
++                    && $0.y.size * hc == hyper.size && $0.inject.size * d == $0.y.size * hc
++            }) ?? true
++        else { return nil }
++        let prefix = Array(hyper.shape.dropLast())
++        let (normed, updated) = qwen4ExpHyperConnectionNorm(
++            hyper, injecting: injecting, normWeight: hcNorm.weight, eps: hcNorm.eps, streams: hc)
++        let down = inputMixWeightDown(normed)
++        let gate = fusions.lowrankGate(down[.ellipsis, ..<lowrank])
++        let mixed =
++            qwen4ExpSupportsHyperConnectionUpMix(gate, up: inputMixWeightUp, streams: hc)
++            ? qwen4ExpHyperConnectionUpMix(
++                gate, up: inputMixWeightUp, normed: normed, streams: hc)
++            : qwen4ExpHyperConnectionMix(inputMixWeightUp(gate), normed: normed, streams: hc)
++        return (
++            updated, mixed.reshaped(prefix + [d]),
++            useCombine ? down[.ellipsis, lowrank...].reshaped(prefix + [hc]) : nil
++        )
++    }
++
+     /// Keep the checkpoint's block inject as its own layer, for a checkpoint that quantizes it
+     /// apart from the mix down projection.
+     func keepInjectApart() throws {
+@@ -2064,6 +2099,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+             }
+         }
+         var h = h
++        // The attention output and its inject weights, for the MLP hyper-connection.
++        let branch: (MLXArray, MLXArray)
+         if isLinear {
+             let cache = cache.map { cache -> ArraysCache in
+                 guard let arrays = cache as? ArraysCache else {
+@@ -2089,8 +2126,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+                         prefetchedRows: prefetchedNgramRows)
+             }
+             let (x, inject) = attnHyperConnection(h)
+-            h = attnHyperConnection.injectResidual(
+-                h, linearAttn!(x, mask: convMask, cache: cache, checkpoint: checkpoint), inject!)
++            let y = linearAttn!(x, mask: convMask, cache: cache, checkpoint: checkpoint)
++            branch = (y, inject!)
+         } else {
+             let cache = cache.map { cache -> CacheList in
+                 guard let list = cache as? CacheList else {
+@@ -2100,11 +2137,12 @@ private final class Qwen4ExpDecoderLayer: Module {
+                 return list
+             }
+             let (x, inject) = attnHyperConnection(h)
+-            h = attnHyperConnection.injectResidual(
+-                h, selfAttn!(x, mask: mask, cache: cache, rotary: rotary), inject!)
++            branch = (selfAttn!(x, mask: mask, cache: cache, rotary: rotary), inject!)
+         }
+ 
+-        let (x, inject) = mlpHyperConnection(h)
++        // The attention branch goes into the streams in the same pass that norms them.
++        let (updated, x, inject) = mlpHyperConnection.injectAndMix(h, branch.0, branch.1)
++        h = updated
+         // One row outside the layer traces takes the compiled MoE block.
+         if x.size == x.dim(-1) {
+             return mlpHyperConnection.injectResidual(h, mlp(x), inject!)
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptHyperConnections.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptHyperConnections.swift
+new file mode 100644
+index 0000000..f538822
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptHyperConnections.swift
+@@ -0,0 +1,343 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++
++/// Prompt-step Metal kernels for Qwen4Exp hyper-connection norm, inject, mix, and NAX up-mix.
++private final class HyperConnectionPromptKernels: Sendable {
++    static let shared = HyperConnectionPromptKernels()
++
++    let hyperConnectionNorm: MLXFast.MLXFastKernel
++    let hyperConnectionInjectNorm: MLXFast.MLXFastKernel
++    let hyperConnectionMix: MLXFast.MLXFastKernel
++    let hyperConnectionUpMix: MLXFast.MLXFastKernel
++
++    private init() {
++        hyperConnectionNorm = MLXFast.metalKernel(
++            name: "qwen4_exp_hyper_connection_norm", inputNames: ["h", "norm_weight", "eps"],
++            outputNames: ["normed"], source: hyperConnectionNormSource(injecting: false),
++            header: mlxOperationsHeader)
++        hyperConnectionInjectNorm = MLXFast.metalKernel(
++            name: "qwen4_exp_hyper_connection_inject_norm",
++            inputNames: ["h", "norm_weight", "eps", "y", "inject"],
++            outputNames: ["normed", "hyper"], source: hyperConnectionNormSource(injecting: true),
++            header: mlxOperationsHeader)
++        hyperConnectionMix = MLXFast.metalKernel(
++            name: "qwen4_exp_hyper_connection_mix", inputNames: ["up", "normed"],
++            outputNames: ["mixed"], source: hyperConnectionMixSource, header: mlxOperationsHeader)
++        hyperConnectionUpMix = MLXFast.metalKernel(
++            name: "qwen4_exp_hyper_connection_up_mix",
++            inputNames: ["g", "w", "scales", "biases", "normed", "rows_in"], outputNames: ["mixed"],
++            source: hyperConnectionUpMixSource, header: qwen4NAXMMAHeader)
++    }
++}
++
++/// The grouped RMSNorm of each token's streams `h` [G * D] times `norm_weight`, with the sums of
++/// mlx's rms_single_row, as the decode kernel computes it. One threadgroup of 1024 threads per
++/// token keeps the token's streams in registers, so it reads them once and writes `normed` once,
++/// where mlx reads them twice and writes twice (the norm, then the weight).
++private func hyperConnectionNormSource(injecting: Bool) -> String {
++    let read = injecting ? "(h[k] + y[k % D] * scale_tg[k / D])" : "h[k]"
++    let offsets = injecting ? "y += token * D; inject += token * G; hyper += token * HC;" : ""
++    let prologue =
++        injecting
++        ? """
++            threadgroup T scale_tg[G];
++            if (tid < G) {
++                #pragma clang fp contract(off)
++                scale_tg[tid] = static_cast<T>(2) * mlx_sigmoid(inject[tid] / static_cast<T>(G));
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        """ : ""
++    return """
++            constexpr int HC = G * D;
++            constexpr int READS = 4;
++            constexpr int SIMDS = D / READS / 32;
++            constexpr int ITERATIONS = (HC / READS + 1023) / 1024;
++            threadgroup float partial[HC / READS / 32];
++            threadgroup float inv_rms[G];
++
++            uint tid = thread_position_in_threadgroup.x;
++            uint lane = thread_index_in_simdgroup;
++            uint sg = simdgroup_index_in_threadgroup;
++            uint token = threadgroup_position_in_grid.y;
++            h += token * HC;
++            normed += token * HC;
++            \(offsets)
++            \(prologue)
++            T values[ITERATIONS][READS];
++            for (int it = 0; it < ITERATIONS; it++) {
++                int v = it * 1024 + tid;
++                if (v < HC / READS) {
++                    float acc = 0.0f;
++                    for (int i = 0; i < READS; i++) {
++                        #pragma clang fp contract(off)
++                        int k = v * READS + i;
++                        T x = static_cast<T>(\(read));
++                        values[it][i] = x;
++                        float xf = static_cast<float>(x);
++                        acc += xf * xf;
++                    }
++                    acc = simd_sum(acc);
++                    if (lane == 0) partial[v / 32] = acc;
++                }
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (sg < G) {
++                float acc = simd_sum(lane < SIMDS ? partial[sg * SIMDS + lane] : 0.0f);
++                if (lane == 0) inv_rms[sg] = metal::precise::rsqrt(acc / D + eps[0]);
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            for (int it = 0; it < ITERATIONS; it++) {
++                int v = it * 1024 + tid;
++                if (v < HC / READS) {
++                    for (int i = 0; i < READS; i++) {
++                        #pragma clang fp contract(off)
++                        int k = v * READS + i;
++                        T x = values[it][i];
++                        \(injecting ? "hyper[k] = x;" : "")
++                        normed[k] = static_cast<T>(static_cast<float>(x) * inv_rms[k / D]) * norm_weight[k];
++                    }
++                }
++            }
++        """
++}
++
++/// The mean over the G streams of sigmoid(up) * normed, as the compiled mix and its mean round
++/// it: one thread per (column, token), the streams added in order.
++private let hyperConnectionMixSource = """
++        uint d = thread_position_in_grid.x;
++        uint token = thread_position_in_grid.y;
++        if (d >= D) return;
++        up += token * G * D;
++        normed += token * G * D;
++        T total = 0;
++        for (int i = 0; i < G; i++) {
++            T product = mlx_sigmoid(up[i * D + d]) * normed[i * D + d];
++            total = i == 0 ? product : static_cast<T>(total + product);
++        }
++        mixed[token * D + d] = total * static_cast<T>(1.0f / G);
++    """
++
++/// The up projection of the mixer and the mix after it, in one kernel on the tensor units, so
++/// the `[rows, G * D]` up matrix is never written.
++private let hyperConnectionUpMixSource = """
++        constexpr int BM = 64;
++        constexpr int BK = 64;
++        constexpr int BN = 64;
++        constexpr int SM = 16;
++        constexpr int BK_PADDED = BK + 8;
++        constexpr int TILE = BN * BK_PADDED;
++        constexpr int N_READS = BK * BN / 128;
++        constexpr int N_WORDS = N_READS / 4;
++        constexpr int K_GROUPS = LR / 64;
++        constexpr int COLS = BN / G;
++        threadgroup T ws_tg[2 * TILE];
++
++        const uint simd_gid = simdgroup_index_in_threadgroup;
++        const uint simd_lid = thread_index_in_simdgroup;
++        const int tile_col = threadgroup_position_in_grid.x * COLS;
++        const int y_row = threadgroup_position_in_grid.y * BM;
++
++        const short thread_idx = simd_gid * 32 + simd_lid;
++        const short bi = N_READS * thread_idx / BK;
++        const short bj = (N_READS * thread_idx) % BK;
++        const int w_row = (bi / COLS) * D + tile_col + bi % COLS;
++        const device uint8_t* w_src = (const device uint8_t*)w + w_row * LR + bj;
++        const device T* s_src = scales + w_row * K_GROUPS;
++        const device T* b_src = biases + w_row * K_GROUPS;
++        uint32_t raw[N_WORDS];
++        T scale;
++        T bias;
++
++        const int tile_rows = min(BM, rows_in[0] - y_row);
++        const int sm = SM * int(simd_gid);
++        const int rows = min(SM, tile_rows - sm);
++        const short qid = short(simd_lid) >> 2;
++        const short fm = (qid & 4) | ((short(simd_lid) >> 1) & 3);
++        const short fn = ((qid & 2) | (short(simd_lid) & 1)) * 4;
++        const int r0 = min(sm + int(fm), tile_rows - 1);
++        const int r1 = min(sm + int(fm) + 8, tile_rows - 1);
++        const device T* x0 = g + (y_row + r0) * LR + fn;
++        const device T* x1 = g + (y_row + r1) * LR + fn;
++
++        vec<float, 8> acc[BN / 16];
++        _Pragma("clang loop unroll(full)") for (short j = 0; j < BN / 16; j++) acc[j] = vec<float, 8>(0);
++        vec<T, 4> a_cur[BK / 16][2];
++        vec<T, 4> a_next[BK / 16][2];
++
++        #define FETCH(k) { \\
++            auto p = (const device uint32_t*)(w_src + (k)); \\
++            _Pragma("clang loop unroll(full)") for (short i = 0; i < N_WORDS; i++) raw[i] = p[i]; \\
++            const int grp = ((k) + bj) / 64; \\
++            scale = s_src[grp]; \\
++            bias = b_src[grp]; }
++        #define STORE(dst) { \\
++            const float sf = float(scale); \\
++            const float bf = float(bias); \\
++            T v[N_READS]; \\
++            _Pragma("clang loop unroll(full)") for (short i = 0; i < N_READS; i++) { \\
++                v[i] = static_cast<T>(sf * uint8_t(raw[i / 4] >> (8 * (i % 4))) + bf); \\
++            } \\
++            threadgroup T* d = (dst) + bi * BK_PADDED + bj; \\
++            _Pragma("clang loop unroll(full)") for (short i = 0; i < N_READS; i += 8) { \\
++                *(threadgroup vec<T, 8>*)(d + i) = *(thread vec<T, 8>*)(v + i); \\
++            } }
++
++        FETCH(0);
++        STORE(ws_tg);
++        if (rows > 0) {
++            _Pragma("clang loop unroll(full)") for (short s = 0; s < BK / 16; s++) {
++                a_cur[s][0] = *(const device vec<T, 4>*)(x0 + s * 16);
++                a_cur[s][1] = *(const device vec<T, 4>*)(x1 + s * 16);
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++
++        for (int k = 0, it = 0; k < LR; k += BK, it++) {
++            const bool more = k + BK < LR;
++            if (more) FETCH(k + BK);
++            if (rows > 0) {
++                const int kn = more ? k + BK : k;
++                _Pragma("clang loop unroll(full)") for (short s = 0; s < BK / 16; s++) {
++                    a_next[s][0] = *(const device vec<T, 4>*)(x0 + kn + s * 16);
++                    a_next[s][1] = *(const device vec<T, 4>*)(x1 + kn + s * 16);
++                }
++                const threadgroup T* wt = ws_tg + (it & 1) * TILE + fm * BK_PADDED + fn;
++                _Pragma("clang loop unroll(full)") for (short s = 0; s < BK / 16; s++) {
++                    _Pragma("clang loop unroll(full)") for (short j = 0; j < BN / 16; j += 2) {
++                        const threadgroup T* p0 = wt + (j * 16) * BK_PADDED + s * 16;
++                        const threadgroup T* p1 = p0 + 16 * BK_PADDED;
++                        vec<T, 8> b0;
++                        vec<T, 8> b1;
++                        _Pragma("clang loop unroll(full)") for (short h = 0; h < 2; h++) {
++                            const vec<T, 4> u0 = *(const threadgroup vec<T, 4>*)(p0 + h * 8 * BK_PADDED);
++                            const vec<T, 4> u1 = *(const threadgroup vec<T, 4>*)(p1 + h * 8 * BK_PADDED);
++                            _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) {
++                                b0[h * 4 + c] = u0[c];
++                                b1[h * 4 + c] = u1[c];
++                            }
++                        }
++                        vec<T, 8> a;
++                        _Pragma("clang loop unroll(full)") for (short c = 0; c < 4; c++) {
++                            a[c] = a_cur[s][0][c];
++                            a[4 + c] = a_cur[s][1][c];
++                        }
++                        qwen4_nax_mma<T>(acc[j], acc[j + 1], a, b0, b1);
++                    }
++                }
++                _Pragma("clang loop unroll(full)") for (short s = 0; s < BK / 16; s++) {
++                    a_cur[s][0] = a_next[s][0];
++                    a_cur[s][1] = a_next[s][1];
++                }
++            }
++            if (more) STORE(ws_tg + ((it + 1) & 1) * TILE);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++        }
++        #undef FETCH
++        #undef STORE
++        if (rows <= 0) return;
++
++        _Pragma("clang loop unroll(full)") for (short i = 0; i < 8; i++) {
++            const int row = sm + fm + (i / 4) * 8;
++            if (row >= tile_rows) continue;
++            const int col = tile_col + fn + i % 4;
++            const size_t base = size_t(y_row + row) * (G * D);
++            T total = 0;
++            _Pragma("clang loop unroll(full)") for (int s = 0; s < G; s++) {
++                const T up = static_cast<T>(acc[s][i]);
++                T product = mlx_sigmoid(up) * normed[base + s * D + col];
++                total = s == 0 ? product : static_cast<T>(total + product);
++            }
++            mixed[size_t(y_row + row) * D + col] = total * static_cast<T>(1.0f / G);
++        }
++    """
++
++/// Whether ``qwen4ExpHyperConnectionUpMix(_:up:normed:streams:)`` runs: mlx's staged NAX
++/// matmul for this up projection, 8-bit weights in groups of 64 and 4 streams.
++func qwen4ExpSupportsHyperConnectionUpMix(_ gate: MLXArray, up: Linear, streams: Int) -> Bool {
++    guard qwen4ExpTensorUnits, streams == 4, let up = up as? QuantizedLinear,
++        type(of: up) == QuantizedLinear.self, up.mode == .affine, up.bits == 8,
++        up.groupSize == 64, up.bias == nil, let biases = up.biases,
++        up.scales.dtype == gate.dtype, biases.dtype == gate.dtype,
++        gate.dtype == .bfloat16 || gate.dtype == .float16
++    else { return false }
++    let (width, lowrank) = up.shape
++    return gate.dim(-1) == lowrank && lowrank % 64 == 0 && width % (64 * streams) == 0
++        && width % 64 == 0
++}
++
++/// The mixed streams `[tokens, d]`: sigmoid of the up projection of `gate`, times `normed`,
++/// averaged over the streams, without writing the up projection.
++func qwen4ExpHyperConnectionUpMix(
++    _ gate: MLXArray, up: Linear, normed: MLXArray, streams: Int
++) -> MLXArray {
++    let up = up as! QuantizedLinear
++    let lowrank = gate.dim(-1)
++    let tokens = gate.size / lowrank
++    let width = up.shape.0
++    let d = width / streams
++    return HyperConnectionPromptKernels.shared.hyperConnectionUpMix(
++        [
++            gate.reshaped(tokens, lowrank), up.weight, up.scales, up.biases!, normed,
++            MLXArray([Int32(tokens)]),
++        ],
++        template: [("T", gate.dtype), ("G", streams), ("D", d), ("LR", lowrank)],
++        grid: (128 * (d / (64 / streams)), (tokens + 63) / 64, 1),
++        threadGroup: (128, 1, 1),
++        outputShapes: [[tokens, d]],
++        outputDTypes: [gate.dtype])[0]
++}
++
++/// Whether the prompt-step kernels of the hyper-connection run for `hyper` [..., streams * d].
++func qwen4ExpSupportsHyperConnectionPrefill(
++    _ hyper: MLXArray, normWeight: MLXArray, streams: Int
++) -> Bool {
++    guard Qwen4PromptKernels.enabled.contains(.hyperConnections) else { return false }
++    let width = hyper.dim(-1)
++    let d = width / max(streams, 1)
++    return runsDecodeKernels(hyper.dtype) && normWeight.dtype == hyper.dtype
++        && normWeight.size == width && [1, 2, 4, 8].contains(streams) && d * streams == width
++        && d % 128 == 0 && d <= 4096 && width % 128 == 0
++}
++
++/// The normed streams `[tokens, streams * d]` of `hyper`, after the inject of `injecting` when
++/// given, and the new streams in that case.
++func qwen4ExpHyperConnectionNorm(
++    _ hyper: MLXArray, injecting: (y: MLXArray, inject: MLXArray)?, normWeight: MLXArray,
++    eps: Float, streams: Int
++) -> (normed: MLXArray, hyper: MLXArray?) {
++    let width = hyper.dim(-1)
++    let tokens = hyper.size / width
++    let kernels = HyperConnectionPromptKernels.shared
++    var inputs = [hyper, normWeight, MLXArray([eps])]
++    var outputShapes = [[tokens, width]]
++    if let injecting {
++        inputs += [injecting.y, injecting.inject]
++        outputShapes.append(hyper.shape)
++    }
++    let kernel = injecting == nil ? kernels.hyperConnectionNorm : kernels.hyperConnectionInjectNorm
++    let outputs = kernel(
++        inputs,
++        template: [("T", hyper.dtype), ("G", streams), ("D", width / streams)],
++        grid: (1024, tokens, 1),
++        threadGroup: (1024, 1, 1),
++        outputShapes: outputShapes,
++        outputDTypes: outputShapes.map { _ in hyper.dtype })
++    return (outputs[0], injecting == nil ? nil : outputs[1])
++}
++
++/// The mixed streams `[tokens, d]`: the mean over the streams of sigmoid(up) * normed.
++func qwen4ExpHyperConnectionMix(_ up: MLXArray, normed: MLXArray, streams: Int) -> MLXArray {
++    let width = up.dim(-1)
++    let tokens = up.size / width
++    let d = width / streams
++    return HyperConnectionPromptKernels.shared.hyperConnectionMix(
++        [up, normed],
++        template: [("T", up.dtype), ("G", streams), ("D", d)],
++        grid: (d, tokens, 1),
++        threadGroup: (256, 1, 1),
++        outputShapes: [[tokens, d]],
++        outputDTypes: [up.dtype])[0]
++}

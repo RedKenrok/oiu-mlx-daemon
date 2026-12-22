@@ -1,0 +1,110 @@
+diff --git a/Libraries/MLXVLM/Models/Inkling2DSpark.swift b/Libraries/MLXVLM/Models/Inkling2DSpark.swift
+index e60bcf3..819ef7e 100644
+--- a/Libraries/MLXVLM/Models/Inkling2DSpark.swift
++++ b/Libraries/MLXVLM/Models/Inkling2DSpark.swift
+@@ -263,7 +263,7 @@ private final class Inkling2DSparkMarkovHead: Module {
+ /// projected from four target features: partial blocks of three layer visits and the final hidden
+ /// state. A recurrent Markov head then picks the drafts one after another. The token embeddings
+ /// and the vocabulary head are the target's.
+-public final class Inkling2DSparkDraftModel: Module, StatefulMTPDrafterModel,
++public final class Inkling2DSparkDraftModel: Module, ResumableMTPDrafterModel,
+     AdditionalWeightFilesProviding
+ {
+     public let configuration: Inkling2DSparkConfiguration
+@@ -385,6 +385,35 @@ public final class Inkling2DSparkDraftModel: Module, StatefulMTPDrafterModel,
+         appendContext(targetHidden[0..., ..<committed], state: &state)
+     }
+ 
++    /// Drops the row of the boundary token, because a resume appends it again from
++    /// `targetBoundaryHidden`. The saved state then has the length of a shifted drafter's.
++    public func finalizeDrafterState(
++        target _: any LanguageModel, targetBoundaryHidden _: MLXArray,
++        targetProcessedTokenCount: Int, discardedTargetTokens: Int, positionDeltas _: MLXArray?,
++        state: inout MTPDrafterState
++    ) -> Bool {
++        finalizeShiftedMTPDrafterState(
++            targetProcessedTokenCount: targetProcessedTokenCount,
++            discardedTargetTokens: discardedTargetTokens, state: &state)
++    }
++
++    public func resumeDrafterState(
++        target: any LanguageModel, suffixTokens _: MLXArray, suffixTargetHidden: MLXArray,
++        targetBoundaryHidden: MLXArray, firstBonus _: MLXArray, positionDeltas _: MLXArray?,
++        state: inout MTPDrafterState, sampler _: any LogitSampler
++    ) -> Bool {
++        let expected = configuration.targetLayerIDs.count * configuration.hiddenSize
++        let position = state.nextPosition
++        guard isCompatible(with: target), state.proposalAppended == 0,
++            state.cache.count == layers.count, state.cache.allSatisfy({ $0.offset == position }),
++            targetBoundaryHidden.dim(1) == 1, targetBoundaryHidden.dim(-1) == expected,
++            suffixTargetHidden.dim(1) > 0, suffixTargetHidden.dim(-1) == expected
++        else { return false }
++        appendContext(
++            concatenated([targetBoundaryHidden, suffixTargetHidden], axis: 1), state: &state)
++        return true
++    }
++
+     /// Each layer's K/V of the committed rows' features `[B, L, features * D]`.
+     private func appendContext(_ features: MLXArray, state: inout MTPDrafterState) {
+         for (index, (layer, cache)) in zip(layers, state.cache).enumerated() {
+diff --git a/Tests/MLXLMTests/Inkling2Tests.swift b/Tests/MLXLMTests/Inkling2Tests.swift
+index ab1077a..e40ac1a 100644
+--- a/Tests/MLXLMTests/Inkling2Tests.swift
++++ b/Tests/MLXLMTests/Inkling2Tests.swift
+@@ -993,6 +993,56 @@ struct Inkling2SpeculativeDecodingTests {
+         #expect(iterator.proposedCount > 0)
+     }
+ 
++    @Test("The DSpark draft resumes at a saved boundary as if it had read the whole prompt")
++    func draftResumes() throws {
++        let model = try Inkling2ModelTests.makeModel()
++        let configuration = try JSONDecoder().decode(
++            Inkling2DSparkConfiguration.self, from: Data(Self.draftJSON.utf8))
++        let drafter = Inkling2DSparkDraftModel(configuration)
++        MLXRandom.seed(12)
++        var parameters = [String: MLXArray]()
++        for (key, value) in drafter.parameters().flattened() {
++            parameters[key] = MLXRandom.normal(value.shape) * 0.3
++        }
++        try drafter.update(
++            parameters: ModuleParameters.unflattened(parameters), verify: .noUnusedKeys)
++
++        let features = MLXRandom.normal([1, 10, 3 * 64])
++        let bonus = MLXArray([Int32(7)])
++        func prepared(rows: Int) -> MTPDrafterState {
++            var state = drafter.makeState(parameters: nil)
++            drafter.prepareDrafterState(
++                target: model, promptTokens: MLXArray.zeros([1, rows], dtype: .int32),
++                targetHidden: features[0..., ..<rows], firstBonus: bonus, positionDeltas: nil,
++                state: &state, sampler: ArgMaxSampler())
++            return state
++        }
++        let whole = prepared(rows: 10)
++
++        // Eight rows are read, and the last two belong to tokens the target gave back.
++        var resumed = prepared(rows: 8)
++        let boundary = features[0..., 5 ..< 6]
++        #expect(
++            drafter.finalizeDrafterState(
++                target: model, targetBoundaryHidden: boundary, targetProcessedTokenCount: 6,
++                discardedTargetTokens: 2, positionDeltas: nil, state: &resumed))
++        #expect(resumed.nextPosition == 5)
++        #expect(
++            drafter.resumeDrafterState(
++                target: model, suffixTokens: MLXArray.zeros([1, 4], dtype: .int32),
++                suffixTargetHidden: features[0..., 6...], targetBoundaryHidden: boundary,
++                firstBonus: bonus, positionDeltas: nil, state: &resumed,
++                sampler: ArgMaxSampler()))
++
++        #expect(resumed.nextPosition == whole.nextPosition)
++        for (cache, expected) in zip(resumed.cache, whole.cache) {
++            #expect(cache.offset == expected.offset)
++            for (array, value) in zip(cache.state, expected.state) {
++                #expect(maxDifference(array, value) < 1e-4)
++            }
++        }
++    }
++
+     @Test("DSpark prompt prefill keeps the caller's chunking schedule")
+     func draftPreservesChunkedPrefill() throws {
+         final class ProgressLog: @unchecked Sendable {

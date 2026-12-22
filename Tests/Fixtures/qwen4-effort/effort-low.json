@@ -1,0 +1,129 @@
+{
+  "model": "Qwen4-35B-A3B-oQ4e-mtp",
+  "temperature": 0,
+  "stream": false,
+  "max_tokens": 1500,
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_file",
+        "description": "Read a file of the project.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "The file path, relative to the project root."
+            }
+          },
+          "required": [
+            "path"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "edit_file",
+        "description": "Replace old_string with new_string in a file. old_string must match exactly once.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "The file path, relative to the project root."
+            },
+            "old_string": {
+              "type": "string",
+              "description": "The exact text to replace."
+            },
+            "new_string": {
+              "type": "string",
+              "description": "The text to put in its place."
+            }
+          },
+          "required": [
+            "path",
+            "old_string",
+            "new_string"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "write_file",
+        "description": "Write a whole file.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": {
+              "type": "string",
+              "description": "The file path, relative to the project root."
+            },
+            "content": {
+              "type": "string",
+              "description": "The whole new content of the file."
+            }
+          },
+          "required": [
+            "path",
+            "content"
+          ]
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "run",
+        "description": "Run a shell command in the project and return its output.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string",
+              "description": "The shell command to run."
+            }
+          },
+          "required": [
+            "command"
+          ]
+        }
+      }
+    }
+  ],
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are uio, a coding agent working in a Swift project. Use the tools to read, change and check files. Keep explanations short."
+    },
+    {
+      "role": "user",
+      "content": "The scheduler in Sources/OIUCore/Scheduler.swift should record how long each request waited before it ran, so the server can log it. Make the change."
+    },
+    {
+      "role": "assistant",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_1",
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "arguments": "{\"path\":\"Sources/OIUCore/Scheduler.swift\"}"
+          }
+        }
+      ]
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_1",
+      "content": "import Foundation\n\n/// Reserve the running place and all waiting places before any client receives its HTTP status.\nactor Scheduler {\n    /// A buffered signal lets a request send its headers without losing its place in line.\n    struct Reservation: Sendable {\n        fileprivate let identifier: UUID\n        fileprivate let ready: AsyncStream<Double>\n\n        /// Count only time blocked behind another request after the client is ready for generation.\n        func wait() async throws -> Double {\n            let started = ProcessInfo.processInfo.systemUptime\n            for await granted in ready {\n                try Task.checkCancellation()\n                return max(0, granted - started)\n            }\n            throw CancellationError()\n        }\n    }\n\n    private let capacity: Int\n    private var queue: [(identifier: UUID, signal: AsyncStream<Double>.Continuation)] = []\n\n    /// Capacity counts waiters in addition to the request at the front.\n    init(capacity: Int) {\n        self.capacity = capacity\n    }\n\n    /// The first reservation owns the model even while it sends the initial streaming headers.\n    func admit() throws -> Reservation {\n        guard queue.count <= capacity else { throw APIError.queueFull }\n        let identifier = UUID()\n        let (ready, signal) = AsyncStream<Double>.makeStream()\n        queue.append((identifier, signal))\n        if queue.count == 1 { grantFirst() }\n        return Reservation(identifier: identifier, ready: ready)\n    }\n\n    /// Cancellation and normal completion remove exactly the reservation that the request owns.\n    func release(_ reservation: Reservation) {\n        guard let index = queue.firstIndex(where: { $0.identifier == reservation.identifier }) else { return }\n        queue.remove(at: index).signal.finish()\n        if index == 0 { grantFirst() }\n    }\n\n    /// Record the handoff time so a delayed reader does not inflate the queue measurement.\n    private func grantFirst() {\n        queue.first?.signal.yield(ProcessInfo.processInfo.systemUptime)\n    }\n}\n"
+    }
+  ],
+  "reasoning_effort": "low"
+}

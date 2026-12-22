@@ -1,0 +1,441 @@
+diff --git a/Libraries/MLXVLM/Models/Inkling2.swift b/Libraries/MLXVLM/Models/Inkling2.swift
+index a907f49..c589b2b 100644
+--- a/Libraries/MLXVLM/Models/Inkling2.swift
++++ b/Libraries/MLXVLM/Models/Inkling2.swift
+@@ -2097,10 +2097,12 @@ public final class Inkling2: Module, VLMModel, KVCacheDimensionProvider,
+         }
+     }
+ 
+-    /// Converts Thinking Machines' layout, strips the `model.` scope and sets each expert layer to
+-    /// its checkpoint's quantization.
++    /// Converts Thinking Machines' and oMLX's layouts, strips the `model.` scope and sets each
++    /// expert layer to its checkpoint's quantization.
+     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
+-        var checkpoint = try Inkling2Checkpoint.convertingOriginalLayout(checkpoint)
++        var checkpoint = try Inkling2FusedCheckpoint.converting(
++            Inkling2Checkpoint.convertingOriginalLayout(checkpoint),
++            configuration: config.textConfiguration)
+         var weights = [String: MLXArray](minimumCapacity: checkpoint.weights.count)
+         for (key, value) in checkpoint.weights {
+             var key = key
+diff --git a/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift b/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift
+index bd9fecb..721afba 100644
+--- a/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift
++++ b/Libraries/MLXVLM/Models/Inkling2Checkpoint.swift
+@@ -24,12 +24,13 @@ enum Inkling2Checkpoint {
+     static let originalHead = "model.llm.unembed"
+ 
+     /// Every namespace of the model except its vocabulary head, in either layout.
+-    static let namespacesBesideHead = [
+-        "model.language_model", "model.vision_tower", "vision_tower", "model.visual",
+-        "model.llm.layers", "model.llm.attn_res", "model.llm.embed", "model.llm.embed_norm",
+-        "model.llm.norm", "model.llm.middle_cycle_cross_pass_queries",
+-        "model.llm.middle_cycle_cross_pass_kv_queries",
+-    ]
++    static let namespacesBesideHead =
++        [
++            "model.language_model", "model.vision_tower", "vision_tower", "model.visual",
++            "model.llm.layers", "model.llm.attn_res", "model.llm.embed", "model.llm.embed_norm",
++            "model.llm.norm", "model.llm.middle_cycle_cross_pass_queries",
++            "model.llm.middle_cycle_cross_pass_kv_queries",
++        ] + Inkling2FusedCheckpoint.namespacesBesideHead
+ 
+     private static let originalNamespaces = ["model.llm.", "model.visual."]
+ 
+diff --git a/Libraries/MLXVLM/Models/Inkling2FusedCheckpoint.swift b/Libraries/MLXVLM/Models/Inkling2FusedCheckpoint.swift
+new file mode 100644
+index 0000000..47e2050
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/Inkling2FusedCheckpoint.swift
+@@ -0,0 +1,193 @@
++// Copyright © 2026 Apple Inc.
++// The tensor names and row orders follow oMLX (https://github.com/jundot/omlx),
++// Copyright 2025 oMLX contributors, licensed under the Apache License, Version 2.0.
++
++import Foundation
++import MLX
++import MLXLMCommon
++
++/// The Inkling 2 layout of oMLX's quantizer, which stacks the projections of a layer by rows.
++///
++/// Quantization works on groups within a row, so a stacked tensor splits by rows without loss.
++enum Inkling2FusedCheckpoint {
++    /// Every namespace of the model except its vocabulary head.
++    static let namespacesBesideHead = [
++        "model.layers", "model.embed", "model.embed_norm", "model.norm", "model.final_input",
++        "vision_tower",
++    ]
++
++    private static let visionPrefixes = [
++        "vision_tower.backbone.", "vision_tower.proj_in.", "vision_tower.proj_out.",
++    ]
++
++    /// The names of the tensors that need no split. They carry no `model.` scope, because the
++    /// loader looks up the quantization of a layer by its module path.
++    private static let names = CheckpointNameMapping([
++        .replaceMatches(#"^model\.embed(\.|$)"#, with: "language_model.embed_tokens$1"),
++        .replaceMatches(
++            #"^model\.(layers|embed_norm|norm|final_input)\."#, with: "language_model.$1."),
++        .replaceMatches(#"\.attn_input\."#, with: ".attention_input."),
++        .replaceMatches(#"\.attn_norm\."#, with: ".input_layernorm."),
++        .replaceMatches(#"\.(q|k|v)_input_norm\."#, with: ".$1_input_layernorm."),
++        .replaceMatches(#"\.mlp_norm\."#, with: ".post_attention_layernorm."),
++        .replaceMatches(#"\.attn_conv$"#, with: ".post_attention_convolution.conv1d.weight"),
++        .replaceMatches(#"\.mlp_conv$"#, with: ".post_mlp_convolution.conv1d.weight"),
++        .replaceMatches(#"\.attn\.(k|v)_conv$"#, with: ".self_attn.$1_sconv.conv1d.weight"),
++        .replaceMatches(#"\.attn\.(k|v)_static$"#, with: ".self_attn.$1_sconv.static_weight"),
++        .replaceMatches(#"\.attn\.q_scale$"#, with: ".self_attn.q_l2_clip.scale"),
++        .replaceMatches(#"\.attn\.r_scale$"#, with: ".self_attn.rel_l2_clip.scale"),
++        .replaceMatches(#"\.attn\.rel_proj$"#, with: ".self_attn.rel_logits_proj.proj"),
++        .replaceMatches(#"\.attn\."#, with: ".self_attn."),
++        .replaceMatches(#"\.mlp\.router_weight$"#, with: ".mlp.gate.weight"),
++        .replaceMatches(#"\.mlp\.router_bias$"#, with: ".mlp.gate.e_score_correction_bias"),
++        .replaceMatches(#"\.experts\.w13(\.|$)"#, with: ".experts.gate_up_proj$1"),
++        .replaceMatches(#"\.experts\.w2(\.|$)"#, with: ".experts.down_proj$1"),
++    ])
++
++    /// The converted name of a tensor or layer that needs no split.
++    static func convertedName(_ name: String) -> String? {
++        if visionPrefixes.contains(where: name.hasPrefix) {
++            // The vision tower keeps the names of Thinking Machines' layout.
++            return Inkling2Checkpoint.convertedName(
++                "model.visual." + name.dropFirst("vision_tower.".count))
++        }
++        return names.mapName(name)
++    }
++
++    /// `checkpoint` in the converted layout, or unchanged when it has another layout.
++    static func converting(
++        _ checkpoint: ModelCheckpoint, configuration: Inkling2TextConfiguration
++    ) throws -> ModelCheckpoint {
++        guard checkpoint.weights.keys.contains(where: isFused) else { return checkpoint }
++        var checkpoint = checkpoint
++        for layer in 0 ..< configuration.hiddenLayers {
++            for (source, parts) in stackedProjections(configuration, layer: layer) {
++                try split("model.layers.\(layer).attn.\(source)", into: parts, in: &checkpoint)
++            }
++            splitMessageGates("model.layers.\(layer)", in: &checkpoint.weights)
++        }
++        try stackMessageQueries(configuration, in: &checkpoint.weights)
++
++        checkpoint = try checkpoint.mapNames(convertedName)
++        for (name, value) in checkpoint.weights {
++            if name.hasSuffix(".conv1d.weight"), value.ndim == 2 {
++                checkpoint.weights[name] = value.expandedDimensions(axis: -1)
++            } else if name.hasSuffix("_input.query"), value.ndim == 2, value.dim(0) == 1 {
++                checkpoint.weights[name] = value.squeezed(axis: 0)
++            }
++        }
++        return checkpoint
++    }
++
++    private static func isFused(_ name: String) -> Bool {
++        name.hasPrefix("model.layers.") || name.hasPrefix("model.embed.")
++            || visionPrefixes.contains(where: name.hasPrefix)
++    }
++
++    /// The stacked projections of a layer, with the name and row count of each part.
++    private static func stackedProjections(
++        _ configuration: Inkling2TextConfiguration, layer: Int
++    ) -> [(source: String, parts: [(name: String, rows: Int)])] {
++        if configuration.isSliding(layer) {
++            let heads = configuration.slidingAttentionHeads
++            let queryRows = heads * configuration.slidingHeadDim
++            let keyRows = configuration.slidingKVHeads * configuration.slidingHeadDim
++            return [
++                (
++                    "in_proj",
++                    [
++                        ("q_proj", queryRows), ("k_proj", keyRows), ("v_proj", keyRows),
++                        ("r_proj", heads * configuration.relativeDim), ("gate_proj", queryRows),
++                        ("sink_proj", heads),
++                    ]
++                )
++            ]
++        }
++        let heads = configuration.attentionHeads
++        let queryRows = heads * configuration.headDim
++        let keyRows = configuration.kvHeads * configuration.headDim
++        let tapRows = configuration.kvHeads * configuration.convolutionKernelSize
++        return [
++            (
++                "q_proj",
++                [
++                    ("q_proj", queryRows), ("r_proj", heads * configuration.relativeDim),
++                    ("gate_proj", queryRows), ("sink_proj", heads),
++                ]
++            ),
++            ("k_proj", [("k_proj", keyRows), ("k_sconv.weight_proj", tapRows)]),
++            ("v_proj", [("v_proj", keyRows), ("v_sconv.weight_proj", tapRows)]),
++        ]
++    }
++
++    /// Splits the tensors at `path` by rows, and gives each part the quantization of the whole.
++    private static func split(
++        _ path: String, into parts: [(name: String, rows: Int)],
++        in checkpoint: inout ModelCheckpoint
++    ) throws {
++        let parent = path.prefix(upTo: path.lastIndex(of: ".")!)
++        let rows = parts.reduce(0) { $0 + $1.rows }
++        for kind in ["weight", "scales", "biases"] {
++            guard let value = checkpoint.weights.removeValue(forKey: "\(path).\(kind)") else {
++                continue
++            }
++            guard value.dim(0) == rows else {
++                throw ModelFactoryError.invalidConfiguration(
++                    "\(path).\(kind) has \(value.dim(0)) rows, but Inkling 2 needs \(rows).")
++            }
++            var start = 0
++            for part in parts {
++                checkpoint.weights["\(parent).\(part.name).\(kind)"] =
++                    value[start ..< start + part.rows]
++                start += part.rows
++            }
++        }
++        if let perLayer = checkpoint.perLayerQuantization,
++            let setting = perLayer.perLayerQuantization[path]
++        {
++            var settings = perLayer.perLayerQuantization
++            settings[path] = nil
++            for part in parts { settings["\(parent).\(part.name)"] = setting }
++            checkpoint.perLayerQuantization = .init(
++                quantization: perLayer.quantization, perLayerQuantization: settings)
++        }
++    }
++
++    /// The message gates in the order attention, key, value, MLP.
++    ///
++    /// `loop_down` is `[4, 2, D, r]`, with the input before the message. `loop_gain_forget` is
++    /// `[4, r, 2 * D]`, with the gain before the forget gate.
++    private static func splitMessageGates(_ layer: String, in weights: inout [String: MLXArray]) {
++        let down = weights.removeValue(forKey: "\(layer).loop_down")
++        let gates = weights.removeValue(forKey: "\(layer).loop_gain_forget")
++        for (index, name) in ["q", "k", "v", "mlp"].enumerated() {
++            let path = "\(layer).\(name)_message_gate"
++            if let down {
++                weights["\(path).down_proj.weight"] =
++                    down[index].transposed(2, 0, 1).reshaped(down.dim(3), -1)
++            }
++            if let gates {
++                let halves = gates[index].split(parts: 2, axis: -1)
++                weights["\(path).message_gate_proj.weight"] = halves[0].T
++                weights["\(path).forget_gate_proj.weight"] = halves[1].T
++            }
++        }
++    }
++
++    /// Stacks the message queries of the loop core layers.
++    private static func stackMessageQueries(
++        _ configuration: Inkling2TextConfiguration, in weights: inout [String: MLXArray]
++    ) throws {
++        guard let core = configuration.loop?.core else { return }
++        let queries = core.compactMap {
++            weights.removeValue(forKey: "model.layers.\($0).loop_message.query")
++        }
++        // An on-demand load of the vision tower reads none of them.
++        guard !queries.isEmpty else { return }
++        guard queries.count == core.count else {
++            throw ModelFactoryError.invalidConfiguration(
++                "Inkling 2 needs loop_message.query for each of its \(core.count) loop layers.")
++        }
++        weights["language_model.message_input.query"] = stacked(queries)
++    }
++}
+diff --git a/Tests/MLXLMTests/Inkling2Tests.swift b/Tests/MLXLMTests/Inkling2Tests.swift
+index 0723957..ab1077a 100644
+--- a/Tests/MLXLMTests/Inkling2Tests.swift
++++ b/Tests/MLXLMTests/Inkling2Tests.swift
+@@ -1543,6 +1543,193 @@ struct Inkling2CheckpointTests {
+         }
+     }
+ 
++    /// The parameters of a tiny model, stacked as oMLX's quantizer writes them.
++    private static func fused(_ model: Inkling2) -> [String: MLXArray] {
++        var source = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        var result = [String: MLXArray]()
++        func take(_ name: String) -> MLXArray { source.removeValue(forKey: name)! }
++
++        result["lm_head.weight"] = take("lm_head.weight")
++        result["model.embed.weight"] = take("language_model.embed_tokens.weight")
++        result["model.embed_norm.weight"] = take("language_model.embed_norm.weight")
++        result["model.norm.weight"] = take("language_model.norm.weight")
++        result["model.final_input.query"] = take("language_model.final_input.query")
++            .reshaped(1, -1)
++        let messages = take("language_model.message_input.query")
++        for index in 0 ..< messages.dim(0) {
++            // The loop core of the tiny model starts at layer 2.
++            result["model.layers.\(index + 2).loop_message.query"] = messages[index]
++        }
++
++        for layer in 0 ..< 6 {
++            let old = "language_model.layers.\(layer)"
++            let new = "model.layers.\(layer)"
++            func stack(_ names: [String]) -> MLXArray {
++                concatenated(names.map { take("\(old).self_attn.\($0).weight") })
++            }
++            if [0, 1, 2, 4].contains(layer) {
++                result["\(new).attn.in_proj.weight"] = stack([
++                    "q_proj", "k_proj", "v_proj", "r_proj", "gate_proj", "sink_proj",
++                ])
++                for name in ["k", "v"] {
++                    result["\(new).attn.\(name)_conv"] =
++                        take("\(old).self_attn.\(name)_sconv.conv1d.weight").squeezed(axis: -1)
++                }
++                result["\(new).attn_norm.weight"] = take("\(old).input_layernorm.weight")
++            } else {
++                result["\(new).attn.q_proj.weight"] = stack([
++                    "q_proj", "r_proj", "gate_proj", "sink_proj",
++                ])
++                for name in ["k", "v"] {
++                    result["\(new).attn.\(name)_proj.weight"] = stack([
++                        "\(name)_proj", "\(name)_sconv.weight_proj",
++                    ])
++                    result["\(new).attn.\(name)_static"] = take(
++                        "\(old).self_attn.\(name)_sconv.static_weight")
++                }
++                for name in ["q", "k", "v"] {
++                    result["\(new).\(name)_input_norm.weight"] = take(
++                        "\(old).\(name)_input_layernorm.weight")
++                }
++            }
++            for (from, to) in [
++                ("self_attn.o_proj.weight", "attn.o_proj.weight"),
++                ("self_attn.q_l2_clip.scale", "attn.q_scale"),
++                ("self_attn.rel_l2_clip.scale", "attn.r_scale"),
++                ("self_attn.rel_logits_proj.proj", "attn.rel_proj"),
++                ("post_attention_layernorm.weight", "mlp_norm.weight"),
++                ("mlp.gate.weight", "mlp.router_weight"),
++                ("mlp.gate.e_score_correction_bias", "mlp.router_bias"),
++                ("mlp.experts.gate_up_proj.weight", "mlp.experts.w13.weight"),
++                ("mlp.experts.gate_up_proj.scales", "mlp.experts.w13.scales"),
++                ("mlp.experts.gate_up_proj.global_scale", "mlp.experts.w13.global_scale"),
++                ("mlp.experts.down_proj.weight", "mlp.experts.w2.weight"),
++                ("mlp.experts.down_proj.scales", "mlp.experts.w2.scales"),
++                ("mlp.experts.down_proj.global_scale", "mlp.experts.w2.global_scale"),
++            ] {
++                result["\(new).\(to)"] = take("\(old).\(from)")
++            }
++            result["\(new).attn_conv"] =
++                take("\(old).post_attention_convolution.conv1d.weight").squeezed(axis: -1)
++            result["\(new).mlp_conv"] =
++                take("\(old).post_mlp_convolution.conv1d.weight").squeezed(axis: -1)
++            for (from, to) in [("attention_input", "attn_input"), ("mlp_input", "mlp_input")] {
++                guard let query = source.removeValue(forKey: "\(old).\(from).query") else {
++                    continue
++                }
++                result["\(new).\(to).query"] = query.reshaped(-1, 64)
++            }
++            if layer == 2 || layer == 3 {
++                let gates = ["q", "k", "v", "mlp"].map { "\(old).\($0)_message_gate" }
++                result["\(new).loop_down"] = stacked(
++                    gates.map {
++                        take("\($0).down_proj.weight").reshaped(8, 2, 64).transposed(1, 2, 0)
++                    })
++                result["\(new).loop_gain_forget"] = stacked(
++                    gates.map {
++                        concatenated(
++                            [
++                                take("\($0).message_gate_proj.weight").T,
++                                take("\($0).forget_gate_proj.weight").T,
++                            ], axis: -1)
++                    })
++            }
++        }
++        #expect(source.isEmpty, "not in oMLX's layout: \(source.keys.sorted())")
++        return result
++    }
++
++    @Test("oMLX's stacked layout splits into the converted layout")
++    func fusedLayout() throws {
++        let model = try Inkling2ModelTests.makeModel()
++        let expected = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        let weights = try model.prepareCheckpoint(
++            ModelCheckpoint(weights: Self.fused(model))
++        ).weights
++
++        #expect(Set(weights.keys) == Set(expected.keys))
++        for (name, value) in expected {
++            let actual = try #require(weights[name], "\(name)")
++            #expect(actual.shape == value.shape && actual.dtype == value.dtype, "\(name)")
++            #expect(arrayEqual(actual, value).item(Bool.self), "\(name)")
++        }
++    }
++
++    @Test("Each part of a quantized stack keeps its rows and the quantization of the stack")
++    func quantizedFusedLayout() throws {
++        let model = try Inkling2ModelTests.makeModel()
++        let expected = Dictionary(uniqueKeysWithValues: model.parameters().flattened())
++        var weights = Self.fused(model)
++        // Layers 3 and 5 read all positions, the others a window.
++        let stacks =
++            ["model.embed"]
++            + (0 ..< 6).flatMap { layer in
++                ([3, 5].contains(layer) ? ["q_proj", "k_proj", "v_proj"] : ["in_proj"]).map {
++                    "model.layers.\(layer).attn.\($0)"
++                }
++            }
++        for path in stacks {
++            let (weight, scales, biases) = MLX.quantized(
++                weights["\(path).weight"]!, groupSize: 32, bits: 8)
++            weights["\(path).weight"] = weight
++            weights["\(path).scales"] = scales
++            weights["\(path).biases"] = biases
++        }
++        let setting = BaseConfiguration.Quantization(groupSize: 32, bits: 8)
++        let checkpoint = try model.prepareCheckpoint(
++            ModelCheckpoint(
++                weights: weights,
++                perLayerQuantization: .init(
++                    quantization: .init(groupSize: 64, bits: 4),
++                    perLayerQuantization: Dictionary(
++                        uniqueKeysWithValues: stacks.map { ($0, .quantize(setting)) }))))
++
++        let layers = "language_model.layers"
++        for path in [
++            "language_model.embed_tokens", "\(layers).0.self_attn.q_proj",
++            "\(layers).0.self_attn.k_proj", "\(layers).0.self_attn.v_proj",
++            "\(layers).0.self_attn.r_proj", "\(layers).0.self_attn.gate_proj",
++            "\(layers).0.self_attn.sink_proj", "\(layers).3.self_attn.q_proj",
++            "\(layers).3.self_attn.sink_proj", "\(layers).3.self_attn.k_proj",
++            "\(layers).3.self_attn.k_sconv.weight_proj",
++            "\(layers).3.self_attn.v_sconv.weight_proj",
++        ] {
++            let (weight, scales, biases) = MLX.quantized(
++                expected["\(path).weight"]!, groupSize: 32, bits: 8)
++            for (kind, value) in [("weight", weight), ("scales", scales), ("biases", biases!)] {
++                let actual = try #require(checkpoint.weights["\(path).\(kind)"], "\(path)")
++                #expect(arrayEqual(actual, value).item(Bool.self), "\(path).\(kind)")
++            }
++            let quantization = checkpoint.perLayerQuantization?.quantization(layer: path)
++            #expect(quantization == setting, "\(path)")
++        }
++
++        // The strict update of a load accepts every tensor.
++        let loaded = try Inkling2ModelTests.makeModel()
++        try applyCheckpoint(checkpoint, to: loaded)
++    }
++
++    @Test("A stack with the wrong number of rows is refused")
++    func fusedLayoutRows() throws {
++        let model = try Inkling2ModelTests.makeModel()
++        #expect(throws: ModelFactoryError.self) {
++            try model.prepareCheckpoint(
++                ModelCheckpoint(weights: [
++                    "model.layers.0.attn.in_proj.weight": MLXArray.zeros([7, 64])
++                ]))
++        }
++    }
++
++    @Test("The vision tower of oMLX's layout keeps Thinking Machines' names")
++    func fusedVisionNames() {
++        #expect(
++            Inkling2FusedCheckpoint.convertedName("vision_tower.backbone.layers.0.ln_1.bias")
++                == "model.vision_tower.layers.0.layernorm_before.bias")
++        #expect(
++            Inkling2FusedCheckpoint.convertedName("vision_tower.proj_out.weight")
++                == "model.vision_tower.merger.linear_2.weight")
++    }
++
+     @Test("The drafter folds the head of Thinking Machines' layout")
+     func drafterReadsOriginalHead() throws {
+         let configuration = try JSONDecoder().decode(

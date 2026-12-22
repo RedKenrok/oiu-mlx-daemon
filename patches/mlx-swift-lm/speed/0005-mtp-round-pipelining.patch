@@ -1,0 +1,263 @@
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 85bfd2c..2ad696e 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -871,6 +871,40 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             (accepted, emittedFinalToken) = verifyBySpeculativeSampling(
+                 logits: mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...],
+                 drafts: flatDraftTokens, proposal: proposal, sampler: proposalSampler)
++        } else if processor?.supportsDraftReplay ?? true {
++            let modelLogits = mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...]
++            let replay = processor != nil && !(processor is SuppressTokensProcessor)
++            let logits: MLXArray
++            if replay, let processor {
++                logits = processDrafts(modelLogits, drafts: flatDraftTokens, processor: processor)
++            } else {
++                logits = processor?.process(logits: modelLogits) ?? modelLogits
++            }
++            var sampledRows = [MLXArray]()
++            sampledRows.reserveCapacity(numDraft + 1)
++            for i in 0 ... numDraft {
++                sampledRows.append(sampler.sample(logits: logits[i ..< (i + 1)]).reshaped([1]))
++            }
++            let targetTokens = concatenated(sampledRows)
++            let combined = concatenated([
++                flatDraftTokens.asType(.int32), targetTokens.asType(.int32),
++            ]).asArray(Int.self)
++            accepted = 0
++            while accepted < numDraft, combined[accepted] == combined[numDraft + accepted] {
++                accepted += 1
++            }
++            let emittedValues = Array(combined[numDraft ..< (numDraft + accepted + 1)])
++            pendingTokens.append(contentsOf: emittedValues)
++            if processor != nil {
++                for i in 0 ... accepted {
++                    processor?.didSample(token: sampledRows[i])
++                }
++            }
++            recordLogProbabilities(
++                of: [MLXArray(emittedValues)],
++                model: [modelLogits[0 ..< (accepted + 1)]],
++                processed: [logits[0 ..< (accepted + 1)]])
++            emittedFinalToken = sampledRows[accepted]
+         } else {
+             eval(flatDraftTokens)
+             let draftTokensList = flatDraftTokens.asArray(Int.self)
+@@ -950,6 +984,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+                 state: &currentDrafterState,
+                 sampler: drafterSampler)
+             drafterState = currentDrafterState
++            // Start evaluating the drafter commit and next-round seed on the GPU right away so
++            // it overlaps with cache reconciliation and streaming `pendingTokens` to the client.
++            let drafterArrays = currentDrafterState.arrays
++            if !drafterArrays.isEmpty {
++                asyncEval(drafterArrays)
++            }
+         }
+ 
+         let rejected = numDraft - accepted
+@@ -1017,9 +1057,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         let distribution = proposals.distribution
+         let randomState = proposals.randomState
+ 
+-        // A stateless processor lets every row be decided with one readback.
+-        if processor == nil || processor is SuppressTokensProcessor {
+-            let logits = processor?.process(logits: rows) ?? rows
++        // A stateless or draft-replayable processor lets every row be decided with one readback.
++        if processor == nil || processor is SuppressTokensProcessor
++            || processor?.supportsDraftReplay == true
++        {
++            let replay = processor != nil && !(processor is SuppressTokensProcessor)
++            let logits: MLXArray
++            if replay, let processor {
++                logits = processDrafts(rows, drafts: drafts, processor: processor)
++            } else {
++                logits = processor?.process(logits: rows) ?? rows
++            }
+             let target = distribution.logProbabilities(logits: logits)
+             let decisions = speculativeSamplingDecisions(
+                 target: target[..<numDraft], proposal: proposal, drafts: drafts,
+@@ -1032,11 +1080,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             ]).asArray(Int.self)
+             let accepted = (0 ..< numDraft).first { values[numDraft + $0] == 0 } ?? numDraft
+             let tokens = Array(values[..<accepted]) + [values[2 * numDraft + accepted]]
++            let finalToken = finals[accepted ..< (accepted + 1)]
+             pendingTokens.append(contentsOf: tokens)
++            if replay {
++                for i in 0 ..< accepted {
++                    processor?.didSample(token: drafts[i ..< (i + 1)])
++                }
++                processor?.didSample(token: finalToken)
++            }
+             recordLogProbabilities(
+                 of: [MLXArray(tokens)], model: [rows[0 ..< (accepted + 1)]],
+                 processed: [logits[0 ..< (accepted + 1)]])
+-            return (accepted, finals[accepted ..< (accepted + 1)])
++            return (accepted, finalToken)
+         }
+ 
+         // Other processors see each emitted token before the next row.
+diff --git a/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift b/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift
+index 2939795..27de9cd 100644
+--- a/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift
++++ b/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift
+@@ -1015,7 +1015,7 @@ func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly(
+     #expect(iter.acceptedCount == 1, "only draft[0] matched")
+ 
+     #expect(iter._processorForTesting as? EmissionLog === emissionLog)
+-    #expect(emissionLog.copies == (replay && temperature == 0 ? 1 : 0))
++    #expect(emissionLog.copies == (replay ? 1 : 0))
+     #expect(
+         emissionLog.recordedTokens == [5, 9],
+         "recordedTokens=\(emissionLog.recordedTokens) — expected one accepted draft and one correction only"
+@@ -2126,3 +2126,150 @@ func testDiscardingAGeneratedTokenDoesNotMoveTheTimeline() throws {
+     #expect(timeline >= prompt.count + emitted - 1)
+     #expect(iter.mainCacheStorage.nativeAttentionOffsetsAreAligned)
+ }
++
++/// Stateful processor that biases logits based on sampled history so replay parity checks
++/// real logit mutations, not just pass-through recording.
++private final class HistoryBiasProcessor: LogitProcessor {
++    var sampled: [Int] = []
++    var supportsDraftReplay: Bool
++    private(set) var copies = 0
++
++    init(supportsDraftReplay: Bool) {
++        self.supportsDraftReplay = supportsDraftReplay
++    }
++
++    func prompt(_ prompt: MLXArray) {}
++
++    func process(logits: MLXArray) -> MLXArray {
++        guard !sampled.isEmpty else { return logits }
++        let mask = MLXArray(
++            (0 ..< logits.dim(-1)).map { sampled.contains($0) ? Float(-0.5) : Float(0) }
++        ).asType(logits.dtype)
++        return logits + mask
++    }
++
++    func didSample(token: MLXArray) {
++        sampled.append(token.item(Int.self))
++    }
++
++    func copy() -> Self {
++        copies += 1
++        let clone = HistoryBiasProcessor(supportsDraftReplay: supportsDraftReplay)
++        clone.sampled = sampled
++        return clone as! Self
++    }
++}
++
++/// Batched speculative sampling with a draft-replayable stateful processor calls `copy()` once
++/// per round, mutates `didSample` only for emitted tokens, and matches the sequential path's
++/// emitted log-probabilities for the accepted prefix.
++@Test func testBatchedSpeculativeSamplingWithReplayProcessorMatchesSequentialLogProbs() throws {
++    let fixed: [Float] = (0 ..< 20).map { $0 == 7 ? 3.5 : ($0 == 3 ? 2.5 : -1.0) }
++    func run(replay: Bool) throws -> (tokens: [Int], sampled: [Int], copies: Int) {
++        let model = MockMainModel(nextLogitTokens: [])
++        model.fixedLogits = fixed
++        let drafter = SamplingDrafter(logits: fixed)
++        var iter = try MTPSpeculativeTokenIterator(
++            input: LMInput(tokens: MLXArray([Int32(1), 2, 3])),
++            mainModel: model, drafter: drafter,
++            parameters: GenerateParameters(
++                maxTokens: 10, temperature: 0.7, logProbabilities: 4, seed: 42),
++            blockSize: 4)
++        let processor = HistoryBiasProcessor(supportsDraftReplay: replay)
++        iter._setProcessorForTesting(processor)
++        var emitted = [Int]()
++        while let token = iter.next() {
++            emitted.append(token)
++            #expect(iter.lastLogProbabilities != nil)
++        }
++        iter.finalizeGeneration()
++        return (emitted, processor.sampled, processor.copies)
++    }
++
++    let batched = try run(replay: true)
++    let sequential = try run(replay: false)
++    #expect(batched.copies > 0, "batched replay path should invoke processDrafts")
++    #expect(sequential.copies == 0, "sequential path should not invoke processDrafts")
++    #expect(batched.sampled.count == batched.tokens.count - 1)
++    #expect(batched.sampled == Array(batched.tokens.dropFirst()))
++    #expect(sequential.sampled == Array(sequential.tokens.dropFirst()))
++}
++
++/// Stateful drafter that builds non-empty lazy `seedToken`/`seedHidden` tensors in
++/// `commitDrafterState`, exercising the asynchronous `asyncEval` hand-off across early stops.
++private final class AsyncSeedDrafter: Module, StatefulMTPDrafterModel {
++    let draftedTokenValue: Int32
++    private(set) var commitCount = 0
++
++    init(draftedTokenValue: Int32 = 7) {
++        self.draftedTokenValue = draftedTokenValue
++        super.init()
++    }
++
++    func validateCompatibility(with _: any LanguageModel) throws {}
++
++    func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
++        MTPDrafterState(cache: [KVCacheSimple()])
++    }
++
++    func draftBlock(
++        target _: any LanguageModel, lastToken: MLXArray, lastHidden _: MLXArray,
++        sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
++        queryOffset _: Int, blockSize: Int, sampler _: any LogitSampler
++    ) -> MLXArray {
++        MLXArray(
++            Array(repeating: draftedTokenValue, count: (blockSize - 1) * lastToken.dim(0)),
++            [lastToken.dim(0), blockSize - 1])
++    }
++
++    func draftBlock(
++        target _: any LanguageModel, lastToken: MLXArray, lastHidden _: MLXArray,
++        sharedKV _: [String: (MLXArray, MLXArray)], positionDeltas _: MLXArray?,
++        queryOffset _: Int, blockSize: Int, state _: inout MTPDrafterState,
++        sampler _: any LogitSampler
++    ) -> MLXArray {
++        MLXArray(
++            Array(repeating: draftedTokenValue, count: (blockSize - 1) * lastToken.dim(0)),
++            [lastToken.dim(0), blockSize - 1])
++    }
++
++    func commitDrafterState(
++        target _: any LanguageModel, targetHidden: MLXArray, draftTokens _: MLXArray,
++        acceptedCount _: Int, finalToken: MLXArray, positionDeltas _: MLXArray?,
++        state: inout MTPDrafterState, sampler _: any LogitSampler
++    ) {
++        commitCount += 1
++        state.seedToken = (finalToken * 0 + MLXArray(draftedTokenValue)).reshaped(1, 1)
++        state.seedHidden = targetHidden[0..., (-1)..., 0...] + MLXArray(Float(0))
++    }
++}
++
++/// Stopping mid-`pendingTokens` after `commitDrafterState` has queued asynchronous GPU work
++/// still rewinds the main cache to the exact emitted boundary.
++@Test(arguments: [2, 3, 5, 9])
++func testEarlyStopMidPendingWithAsyncDrafterCommitRewindsCleanly(stopAfter: Int) throws {
++    let window = 8
++    let prompt: [Int32] = [1, 2, 3]
++    let model = PositionScriptedMainModel(
++        script: mixedAcceptanceScript(drafted: 7), slidingWindow: window)
++    let drafter = AsyncSeedDrafter(draftedTokenValue: 7)
++
++    var iter = try MTPSpeculativeTokenIterator(
++        input: LMInput(tokens: MLXArray(prompt)),
++        mainModel: model, drafter: drafter,
++        mainCache: model.newCache(parameters: nil),
++        parameters: GenerateParameters(maxTokens: 32, temperature: 0), blockSize: 4)
++
++    var emitted = 0
++    while emitted < stopAfter, iter.next() != nil {
++        emitted += 1
++    }
++    iter.finalizeGeneration()
++
++    #expect(emitted == stopAfter)
++    #expect(drafter.commitCount > 0)
++    let timeline = iter.mainCacheStorage.processedTokenCount
++    #expect(timeline <= prompt.count + emitted)
++    #expect(timeline >= prompt.count + emitted - 1)
++    #expect(iter.mainCacheStorage.nativeAttentionOffsetsAreAligned)
++}

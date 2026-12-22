@@ -1,0 +1,31 @@
+# Swift Package Manager and Xcode build output
+.build/
+.swiftpm/
+**/.dd/
+*.xcodeproj/
+xcuserdata/
+DerivedData/
+
+# Coverage data written by instrumented test runs
+*.profraw
+*.profdata
+
+# Build logs
+*.log
+
+# Raw output of the comparisons and Python bytecode stay local on the machine that produced them.
+comparisons/out/
+__pycache__/
+
+# Personal Claude Code settings stay on each machine.
+.claude/settings.local.json
+
+# Credentials stay local, such as an API key for the HTTPS listener.
+.env
+.env.*
+
+# Release packaging output
+dist/
+
+# macOS
+.DS_Store

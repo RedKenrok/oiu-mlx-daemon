@@ -1,0 +1,697 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 1513c63..7a03c26 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -599,6 +599,8 @@ final class Qwen35Attention: Module {
+     @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
+     @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
+ 
++    private let fusedQKV = FusedQuantizedLinearProjectionCache()
++
+     let rope: RoPELayer
+ 
+     init(_ args: Qwen35TextConfiguration) {
+@@ -631,6 +633,53 @@ final class Qwen35Attention: Module {
+         super.init()
+     }
+ 
++    @discardableResult
++    override func update(
++        parameters: ModuleParameters, verify: VerifyUpdate,
++        path: [String] = [], modulePath: [String] = []
++    ) throws -> Self {
++        let replacesProjection = parameters.flattened().contains { key, _ in
++            key.hasPrefix("q_proj.") || key.hasPrefix("k_proj.") || key.hasPrefix("v_proj.")
++        }
++        defer {
++            if replacesProjection {
++                fusedQKV.invalidate()
++            }
++        }
++        return try super.update(
++            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
++    }
++
++    override func updateModule(key: String, _ value: Any) throws {
++        defer {
++            if key == "q_proj" || key == "k_proj" || key == "v_proj" {
++                fusedQKV.invalidate()
++            }
++        }
++        try super.updateModule(key: key, value)
++    }
++
++    var hasFusedProjection: Bool { fusedQKV.isPrepared }
++
++    var fusedProjectionTraceState: [Module] {
++        fusedQKV.fused.map { [$0] } ?? []
++    }
++
++    @discardableResult
++    func prepareFusedProjection() throws -> Bool {
++        try fusedQKV.prepare(
++            enabled: true,
++            linears: [qProj, kProj, vProj]
++        ) { sourceViews in
++            try update(
++                modules: ModuleChildren(values: [
++                    "q_proj": .value(sourceViews[0]),
++                    "k_proj": .value(sourceViews[1]),
++                    "v_proj": .value(sourceViews[2]),
++                ]), verify: [])
++        }
++    }
++
+     func callAsFunction(
+         _ x: MLXArray, mask: MLXFast.ScaledDotProductAttentionMaskMode, cache: KVCache?,
+         positionOffset: Int? = nil
+@@ -660,14 +709,25 @@ final class Qwen35Attention: Module {
+         let B = x.dim(0)
+         let L = x.dim(1)
+ 
+-        let qProjOutput = qProj(x)
++        let qProjOutput: MLXArray
++        var keys: MLXArray
++        var values: MLXArray
++        if let fused = fusedQKV.fused {
++            let projected = fused(x)
++            let qEnd = qProj.shape.0
++            let kEnd = qEnd + kProj.shape.0
++            qProjOutput = projected[0..., 0..., ..<qEnd]
++            keys = projected[0..., 0..., qEnd ..< kEnd]
++            values = projected[0..., 0..., kEnd...]
++        } else {
++            qProjOutput = qProj(x)
++            keys = kProj(x)
++            values = vProj(x)
++        }
+         let qSplit = qProjOutput.reshaped(B, L, attentionHeads, -1).split(parts: 2, axis: -1)
+         var queries = qSplit[0]
+         let gate = qSplit[1].reshaped(B, L, -1)
+ 
+-        var keys = kProj(x)
+-        var values = vProj(x)
+-
+         queries = qNorm(queries).transposed(0, 2, 1, 3)
+         keys = kNorm(keys.reshaped(B, L, kvHeads, -1)).transposed(0, 2, 1, 3)
+         values = values.reshaped(B, L, kvHeads, -1).transposed(0, 2, 1, 3)
+@@ -727,10 +787,21 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
+         return compiledForward(self, x)
+     }
+ 
+-    /// The body stays inside this block, so the trace's default state (the
+-    /// block's own weights) is complete.
+-    private let compiledForward = CompiledTrace<Qwen35SparseMoeBlock> { block, arguments in
+-        [block.forward(arguments[0])]
++    /// The body stays inside this block, so the trace's state includes the
++    /// block's own weights plus the shared expert's fused projection if any.
++    private let compiledForward = CompiledTrace<Qwen35SparseMoeBlock>(
++        state: { [$0] + $0.sharedExpert.fusedProjectionTraceState },
++        body: { block, arguments in
++            [block.forward(arguments[0])]
++        })
++
++    var fusedProjectionTraceState: [Module] {
++        sharedExpert.fusedProjectionTraceState
++    }
++
++    @discardableResult
++    func prepareFusedProjection() throws -> Bool {
++        try sharedExpert.prepareFusedProjection()
+     }
+ 
+     /// The uncompiled body; an enclosing layer trace inlines it rather than
+@@ -839,27 +910,43 @@ final class Qwen35DecoderLayer: Module {
+ 
+     // MARK: - Compiled decode blocks
+ 
+-    // Every body stays inside this layer, so each trace's default state (the
+-    // layer's own weights) is complete.
++    // Every body stays inside this layer, so each trace's state includes the
++    // layer's own weights plus any fused projections it owns.
++    var fusedProjectionTraceState: [Module] {
++        var extra = [Module]()
++        if let linearAttn { extra += linearAttn.fusedProjectionTraceState }
++        if let selfAttn { extra += selfAttn.fusedProjectionTraceState }
++        if let denseMLP = mlp as? Qwen3NextMLP {
++            extra += denseMLP.fusedProjectionTraceState
++        } else if let moe = mlp as? Qwen35SparseMoeBlock {
++            extra += moe.fusedProjectionTraceState
++        }
++        return extra
++    }
++
+     private let compiledLinearLayer = CompiledTrace<Qwen35DecoderLayer>(
+-        state: { [$0] + ($0.linearAttn?.fusedProjectionTraceState ?? []) },
++        state: { [$0] + $0.fusedProjectionTraceState },
+         body: { layer, arguments in
+             let (out, newConvState, newRecState) = layer.linearLayerBody(
+                 x: arguments[0], convState: arguments[1], recState: arguments[2])
+             return [out, newConvState, newRecState]
+         })
+ 
+-    private let compiledAttentionPre = CompiledTrace<Qwen35DecoderLayer> { layer, arguments in
+-        let (queries, gate, keys, values) = layer.attentionPreBody(x: arguments[0])
+-        return [queries, gate, keys, values]
+-    }
++    private let compiledAttentionPre = CompiledTrace<Qwen35DecoderLayer>(
++        state: { [$0] + ($0.selfAttn?.fusedProjectionTraceState ?? []) },
++        body: { layer, arguments in
++            let (queries, gate, keys, values) = layer.attentionPreBody(x: arguments[0])
++            return [queries, gate, keys, values]
++        })
+ 
+-    private let compiledAttentionPost = CompiledTrace<Qwen35DecoderLayer> { layer, arguments in
+-        [
+-            layer.attentionPostBody(
+-                x: arguments[0], attention: arguments[1], gate: arguments[2])
+-        ]
+-    }
++    private let compiledAttentionPost = CompiledTrace<Qwen35DecoderLayer>(
++        state: { [$0] + $0.fusedProjectionTraceState },
++        body: { layer, arguments in
++            [
++                layer.attentionPostBody(
++                    x: arguments[0], attention: arguments[1], gate: arguments[2])
++            ]
++        })
+ 
+     /// GDN decode layer as one traced function. A compiled function must be
+     /// pure, so conv/recurrent state crosses the boundary explicitly.
+@@ -1141,12 +1228,12 @@ public class Qwen35TextModelInner: Module {
+         return [hiddenStates] + states
+     }
+ 
+-    /// The compile state of a trace that runs `indices`: each layer and, for
+-    /// a GDN layer, its fused projection.
++    /// The compile state of a trace that runs `indices`: each layer and any fused projections
++    /// it owns.
+     func traceState(forLayers indices: [Int]) -> [Module] {
+         indices.flatMap { index -> [Module] in
+             let layer = layers[index]
+-            return [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? [])
++            return [layer] + layer.fusedProjectionTraceState
+         }
+     }
+ 
+@@ -1538,6 +1625,14 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider,
+             if let linearAttn = layer.linearAttn {
+                 _ = try linearAttn.prepareFusedInputProjection()
+             }
++            if let selfAttn = layer.selfAttn {
++                _ = try selfAttn.prepareFusedProjection()
++            }
++            if let denseMLP = layer.mlp as? Qwen3NextMLP {
++                _ = try denseMLP.prepareFusedProjection()
++            } else if let moe = layer.mlp as? Qwen35SparseMoeBlock {
++                _ = try moe.prepareFusedProjection()
++            }
+         }
+     }
+ 
+diff --git a/Libraries/MLXLLM/Models/Qwen3Next.swift b/Libraries/MLXLLM/Models/Qwen3Next.swift
+index fb2f8d8..219ab25 100644
+--- a/Libraries/MLXLLM/Models/Qwen3Next.swift
++++ b/Libraries/MLXLLM/Models/Qwen3Next.swift
+@@ -136,14 +136,70 @@ final class Qwen3NextMLP: Module, UnaryLayer {
+     @ModuleInfo(key: "down_proj") var downProj: Linear
+     @ModuleInfo(key: "up_proj") var upProj: Linear
+ 
++    private let fusedGateUp = FusedQuantizedLinearProjectionCache()
++
+     init(dimensions: Int, hiddenDimensions: Int) {
+         _gateProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
+         _downProj.wrappedValue = Linear(hiddenDimensions, dimensions, bias: false)
+         _upProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
+     }
+ 
++    @discardableResult
++    override func update(
++        parameters: ModuleParameters, verify: VerifyUpdate,
++        path: [String] = [], modulePath: [String] = []
++    ) throws -> Self {
++        let replacesProjection = parameters.flattened().contains { key, _ in
++            key.hasPrefix("gate_proj.") || key.hasPrefix("up_proj.")
++        }
++        defer {
++            if replacesProjection {
++                fusedGateUp.invalidate()
++            }
++        }
++        return try super.update(
++            parameters: parameters, verify: verify, path: path, modulePath: modulePath)
++    }
++
++    override func updateModule(key: String, _ value: Any) throws {
++        defer {
++            if key == "gate_proj" || key == "up_proj" {
++                fusedGateUp.invalidate()
++            }
++        }
++        try super.updateModule(key: key, value)
++    }
++
++    var hasFusedProjection: Bool { fusedGateUp.isPrepared }
++
++    /// The fused gate+up projection as compile state for enclosing decode traces.
++    var fusedProjectionTraceState: [Module] {
++        fusedGateUp.fused.map { [$0] } ?? []
++    }
++
++    /// Build one physical quantized projection for `gate_proj` and `up_proj` while retaining
++    /// both named modules as storage-sharing views.
++    @discardableResult
++    func prepareFusedProjection() throws -> Bool {
++        try fusedGateUp.prepare(
++            enabled: true,
++            linears: [gateProj, upProj]
++        ) { sourceViews in
++            try update(
++                modules: ModuleChildren(values: [
++                    "gate_proj": .value(sourceViews[0]),
++                    "up_proj": .value(sourceViews[1]),
++                ]), verify: [])
++        }
++    }
++
+     func callAsFunction(_ x: MLXArray) -> MLXArray {
+-        downProj(swiGLU(gateProj(x), upProj(x)))
++        if let fused = fusedGateUp.fused {
++            let projected = fused(x)
++            let mid = gateProj.shape.0
++            return downProj(swiGLU(projected[.ellipsis, ..<mid], projected[.ellipsis, mid...]))
++        }
++        return downProj(swiGLU(gateProj(x), upProj(x)))
+     }
+ }
+ 
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index e20b25f..240d46b 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -428,6 +428,13 @@ public enum Qwen35Language {
+         @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
+         @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
+ 
++        private let fusedQKV = FusedQuantizedLinearProjectionCache()
++        private struct ProjectionTrace {
++            weak var value: (any CompiledTraceInvalidating)?
++        }
++        private let fusedProjectionTracesLock = NSLock()
++        private var fusedProjectionTraces: [ObjectIdentifier: ProjectionTrace] = [:]
++
+         let rotaryEmbedding: RotaryEmbedding
+         /// 1D RoPE used when all three M-RoPE axes are equal (text-only prefill and decode/verify steps), skipping 3D `positionIds` and `cos`/`sin` tensor construction on non-YaRN checkpoints.
+         let fastRope: RoPE?
+@@ -466,6 +473,71 @@ public enum Qwen35Language {
+             super.init()
+         }
+ 
++        @discardableResult
++        override func update(
++            parameters: ModuleParameters, verify: VerifyUpdate,
++            path: [String] = [], modulePath: [String] = []
++        ) throws -> Self {
++            let replacesProjection = parameters.flattened().contains { key, _ in
++                key.hasPrefix("q_proj.") || key.hasPrefix("k_proj.") || key.hasPrefix("v_proj.")
++            }
++            defer {
++                if replacesProjection {
++                    invalidateFusedProjection()
++                }
++            }
++            return try super.update(
++                parameters: parameters, verify: verify, path: path, modulePath: modulePath)
++        }
++
++        override func updateModule(key: String, _ value: Any) throws {
++            defer {
++                if key == "q_proj" || key == "k_proj" || key == "v_proj" {
++                    invalidateFusedProjection()
++                }
++            }
++            try super.updateModule(key: key, value)
++        }
++
++        var hasFusedProjection: Bool { fusedQKV.isPrepared }
++
++        func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
++            fusedProjectionTracesLock.withLock {
++                fusedProjectionTraces[ObjectIdentifier(trace)] = ProjectionTrace(value: trace)
++            }
++        }
++
++        private func invalidateFusedProjection() {
++            fusedQKV.invalidate()
++            let traces = fusedProjectionTracesLock.withLock {
++                let traces = fusedProjectionTraces.values.compactMap(\.value)
++                fusedProjectionTraces.removeAll()
++                return traces
++            }
++            for trace in traces {
++                trace.invalidate()
++            }
++        }
++
++        var fusedProjectionTraceState: [Module] {
++            fusedQKV.fused.map { [$0] } ?? []
++        }
++
++        @discardableResult
++        func prepareFusedProjection() throws -> Bool {
++            try fusedQKV.prepare(
++                enabled: true,
++                linears: [qProj, kProj, vProj]
++            ) { sourceViews in
++                try update(
++                    modules: ModuleChildren(values: [
++                        "q_proj": .value(sourceViews[0]),
++                        "k_proj": .value(sourceViews[1]),
++                        "v_proj": .value(sourceViews[2]),
++                    ]), verify: [])
++            }
++        }
++
+         func callAsFunction(
+             _ x: MLXArray,
+             mask: MLXArray?,
+@@ -492,14 +564,25 @@ public enum Qwen35Language {
+             let B = x.dim(0)
+             let L = x.dim(1)
+ 
+-            let qProjOutput = qProj(x)
++            let qProjOutput: MLXArray
++            var keys: MLXArray
++            var values: MLXArray
++            if let fused = fusedQKV.fused {
++                let projected = fused(x)
++                let qEnd = qProj.shape.0
++                let kEnd = qEnd + kProj.shape.0
++                qProjOutput = projected[0..., 0..., ..<qEnd]
++                keys = projected[0..., 0..., qEnd ..< kEnd]
++                values = projected[0..., 0..., kEnd...]
++            } else {
++                qProjOutput = qProj(x)
++                keys = kProj(x)
++                values = vProj(x)
++            }
+             let qSplit = qProjOutput.reshaped(B, L, numAttentionHeads, -1).split(parts: 2, axis: -1)
+             var queries = qSplit[0]
+             let gate = qSplit[1].reshaped(B, L, -1)
+ 
+-            var keys = kProj(x)
+-            var values = vProj(x)
+-
+             queries = qNorm(queries).transposed(0, 2, 1, 3)
+             keys = kNorm(keys.reshaped(B, L, numKeyValueHeads, -1)).transposed(0, 2, 1, 3)
+             values = values.reshaped(B, L, numKeyValueHeads, -1).transposed(0, 2, 1, 3)
+@@ -570,6 +653,13 @@ public enum Qwen35Language {
+         @ModuleInfo(key: "down_proj") var downProj: Linear
+         @ModuleInfo(key: "up_proj") var upProj: Linear
+ 
++        private let fusedGateUp = FusedQuantizedLinearProjectionCache()
++        private struct ProjectionTrace {
++            weak var value: (any CompiledTraceInvalidating)?
++        }
++        private let fusedProjectionTracesLock = NSLock()
++        private var fusedProjectionTraces: [ObjectIdentifier: ProjectionTrace] = [:]
++
+         init(dimensions: Int, hiddenDimensions: Int) {
+             _gateProj.wrappedValue = Linear(dimensions, hiddenDimensions, bias: false)
+             _downProj.wrappedValue = Linear(hiddenDimensions, dimensions, bias: false)
+@@ -577,8 +667,77 @@ public enum Qwen35Language {
+             super.init()
+         }
+ 
++        @discardableResult
++        override func update(
++            parameters: ModuleParameters, verify: VerifyUpdate,
++            path: [String] = [], modulePath: [String] = []
++        ) throws -> Self {
++            let replacesProjection = parameters.flattened().contains { key, _ in
++                key.hasPrefix("gate_proj.") || key.hasPrefix("up_proj.")
++            }
++            defer {
++                if replacesProjection {
++                    invalidateFusedProjection()
++                }
++            }
++            return try super.update(
++                parameters: parameters, verify: verify, path: path, modulePath: modulePath)
++        }
++
++        override func updateModule(key: String, _ value: Any) throws {
++            defer {
++                if key == "gate_proj" || key == "up_proj" {
++                    invalidateFusedProjection()
++                }
++            }
++            try super.updateModule(key: key, value)
++        }
++
++        var hasFusedProjection: Bool { fusedGateUp.isPrepared }
++
++        func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
++            fusedProjectionTracesLock.withLock {
++                fusedProjectionTraces[ObjectIdentifier(trace)] = ProjectionTrace(value: trace)
++            }
++        }
++
++        private func invalidateFusedProjection() {
++            fusedGateUp.invalidate()
++            let traces = fusedProjectionTracesLock.withLock {
++                let traces = fusedProjectionTraces.values.compactMap(\.value)
++                fusedProjectionTraces.removeAll()
++                return traces
++            }
++            for trace in traces {
++                trace.invalidate()
++            }
++        }
++
++        var fusedProjectionTraceState: [Module] {
++            fusedGateUp.fused.map { [$0] } ?? []
++        }
++
++        @discardableResult
++        func prepareFusedProjection() throws -> Bool {
++            try fusedGateUp.prepare(
++                enabled: true,
++                linears: [gateProj, upProj]
++            ) { sourceViews in
++                try update(
++                    modules: ModuleChildren(values: [
++                        "gate_proj": .value(sourceViews[0]),
++                        "up_proj": .value(sourceViews[1]),
++                    ]), verify: [])
++            }
++        }
++
+         func callAsFunction(_ x: MLXArray) -> MLXArray {
+-            downProj(swiGLU(gateProj(x), upProj(x)))
++            if let fused = fusedGateUp.fused {
++                let projected = fused(x)
++                let mid = gateProj.shape.0
++                return downProj(swiGLU(projected[.ellipsis, ..<mid], projected[.ellipsis, mid...]))
++            }
++            return downProj(swiGLU(gateProj(x), upProj(x)))
+         }
+     }
+ 
+@@ -1028,8 +1187,26 @@ public enum Qwen35Language {
+             return compiledForward(self, x)
+         }
+ 
+-        private let compiledForward = CompiledTrace<SparseMoeBlock> { block, arguments in
+-            [block.forward(arguments[0])]
++        private let compiledForward: CompiledTrace<SparseMoeBlock> = CompiledTrace(
++            state: { block in
++                block.sharedExpert.registerFusedProjectionTrace(block.compiledForward)
++                return [block] + block.sharedExpert.fusedProjectionTraceState
++            },
++            body: { block, arguments in
++                [block.forward(arguments[0])]
++            })
++
++        var fusedProjectionTraceState: [Module] {
++            sharedExpert.fusedProjectionTraceState
++        }
++
++        func registerFusedProjectionTrace(_ trace: any CompiledTraceInvalidating) {
++            sharedExpert.registerFusedProjectionTrace(trace)
++        }
++
++        @discardableResult
++        func prepareFusedProjection() throws -> Bool {
++            try sharedExpert.prepareFusedProjection()
+         }
+ 
+         var compiledDecodeIsCompiled: Bool { compiledForward.isCompiled }
+@@ -1159,10 +1336,29 @@ public enum Qwen35Language {
+                     postAttentionLayerNorm(h), allowCompiledDecode: canCompile)
+         }
+ 
++        func fusedProjectionTraceState(registering trace: any CompiledTraceInvalidating) -> [Module] {
++            var extra = [Module]()
++            if let linearAttn {
++                linearAttn.registerFusedProjectionTrace(trace)
++                extra += linearAttn.fusedProjectionTraceState
++            }
++            if let selfAttn {
++                selfAttn.registerFusedProjectionTrace(trace)
++                extra += selfAttn.fusedProjectionTraceState
++            }
++            if let denseMLP = mlp as? MLP {
++                denseMLP.registerFusedProjectionTrace(trace)
++                extra += denseMLP.fusedProjectionTraceState
++            } else if let moe = mlp as? SparseMoeBlock {
++                moe.registerFusedProjectionTrace(trace)
++                extra += moe.fusedProjectionTraceState
++            }
++            return extra
++        }
++
+         private let compiledLinearLayer: CompiledTrace<DecoderLayer> = CompiledTrace(
+             state: { layer in
+-                layer.linearAttn?.registerFusedProjectionTrace(layer.compiledLinearLayer)
+-                return [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? [])
++                [layer] + layer.fusedProjectionTraceState(registering: layer.compiledLinearLayer)
+             },
+             body: { layer, arguments in
+                 let result = layer.linearLayerBody(
+@@ -1478,8 +1674,7 @@ public enum Qwen35Language {
+         ) -> [Module] {
+             indices.flatMap { index in
+                 let layer = layers[index]
+-                layer.linearAttn?.registerFusedProjectionTrace(trace)
+-                return [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? [])
++                return [layer] + layer.fusedProjectionTraceState(registering: trace)
+             }
+         }
+ 
+@@ -1919,6 +2114,14 @@ public enum Qwen35Language {
+                 if let linearAttn = layer.linearAttn {
+                     _ = try linearAttn.prepareFusedInputProjection()
+                 }
++                if let selfAttn = layer.selfAttn {
++                    _ = try selfAttn.prepareFusedProjection()
++                }
++                if let denseMLP = layer.mlp as? MLP {
++                    _ = try denseMLP.prepareFusedProjection()
++                } else if let moe = layer.mlp as? SparseMoeBlock {
++                    _ = try moe.prepareFusedProjection()
++                }
+             }
+         }
+     }
+diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+index 145a9a3..742b6ff 100644
+--- a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
++++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+@@ -24,6 +24,106 @@ import Testing
+         #expect(mismatches == 0)
+     }
+ 
++    @Test func fusedMLPAndAttentionProjectionsAreBitIdenticalAndInvalidate() throws {
++        MLXRandom.seed(223)
++        let input = (MLXRandom.normal([1, 5, 64]) * 0.3).asType(.bfloat16)
++
++        // 1. LLM Qwen3NextMLP gate_proj + up_proj fusion.
++        let llmMLP = Qwen3NextMLP(dimensions: 64, hiddenDimensions: 128)
++        try llmMLP.update(
++            modules: ModuleChildren(values: [
++                "gate_proj": .value(QuantizedLinear(llmMLP.gateProj, groupSize: 32, bits: 4)),
++                "up_proj": .value(QuantizedLinear(llmMLP.upProj, groupSize: 32, bits: 4)),
++                "down_proj": .value(QuantizedLinear(llmMLP.downProj, groupSize: 32, bits: 4)),
++            ]), verify: [])
++        let llmMLPRef = llmMLP(input)
++        eval(llmMLPRef)
++        let llmMLPKeysBefore = Set(llmMLP.parameters().flattened().map(\.0))
++        #expect(try llmMLP.prepareFusedProjection())
++        #expect(llmMLP.hasFusedProjection)
++        #expect(Set(llmMLP.parameters().flattened().map(\.0)) == llmMLPKeysBefore)
++        let llmMLPFused = llmMLP(input)
++        eval(llmMLPFused)
++        assertBitIdentical(llmMLPFused, llmMLPRef)
++        try llmMLP.update(
++            parameters: ModuleParameters.unflattened([
++                "gate_proj.weight": llmMLP.gateProj.weight + MLXArray.zeros(
++                    llmMLP.gateProj.weight.shape, dtype: llmMLP.gateProj.weight.dtype)
++            ]), verify: [])
++        #expect(!llmMLP.hasFusedProjection)
++
++        // 2. VLM Qwen35Language.MLP gate_proj + up_proj fusion.
++        let vlmMLP = Qwen35Language.MLP(dimensions: 64, hiddenDimensions: 128)
++        try vlmMLP.update(
++            modules: ModuleChildren(values: [
++                "gate_proj": .value(QuantizedLinear(vlmMLP.gateProj, groupSize: 32, bits: 4)),
++                "up_proj": .value(QuantizedLinear(vlmMLP.upProj, groupSize: 32, bits: 4)),
++                "down_proj": .value(QuantizedLinear(vlmMLP.downProj, groupSize: 32, bits: 4)),
++            ]), verify: [])
++        let vlmMLPRef = vlmMLP(input)
++        eval(vlmMLPRef)
++        #expect(try vlmMLP.prepareFusedProjection())
++        #expect(vlmMLP.hasFusedProjection)
++        let vlmMLPFused = vlmMLP(input)
++        eval(vlmMLPFused)
++        assertBitIdentical(vlmMLPFused, vlmMLPRef)
++
++        // 3. LLM and VLM Qwen35 Attention q_proj + k_proj + v_proj fusion.
++        let json = """
++            {
++                "model_type": "qwen3_5_text",
++                "hidden_size": 64,
++                "num_hidden_layers": 2,
++                "intermediate_size": 64,
++                "num_attention_heads": 2,
++                "num_key_value_heads": 1,
++                "head_dim": 32,
++                "linear_num_key_heads": 2,
++                "linear_num_value_heads": 2,
++                "linear_key_head_dim": 32,
++                "linear_value_head_dim": 32,
++                "vocab_size": 32,
++                "full_attention_interval": 2
++            }
++            """
++        let llmAttn = Qwen35Attention(
++            try JSONDecoder().decode(Qwen35TextConfiguration.self, from: Data(json.utf8)))
++        try llmAttn.update(
++            modules: ModuleChildren(values: [
++                "q_proj": .value(QuantizedLinear(llmAttn.qProj, groupSize: 32, bits: 4)),
++                "k_proj": .value(QuantizedLinear(llmAttn.kProj, groupSize: 32, bits: 4)),
++                "v_proj": .value(QuantizedLinear(llmAttn.vProj, groupSize: 32, bits: 4)),
++            ]), verify: [])
++        let llmAttnRef = llmAttn.projectPreRope(input)
++        eval(llmAttnRef.0, llmAttnRef.1, llmAttnRef.2, llmAttnRef.3)
++        #expect(try llmAttn.prepareFusedProjection())
++        let llmAttnFused = llmAttn.projectPreRope(input)
++        eval(llmAttnFused.0, llmAttnFused.1, llmAttnFused.2, llmAttnFused.3)
++        assertBitIdentical(llmAttnFused.0, llmAttnRef.0)
++        assertBitIdentical(llmAttnFused.1, llmAttnRef.1)
++        assertBitIdentical(llmAttnFused.2, llmAttnRef.2)
++        assertBitIdentical(llmAttnFused.3, llmAttnRef.3)
++
++        let vlmAttn = Qwen35Language.Attention(
++            try JSONDecoder().decode(
++                MLXVLM.Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8)))
++        try vlmAttn.update(
++            modules: ModuleChildren(values: [
++                "q_proj": .value(QuantizedLinear(vlmAttn.qProj, groupSize: 32, bits: 4)),
++                "k_proj": .value(QuantizedLinear(vlmAttn.kProj, groupSize: 32, bits: 4)),
++                "v_proj": .value(QuantizedLinear(vlmAttn.vProj, groupSize: 32, bits: 4)),
++            ]), verify: [])
++        let vlmAttnRef = vlmAttn.projectPreRope(input)
++        eval(vlmAttnRef.0, vlmAttnRef.1, vlmAttnRef.2, vlmAttnRef.3)
++        #expect(try vlmAttn.prepareFusedProjection())
++        let vlmAttnFused = vlmAttn.projectPreRope(input)
++        eval(vlmAttnFused.0, vlmAttnFused.1, vlmAttnFused.2, vlmAttnFused.3)
++        assertBitIdentical(vlmAttnFused.0, vlmAttnRef.0)
++        assertBitIdentical(vlmAttnFused.1, vlmAttnRef.1)
++        assertBitIdentical(vlmAttnFused.2, vlmAttnRef.2)
++        assertBitIdentical(vlmAttnFused.3, vlmAttnRef.3)
++    }
++
+     @Test func vlmCompiledVerifyMatchesEagerBitwise() throws {
+         let json = """
+             {

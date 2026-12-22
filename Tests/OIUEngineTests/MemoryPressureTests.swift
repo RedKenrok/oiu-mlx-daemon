@@ -1,0 +1,204 @@
+import Foundation
+import MLX
+import MLXLMCommon
+import Testing
+
+@testable import OIUConfig
+@testable import OIUEngine
+@testable import OIUPrompt
+@testable import OIUProtocol
+
+/// The decisions the daemon makes under memory pressure, without a model.
+struct MemoryPressureTests {
+    /// An entry with a filled attention layer, so the cache can measure its size.
+    static func entry(tokens: [Int], lastUse: Int) -> PromptCache.Entry {
+        let attention = KVCacheSimple()
+        let values = MLXArray.zeros([1, 2, tokens.count, 8])
+        _ = attention.update(keys: values, values: values)
+        let entry = PromptCache.Entry(layers: [attention])
+        entry.tokens = tokens
+        entry.lastUse = lastUse
+        return entry
+    }
+
+    /// A warning keeps only the most recent entry in memory, and the system counters can be read.
+    @Test func shedsAllButTheLatestEntry() {
+        let cache = PromptCache(budget: Int.max)
+        for (index, tokens) in [[1, 2, 3], [4, 5, 6, 7], [8, 9]].enumerated() {
+            cache.store(Self.entry(tokens: tokens, lastUse: index))
+        }
+        #expect(cache.entries.count == 3)
+        #expect(cache.shed() == 2)
+        #expect(cache.entries.map(\.tokens) == [[8, 9]])
+        #expect(cache.latestTokens == [8, 9])
+        #expect((cache.bytesPerToken ?? 0) > 0)
+        #expect(MemoryBudget.availableBytes() != nil)
+        #expect(MemoryBudget.availableBytes(memoryGuard: .off) == nil)
+        // A request that needs the memory of the most recent entry too gets it.
+        #expect(cache.evictAll() == 1)
+        #expect(cache.entries.isEmpty)
+    }
+
+    /// Under critical memory pressure, the writes of cold entries end at the next entry, and the
+    /// latest entry still gets written before the exit.
+    @Test func coldWritesEndWhenTheDaemonStops() throws {
+        let directory = try DiskCacheTests.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30)
+        // A budget of nothing keeps only the newest entry in memory and queues the others.
+        let cache = PromptCache(budget: 0, disk: disk)
+        for (index, tokens) in [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]].enumerated() {
+            let entry = DiskCacheTests.entry(tokens: tokens, snapshots: [2])
+            entry.lastUse = index
+            cache.store(entry)
+        }
+        #expect(disk.records.isEmpty)
+        // The daemon is asked to stop while the first cold entry is written.
+        var checks = 0
+        let stopAfterOneEntry = {
+            checks += 1
+            return checks > 1
+        }
+        #expect(cache.writePending(stoppingWhen: stopAfterOneEntry) == 1)
+        #expect(disk.records.count == 1)
+        #expect(cache.writePending() == 0)
+        cache.writeLatest()
+        #expect(disk.records.count == 2)
+    }
+
+    /// Before a request, the oldest entries leave memory until the held tokens and the new
+    /// ones fit the calibrated limit, but the entry the request continues stays.
+    @Test func makesRoomForANewPrompt() {
+        let cache = PromptCache(budget: Int.max)
+        let continued = Self.entry(tokens: Array(0..<40), lastUse: 0)
+        cache.store(continued)
+        cache.store(Self.entry(tokens: Array(100..<130), lastUse: 1))
+        cache.store(Self.entry(tokens: Array(200..<220), lastUse: 2))
+        // 90 tokens held, so 10 new ones and a 5-token answer fit within 105.
+        #expect(cache.makeRoom(for: Array(0..<50), answerTokens: 5, limit: 105) == 0)
+        // 25 new tokens and the answer need the 30-token entry, the oldest besides the continued one, to leave.
+        #expect(cache.makeRoom(for: Array(0..<65), answerTokens: 5, limit: 105) == 1)
+        #expect(cache.entries.map(\.tokens.count).sorted() == [20, 40])
+        // A new conversation continues nothing, so every other entry may leave, the newest last.
+        #expect(cache.makeRoom(for: Array(500..<580), answerTokens: 5, limit: 105) == 1)
+        #expect(cache.entries.map(\.tokens.count) == [20])
+    }
+
+    /// Before a request, the oldest entries leave memory until they held the bytes that the
+    /// step needs, counting every byte of an entry, but the entry the request continues stays.
+    @Test func makesRoomInBytesForAStep() {
+        let cache = PromptCache(budget: Int.max)
+        let continued = Self.entry(tokens: Array(0..<40), lastUse: 0)
+        let older = Self.entry(tokens: Array(100..<130), lastUse: 1)
+        let newer = Self.entry(tokens: Array(200..<220), lastUse: 2)
+        for entry in [continued, older, newer] { cache.store(entry) }
+        #expect(cache.makeRoom(for: Array(0..<50), bytes: 0) == 0)
+        // The oldest entry besides the continued one is enough.
+        #expect(cache.makeRoom(for: Array(0..<50), bytes: older.bytes) == 1)
+        #expect(cache.entries.map(\.tokens.count).sorted() == [20, 40])
+        #expect(cache.makeRoom(for: Array(0..<50), bytes: Int.max) == 1)
+        #expect(cache.entries.map(\.tokens.count) == [40])
+    }
+
+    /// The counters of an 8 GB M1 with Qwen3.5-0.8B loaded, from `vm_stat`. With the old reserve
+    /// of 3 GB, about 0.1 GB was left, so every request moved its own cache out of memory.
+    @Test func leavesRoomOnAnEightGigabyteMac() {
+        let counters = MemoryBudget.Counters(
+            freePages: 49_738, inactivePages: 116_634, purgeablePages: 155, speculativePages: 9_226,
+            activePages: 109_603, pageSize: 16_384, mlxCacheBytes: 0, totalRAM: 8 << 30)
+        // (49,738 + 116,634 + 155 + 9,226 + a quarter of 109,603) pages of 16 KiB, minus 1.5 GiB.
+        #expect(MemoryBudget.availableBytes(counters, memoryGuard: .balanced) == 1_717_846_016)
+        #expect(MemoryBudget.fits(neededBytes: 1 << 30, available: 1_717_846_016))
+        // The same pages without any active memory, minus 2 GiB.
+        #expect(MemoryBudget.availableBytes(counters, memoryGuard: .safe) == 732_053_504)
+        // A reserve larger than the free memory gives nothing, not a negative number.
+        let full = MemoryBudget.Counters(
+            freePages: 1_000, inactivePages: 0, purgeablePages: 0, speculativePages: 0,
+            activePages: 0, pageSize: 16_384, mlxCacheBytes: 0, totalRAM: 8 << 30)
+        #expect(MemoryBudget.availableBytes(full, memoryGuard: .safe) == 0)
+    }
+
+    /// Moving every entry out of memory must not forget the memory per token, or the third
+    /// attempt of the memory check would find no measurement and let any request in.
+    @Test func keepsTheMemoryPerTokenWhenEveryEntryLeaves() {
+        let cache = PromptCache(budget: Int.max)
+        #expect(cache.bytesPerToken == nil)
+        cache.store(Self.entry(tokens: Array(0..<40), lastUse: 0))
+        let measured = cache.bytesPerToken
+        #expect((measured ?? 0) > 0)
+        #expect(cache.evictAll() == 1)
+        #expect(cache.entries.isEmpty)
+        #expect(cache.bytesPerToken == measured)
+    }
+
+    /// The tiers follow oMLX: reserves within their limits, and milder reactions as the tier rises.
+    @Test func followsTheMemoryGuardTier() throws {
+        let gigabyte = 1 << 30
+        #expect(MemoryGuard.safe.reserveBytes(totalRAM: 8 * gigabyte) == 2 * gigabyte)
+        #expect(MemoryGuard.safe.reserveBytes(totalRAM: 32 * gigabyte) == Int(Double(32 * gigabyte) * 0.15))
+        #expect(MemoryGuard.safe.reserveBytes(totalRAM: 128 * gigabyte) == 12 * gigabyte)
+        #expect(MemoryGuard.balanced.reserveBytes(totalRAM: 8 * gigabyte) == 3 * gigabyte / 2)
+        #expect(MemoryGuard.balanced.reserveBytes(totalRAM: 32 * gigabyte) == Int(Double(32 * gigabyte) * 0.10))
+        #expect(MemoryGuard.balanced.reserveBytes(totalRAM: 128 * gigabyte) == 6 * gigabyte)
+        #expect(MemoryGuard.aggressive.reserveBytes(totalRAM: 8 * gigabyte) == gigabyte)
+        #expect(MemoryGuard.aggressive.reserveBytes(totalRAM: 32 * gigabyte) == Int(Double(32 * gigabyte) * 0.05))
+        #expect(MemoryGuard.aggressive.reserveBytes(totalRAM: 128 * gigabyte) == 3 * gigabyte)
+        // A milder tier never keeps more memory free than a stricter one.
+        for ram in [8, 16, 18, 24, 32, 36, 48, 64, 96, 128, 192, 256, 512] {
+            let safe = MemoryGuard.safe.reserveBytes(totalRAM: ram * gigabyte)
+            let balanced = MemoryGuard.balanced.reserveBytes(totalRAM: ram * gigabyte)
+            let aggressive = MemoryGuard.aggressive.reserveBytes(totalRAM: ram * gigabyte)
+            #expect(safe >= balanced && balanced >= aggressive, "\(ram) GB")
+        }
+        #expect(MemoryGuard.balanced.reaction(to: .critical, underLaunchd: true) == .exit)
+        #expect(MemoryGuard.balanced.reaction(to: .critical, underLaunchd: false) == .shed)
+        #expect(MemoryGuard.aggressive.reaction(to: .warning, underLaunchd: true) == .ignore)
+        #expect(MemoryGuard.aggressive.reaction(to: .critical, underLaunchd: true) == .shed)
+        #expect(MemoryGuard.off.reaction(to: .critical, underLaunchd: true) == .ignore)
+        let configuration = try Configuration.resolve(
+            values: ["model": "/m", "memory_guard": "aggressive"], flags: [:])
+        #expect(configuration.memoryGuard == .aggressive)
+        #expect(throws: ConfigurationError.self) {
+            try Configuration.resolve(values: ["model": "/m", "memory_guard": "reckless"], flags: [:])
+        }
+    }
+
+    /// Only new tokens count, and the margin keeps a prompt from using the last free memory.
+    @Test func refusesOnlyWhatDoesNotFit() {
+        let available = MemoryBudget.margin + 1000
+        #expect(MemoryBudget.fits(tokens: 10, bytesPerToken: 100, available: available))
+        #expect(!MemoryBudget.fits(tokens: 11, bytesPerToken: 100, available: available))
+        let error = APIError.insufficientMemory(neededMB: 900, availableMB: 300)
+        #expect(error.status == 503 && error.retryAfter == 30)
+        #expect(APIError.memoryPressure.status == 503 && APIError.memoryPressure.retryAfter == 5)
+    }
+
+    /// The daemon's own unwired memory is excluded from the compressible share of `activePages` so
+    /// unwired weights and prompt caches are not double-counted as memory macOS could compress.
+    @Test func excludesDaemonUnwiredMemoryFromCompressibleActiveShare() {
+        let gigabyte = 1 << 30
+        let pageSize = 16_384
+        // 8 GB Mac under balanced (reserve 1.5 GB, reclaimRatio 0.25): 1.2 GB free/inactive,
+        // 4.0 GB active of which 3.2 GB is the daemon's own unwired weights and prompt caches.
+        let countersWithDaemon = MemoryBudget.Counters(
+            freePages: (1200 * 1024 * 1024) / pageSize,
+            inactivePages: 0, purgeablePages: 0, speculativePages: 0,
+            activePages: (4000 * 1024 * 1024) / pageSize,
+            pageSize: pageSize, mlxCacheBytes: 0, totalRAM: 8 * gigabyte,
+            daemonUnwiredBytes: 3200 * 1024 * 1024)
+        // Only the remaining 800 MiB of other programs' active memory contributes 25% (200 MiB):
+        // 1200 MiB + 200 MiB - 1536 MiB reserve = 0 MiB available (forcing a shed or refusal).
+        #expect(MemoryBudget.availableBytes(countersWithDaemon, memoryGuard: .balanced) == 0)
+
+        // Without subtracting the daemon's unwired memory, the same counters looked like 664 MiB free.
+        var withoutExclusion = countersWithDaemon
+        withoutExclusion.daemonUnwiredBytes = 0
+        #expect(MemoryBudget.availableBytes(withoutExclusion, memoryGuard: .balanced) > 600 * 1024 * 1024)
+
+        // Oversized daemonUnwiredBytes clamps cleanly at 0 rather than subtracting from free pages.
+        var clamped = countersWithDaemon
+        clamped.freePages = (2048 * 1024 * 1024) / pageSize
+        clamped.daemonUnwiredBytes = 6000 * 1024 * 1024
+        #expect(MemoryBudget.availableBytes(clamped, memoryGuard: .balanced) == 512 * 1024 * 1024)
+    }
+}

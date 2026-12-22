@@ -1,0 +1,512 @@
+import Foundation
+import MLX
+import MLXLLM
+import MLXLMCommon
+import MLXVLM
+import OIUConfig
+import OIUPrompt
+import OIUProtocol
+import Tokenizers
+
+/// Loads the tokenizer with swift-transformers (or derives it from `tiktoken.model`) and adapts it to mlx-swift-lm.
+struct TransformersTokenizerLoader: TokenizerLoader {
+    var prepared: (any MLXLMCommon.Tokenizer)? = nil
+    var cacheDirectory: URL? = nil
+
+    /// Reuse the tokenizer that validated the first request before the weights were loaded.
+    func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+        if let prepared { return prepared }
+        return TokenizerBridge(
+            upstream: try await TiktokenTokenizer.load(from: directory, cacheDirectory: cacheDirectory))
+    }
+}
+
+/// The daemon only loads checkpoints from local folders, so nothing may ever be downloaded.
+struct LocalFilesOnly: Downloader {
+    func download(
+        id: String, revision: String?, matching patterns: [String], useLatest: Bool,
+        progressHandler: @Sendable @escaping (Progress) -> Void
+    ) async throws -> URL {
+        throw ConfigurationError(message: "oiu loads models from local folders only, not \(id)")
+    }
+}
+
+/// The same adapter the MLXHuggingFace macro generates, written out so the
+/// daemon does not need the macro target or the Hugging Face downloader.
+struct TokenizerBridge: MLXLMCommon.Tokenizer, PromptTokenizer {
+    let upstream: any Tokenizers.Tokenizer
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { upstream.convertTokenToId(token) }
+    func convertIdToToken(_ id: Int) -> String? { upstream.convertIdToToken(id) }
+    var bosToken: String? { upstream.bosToken }
+    var eosToken: String? { upstream.eosToken }
+    var unknownToken: String? { upstream.unknownToken }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        try upstream.applyChatTemplate(messages: messages, tools: tools, additionalContext: additionalContext)
+    }
+}
+
+/// Sampling values from the checkpoint's generation_config.json. Qwen models
+/// repeat themselves with plain greedy decoding, so a request without its own
+/// values gets the ones the model authors chose. A temperature from the settings
+/// wins over the file, in single-model and directory mode alike.
+struct SamplingDefaults: Sendable {
+    var temperature: Float = 0.7
+    var topP: Float = 1.0
+    var topK = 0
+    var minP: Float = 0
+    var repetitionPenalty: Float?
+    var presencePenalty: Float?
+    var frequencyPenalty: Float?
+
+    /// The request's own value comes first. This holds what applies when it sends none.
+    init(modelDirectory: URL, temperature configured: Double? = nil) {
+        defer { temperature = configured.map(Float.init) ?? temperature }
+        guard let values = Self.generationConfig(modelDirectory) else { return }
+        func float(_ key: String) -> Float? { (values[key] as? NSNumber)?.floatValue }
+        temperature = float("temperature") ?? temperature
+        topP = float("top_p") ?? topP
+        topK = (values["top_k"] as? NSNumber)?.intValue ?? topK
+        minP = float("min_p") ?? minP
+        repetitionPenalty = float("repetition_penalty").flatMap { $0 == 1 ? nil : $0 }
+        presencePenalty = float("presence_penalty").flatMap { $0 == 0 ? nil : $0 }
+        frequencyPenalty = float("frequency_penalty").flatMap { $0 == 0 ? nil : $0 }
+    }
+
+    /// The request's value wins, including zero, which asks for greedy decoding.
+    func temperature(for request: ChatRequest) -> Float {
+        request.temperature.map(Float.init) ?? temperature
+    }
+
+    /// Combines request-level sampling overrides with checkpoint defaults into `GenerateParameters`.
+    func parameters(
+        for request: ChatRequest, maxTokens: Int, prefillStepSize: Int, kvBits: Int? = nil
+    ) -> GenerateParameters {
+        let resolvedRepetition: Float?
+        if let value = request.repetitionPenalty {
+            resolvedRepetition = value == 1 ? nil : Float(value)
+        } else {
+            resolvedRepetition = repetitionPenalty
+        }
+        let resolvedPresence: Float?
+        if let value = request.presencePenalty {
+            resolvedPresence = value == 0 ? nil : Float(value)
+        } else {
+            resolvedPresence = presencePenalty
+        }
+        let resolvedFrequency: Float?
+        if let value = request.frequencyPenalty {
+            resolvedFrequency = value == 0 ? nil : Float(value)
+        } else {
+            resolvedFrequency = frequencyPenalty
+        }
+        return GenerateParameters(
+            maxTokens: maxTokens,
+            kvBits: kvBits,
+            kvGroupSize: 64,
+            quantizedKVStart: 0,
+            temperature: temperature(for: request),
+            topP: request.topP.map(Float.init) ?? topP,
+            topK: request.topK ?? topK,
+            minP: request.minP.map(Float.init) ?? minP,
+            logProbabilities: request.logprobs ? (request.topLogprobs ?? 0) : nil,
+            repetitionPenalty: resolvedRepetition,
+            presencePenalty: resolvedPresence,
+            frequencyPenalty: resolvedFrequency,
+            prefill: PrefillParameters(stepSize: prefillStepSize),
+            seed: request.seed)
+    }
+
+    /// Lets `oiu settings` name the file as the source without loading the model.
+    static func declaredTemperature(modelDirectory: URL) -> Double? {
+        (generationConfig(modelDirectory)?["temperature"] as? NSNumber)?.doubleValue
+    }
+
+    /// A missing or broken file leaves the built-in defaults in place.
+    static func generationConfig(_ modelDirectory: URL) -> [String: Any]? {
+        guard let data = try? Data(contentsOf: modelDirectory.appending(path: "generation_config.json")) else {
+            return nil
+        }
+        return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+}
+
+/// Adapts any `MLXLMCommon.Tokenizer` to `PromptTokenizer` for `PromptRenderer`.
+struct MLXPromptTokenizer: PromptTokenizer {
+    let base: any MLXLMCommon.Tokenizer
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        base.encode(text: text, addSpecialTokens: addSpecialTokens)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { base.convertTokenToId(token) }
+    var bosToken: String? { base.bosToken }
+    var eosToken: String? { base.eosToken }
+    var unknownToken: String? { base.unknownToken }
+}
+
+/// Model loading, drafter discovery, embedding storage policy, and SSD cache setup.
+extension Engine {
+    /// Loads a model, optional MTP drafter, SSD cache, and runs warm-up through `MLXProcessSettings`
+    /// and `EngineActor` so every MLX allocation and process-wide limit has one owner.
+    public static func load(
+        _ configuration: Configuration, renderer prepared: PromptRenderer? = nil,
+        settings: MLXProcessSettings = .shared
+    ) async throws -> Engine {
+        let directory = URL(fileURLWithPath: configuration.model)
+        await settings.applyWiring(enabled: configuration.wireMemory)
+        Calibration.checkRecord(for: configuration)
+        let cacheDirectory = URL(fileURLWithPath: configuration.cacheDirectory)
+        let preparedMLXTokenizer: (any MLXLMCommon.Tokenizer)? =
+            if let upstream = (prepared?.tokenizer as? UpstreamPromptTokenizer)?.upstream {
+                TokenizerBridge(upstream: upstream)
+            } else {
+                prepared?.tokenizer as? any MLXLMCommon.Tokenizer
+            }
+        let container = try await withLoadErrorMapping { _ in
+            try await loadModelContainer(
+                from: LocalFilesOnly(),
+                using: TransformersTokenizerLoader(prepared: preparedMLXTokenizer, cacheDirectory: cacheDirectory),
+                configuration: ModelConfiguration(
+                    directory: directory,
+                    embeddingStorage: Engine.embeddingStorage(for: directory, mode: configuration.embeddingStorage)))
+        }
+        let backedTableBytes = try await container.memory().backed
+        await settings.applyBackedTablesLimit(backedTableBytes: backedTableBytes)
+        let tokenizer = await container.tokenizer
+        let promptTokenizer: any PromptTokenizer =
+            (tokenizer as? any PromptTokenizer) ?? MLXPromptTokenizer(base: tokenizer)
+        let renderer =
+            try prepared
+            ?? PromptRenderer(
+                modelDirectory: directory, tokenizer: promptTokenizer, chatTemplate: configuration.chatTemplate,
+                modelName: configuration.resolvedModelID, cacheDirectory: cacheDirectory)
+        log("model family: \(renderer.family.identifier)", category: .engine)
+        let int8Prefill = resolveInt8Prefill(requested: configuration.int8Prefill, family: renderer.family)
+        applyPromptKernels(
+            configuration.promptKernels, isDefault: (configuration.sources["prompt_kernels"] ?? "default") == "default",
+            int8Prefill: int8Prefill)
+        let effectiveKVBits = resolveKVBits(requested: configuration.kvBits, family: renderer.family)
+        let drafterContainer =
+            configuration.mtp
+            ? await loadDrafterContainer(
+                directory: directory, draftModel: configuration.draftModel, container: container,
+                tokenizer: tokenizer, cacheDirectory: cacheDirectory)
+            : nil
+        let hasDrafter = drafterContainer != nil
+        let cacheBudget = configuration.cacheMemoryMB * 1024 * 1024
+        let runtime = try await EngineActor.build(
+            container: container,
+            drafterContainer: drafterContainer,
+            configuration: configuration,
+            modelDirectory: directory,
+            cacheBudget: cacheBudget,
+            backedTableBytes: backedTableBytes,
+            residentTokenLimit: Calibration.residentTokenLimit(for: configuration),
+            hasDrafter: hasDrafter,
+            effectiveKVBits: effectiveKVBits,
+            int8Prefill: int8Prefill,
+            family: renderer.family,
+            settings: settings)
+        let hasDiskCache = await runtime.hasDiskCache
+        let engine = Engine(
+            runtime: runtime,
+            renderer: renderer,
+            sampling: SamplingDefaults(modelDirectory: directory, temperature: configuration.temperature),
+            prefillStepSize: configuration.prefillStepSize,
+            backedTableBytes: backedTableBytes,
+            hasDiskCache: hasDiskCache,
+            hasDrafter: hasDrafter,
+            kvBits: effectiveKVBits,
+            keepWarmSeconds: configuration.keepWarmSeconds,
+            keepWarmOnBattery: configuration.keepWarmOnBattery)
+        // Warm-up runs the widest step inside `EngineActor`, measuring step peak and capping
+        // MLX's buffer pool in one place through `EngineMemoryGovernor`.
+        try await runtime.warmUpAndConfigureMemory()
+        engine.lastActive.withLockedValue { $0 = .now }
+        engine.startKeepingWarm()
+        return engine
+    }
+
+    /// Runs a model loading step under a scoped MLX error handler so any GPU memory error recorded by MLX takes precedence over secondary validation errors caused by reading zeroed arrays.
+    static func withLoadErrorMapping<Result>(
+        _ operation: (MLXFailure) async throws -> Result
+    ) async throws -> Result {
+        let failure = MLXFailure()
+        let record: @Sendable (String) -> Void = { failure.record($0) }
+        let result: Result
+        do {
+            result = try await withErrorHandler(record) {
+                try await operation(failure)
+            }
+        } catch let mlxError as MLXError {
+            // Prefer an earlier MLX failure if one happened before the inner scoped error.
+            try failure.check(promptTokens: nil)
+            if case .caught(let message) = mlxError {
+                throw MLXFailure.apiError(message, promptTokens: nil)
+            }
+            throw mlxError
+        } catch {
+            // An earlier MLX failure leaves downstream arrays zeroed, which can trigger misleading config errors.
+            try failure.check(promptTokens: nil)
+            throw error
+        }
+        try failure.check(promptTokens: nil)
+        return result
+    }
+
+    /// Resolves where a checkpoint's MTP drafter comes from without loading weights.
+    static func resolveDrafterSource(
+        for directory: URL, configuredDraftModel: String?, mtpEnabled: Bool
+    ) -> DrafterSource {
+        ModelCatalog.resolveDrafterSource(
+            for: directory, configuredDraftModel: configuredDraftModel, mtpEnabled: mtpEnabled)
+    }
+
+    /// Loads and validates a compatible `MTPDrafterContainer` so `EngineActor` can extract its
+    /// non-Sendable drafter model inside the MLX serial executor without any `@unchecked Sendable` wrapper.
+    static func loadDrafterContainer(
+        directory: URL, draftModel: String? = nil, container: ModelContainer,
+        tokenizer: (any MLXLMCommon.Tokenizer)? = nil, cacheDirectory: URL? = nil
+    ) async -> MTPDrafterContainer? {
+        let source = resolveDrafterSource(for: directory, configuredDraftModel: draftModel, mtpEnabled: true)
+        let sourceDirectory: URL
+        let sourceDescription: String?
+        switch source {
+        case .configured(let configuredDirectory):
+            sourceDirectory = configuredDirectory
+            sourceDescription = configuredDirectory.path
+        case .auxiliaryFile(let modelDirectory, let relativePath):
+            sourceDirectory = modelDirectory
+            sourceDescription = relativePath
+        case .embedded(let modelDirectory):
+            sourceDirectory = modelDirectory
+            sourceDescription = nil
+        case .disabled, .none:
+            return nil
+        }
+        do {
+            let isVLM = await container.perform { $0.model is any VLMModel }
+            let primaryFactory = isVLM ? MTPDrafterModelFactory.visionLanguage : MTPDrafterModelFactory.shared
+            let drafterContainer: MTPDrafterContainer
+            do {
+                drafterContainer = try await primaryFactory.loadContainer(
+                    from: sourceDirectory,
+                    using: TransformersTokenizerLoader(prepared: tokenizer, cacheDirectory: cacheDirectory))
+            } catch {
+                guard isVLM else { throw error }
+                drafterContainer = try await MTPDrafterModelFactory.shared.loadContainer(
+                    from: sourceDirectory,
+                    using: TransformersTokenizerLoader(prepared: tokenizer, cacheDirectory: cacheDirectory))
+            }
+            let summary = try await drafterContainer.perform { drafterContext -> (valid: Bool, bytes: Int) in
+                guard let resumable = drafterContext.model as? any ResumableMTPDrafterModel else {
+                    return (false, 0)
+                }
+                let bytes = resumable.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
+                let validateBox = NonSendableClosureBox { (targetContext: ModelContext) throws in
+                    try resumable.validateCompatibility(with: targetContext.model)
+                }
+                try await container.perform { targetContext in
+                    try validateBox.run(targetContext)
+                }
+                return (true, bytes)
+            }
+            guard summary.valid else {
+                log("the MTP head of this checkpoint cannot continue across requests, so it is not used")
+                return nil
+            }
+            if let sourceDescription {
+                log(String(format: "MTP head loaded from %@, %.2f GB", sourceDescription, Double(summary.bytes) / 1e9))
+            } else {
+                log(String(format: "MTP head loaded, %.2f GB", Double(summary.bytes) / 1e9))
+            }
+            return drafterContainer
+        } catch {
+            if let sourceDescription {
+                log("the MTP drafter from \(sourceDescription) is not used: \(error)")
+            } else {
+                log("the MTP head of this checkpoint is not used: \(error)")
+            }
+            return nil
+        }
+    }
+
+    /// Whether the checkpoint holds MTP head tensors in its top-level weight files or an auxiliary
+    /// file such as `optiq/mtp.safetensors`.
+    static func hasMTPHead(_ directory: URL) -> Bool {
+        ModelCatalog.hasMTPHead(directory)
+    }
+
+    /// Returns the relative path of an auxiliary MTP weight file inside `directory` (for example
+    /// `mtp_file` from `config.json` or `optiq/mtp.safetensors`), or nil when none is present.
+    static func auxiliaryMTPFile(in directory: URL) -> String? {
+        ModelCatalog.auxiliaryMTPFile(in: directory)
+    }
+
+    /// Decides whether lookup-only tables (such as Qwen4's 12.8 GB n-gram table) stay in the checkpoint file
+    /// or load into memory, honoring an explicit `embedding_storage` override or falling back to 75% of the GPU working set.
+    static func embeddingStorage(
+        for directory: URL, mode: EmbeddingStorageMode = .auto,
+        workingSetBytes: Int? = GPU.maxRecommendedWorkingSetBytes()
+    ) -> EmbeddingStoragePolicy {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        let bytes = files.filter { $0.pathExtension == "safetensors" }.reduce(0) { total, file in
+            let target = file.resolvingSymlinksInPath()
+            return total + ((try? target.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        }
+        let policy: EmbeddingStoragePolicy
+        switch mode {
+        case .backed:
+            policy = .backed
+        case .resident:
+            policy = .resident
+        case .auto:
+            policy = workingSetBytes.map { bytes > $0 / 4 * 3 } == true ? .backed : .resident
+        }
+        let note = mode == .auto ? "" : " (\(mode.rawValue))"
+        log(
+            String(
+                format: "weights %.1f GB, GPU working set %.1f GB, lookup tables %@%@", Double(bytes) / 1e9,
+                Double(workingSetBytes ?? 0) / 1e9,
+                policy == .backed ? "stay in the checkpoint file" : "load into memory", note))
+        return policy
+    }
+
+    /// Configures the Qwen4 prompt-step Metal kernel switches from `names` and logs the active set.
+    /// For the default list, only the kernels that are faster than MLX on this GPU run; a list the
+    /// user sets runs as given, so a kernel can still be measured where it is not the default.
+    /// `int8Prefill` adds the 8-bit expert kernel, which runs inside the `experts` kernel's path.
+    static func applyPromptKernels(_ names: [String], isDefault: Bool = false, int8Prefill: Bool = false) {
+        #if OIU_REQUIRED_PATCHES_ONLY
+            log("prompt kernels: disabled (required-patches-only build)", category: .engine)
+        #else
+            var mask: Qwen4PromptKernels = []
+            for name in names {
+                switch name {
+                case "hyper_connections": mask.insert(.hyperConnections)
+                case "experts": mask.insert(.experts)
+                case "attention": mask.insert(.attention)
+                case "gated_delta_net": mask.insert(.gatedDeltaNet)
+                case "expert_tiles": mask.insert(.expertTiles)
+                default: break
+                }
+            }
+            if isDefault { mask.formIntersection(.recommended) }
+            if int8Prefill { mask.insert(.int8Experts) }
+            Qwen4PromptKernels.enabled = mask
+            let label = mask.names.isEmpty ? "none" : mask.names.joined(separator: ",")
+            log("prompt kernels: \(label)", category: .engine)
+        #endif
+    }
+
+    /// Whether 8-bit prompt activations run for `family`: the user asked for them, the family names
+    /// projections that may be rounded (`ModelFamily.int8PrefillProjections`), and the GPU has the
+    /// integer path of tensor units (M5 and newer). Otherwise the prompt stays 16-bit, with a log
+    /// line that says why.
+    static func resolveInt8Prefill(requested: Bool, family: any ModelFamily) -> Bool {
+        guard requested else { return false }
+        #if OIU_REQUIRED_PATCHES_ONLY
+            log("int8_prefill needs the speed patches; this build has only the required ones", category: .engine)
+            return false
+        #else
+            guard !family.int8PrefillProjections.isEmpty else {
+                log(
+                    "int8_prefill is not measured for the \(family.displayName) family yet; using 16-bit prefill",
+                    category: .engine)
+                return false
+            }
+            guard Qwen4PromptKernels.int8Available else {
+                log("int8_prefill needs an M5 or newer GPU; using 16-bit prefill", category: .engine)
+                return false
+            }
+            log(
+                "INT8 prefill: on (\(family.int8PrefillProjections.joined(separator: ", ")))", category: .engine)
+            return true
+        #endif
+    }
+
+    /// Resolves the effective KV cache bit width for `family`. Qwen4 sparse attention kernels read
+    /// 16-bit caches directly, so `kv_bits = 8` stays off for Qwen4 until its own kernel support lands.
+    static func resolveKVBits(requested: Int?, family: any ModelFamily) -> Int? {
+        guard let requested, requested == 8 else { return nil }
+        if family.identifier == "qwen4" {
+            log("kv_bits = 8 is not supported on Qwen4 sparse attention yet; using 16-bit KV cache", category: .engine)
+            return nil
+        }
+        log("KV cache quantization: 8-bit affine (group_size=64, plain attention layers)", category: .engine)
+        return 8
+    }
+
+    /// Allocates target KV cache layers for `model`, replacing plain `KVCacheSimple` layers with
+    /// `QuantizedKVCache` from token zero when `kvBits` is configured so caches never change type
+    /// mid-conversation and remain compatible with segmented SSD storage.
+    static func newTargetCache(
+        for model: any LanguageModel, parameters: GenerateParameters?, kvBits: Int?
+    ) throws -> [any KVCache] {
+        var layers = try model.newCache(parameters: parameters)
+        guard let kvBits else { return layers }
+        let groupSize = parameters?.kvGroupSize ?? 64
+        for index in layers.indices where type(of: layers[index]) == KVCacheSimple.self {
+            layers[index] = QuantizedKVCache(groupSize: groupSize, bits: kvBits)
+        }
+        return layers
+    }
+
+    /// The SSD cache for this model, or nil when it is off or cannot store this
+    /// model's cache layers.
+    static func openDiskCache(
+        _ configuration: Configuration, modelDirectory: URL, container: ModelContainer,
+        hasLoadedDrafter: Bool = false, effectiveKVBits: Int? = nil, int8Prefill: Bool = false
+    ) async throws -> DiskCache? {
+        guard configuration.ssdCacheGB > 0 else { return nil }
+        let supported = try await container.perform { context in
+            let layers = try Engine.newTargetCache(for: context.model, parameters: nil, kvBits: effectiveKVBits)
+            return DiskCache.supports(layers, snapshotLayers: PromptCache.Entry(layers: layers).snapshotLayers)
+        }
+        guard supported else {
+            log("the SSD cache cannot store the cache layers of this model, so it is off")
+            return nil
+        }
+        let drafterSource =
+            hasLoadedDrafter
+            ? resolveDrafterSource(
+                for: modelDirectory, configuredDraftModel: configuration.draftModel, mtpEnabled: configuration.mtp)
+            : .none
+        let drafterDirectory: URL?
+        let drafterAuxiliaryFile: String?
+        switch drafterSource {
+        case .configured(let directory):
+            drafterDirectory = directory
+            drafterAuxiliaryFile = nil
+        case .auxiliaryFile(_, let relativePath):
+            drafterDirectory = nil
+            drafterAuxiliaryFile = relativePath
+        case .embedded, .disabled, .none:
+            drafterDirectory = nil
+            drafterAuxiliaryFile = nil
+        }
+        let chatTemplateFile = configuration.chatTemplate.flatMap {
+            $0.isEmpty ? nil : URL(fileURLWithPath: Configuration.expand($0))
+        }
+        return try DiskCache(
+            cacheDirectory: configuration.cacheDirectory,
+            fingerprint: try DiskCache.fingerprint(
+                modelDirectory: modelDirectory, drafterDirectory: drafterDirectory,
+                drafterAuxiliaryFile: drafterAuxiliaryFile, chatTemplateFile: chatTemplateFile,
+                kvBits: effectiveKVBits, int8Prefill: int8Prefill),
+            limit: configuration.ssdCacheGB * 1_000_000_000)
+    }
+}

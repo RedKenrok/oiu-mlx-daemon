@@ -1,0 +1,357 @@
+import Foundation
+import Jinja
+import MLX
+import MLXLLM
+import MLXLMCommon
+import OrderedCollections
+import Tokenizers
+
+// MARK: - Tokenizer bridge
+
+/// Adapts a swift-transformers tokenizer to the protocol mlx-swift-lm expects.
+/// This is the same code the MLXHuggingFace macro generates, written out so
+/// this program does not need the macro target or the Hugging Face downloader.
+struct TokenizerBridge: MLXLMCommon.Tokenizer {
+    let upstream: any Tokenizers.Tokenizer
+
+    func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+        upstream.encode(text: text, addSpecialTokens: addSpecialTokens)
+    }
+
+    func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
+        upstream.decode(tokens: tokenIds, skipSpecialTokens: skipSpecialTokens)
+    }
+
+    func convertTokenToId(_ token: String) -> Int? { upstream.convertTokenToId(token) }
+    func convertIdToToken(_ id: Int) -> String? { upstream.convertIdToToken(id) }
+    var bosToken: String? { upstream.bosToken }
+    var eosToken: String? { upstream.eosToken }
+    var unknownToken: String? { upstream.unknownToken }
+
+    func applyChatTemplate(
+        messages: [[String: any Sendable]], tools: [[String: any Sendable]]?,
+        additionalContext: [String: any Sendable]?
+    ) throws -> [Int] {
+        try upstream.applyChatTemplate(
+            messages: messages, tools: tools, additionalContext: additionalContext)
+    }
+}
+
+/// Loads the tokenizer from the model directory with swift-transformers.
+struct TransformersLoader: TokenizerLoader {
+    func load(from directory: URL) async throws -> any MLXLMCommon.Tokenizer {
+        TokenizerBridge(upstream: try await AutoTokenizer.from(modelFolder: directory))
+    }
+}
+
+// MARK: - Helpers
+
+/// The program only loads checkpoints from local folders, so nothing may ever be downloaded.
+struct LocalFilesOnly: Downloader {
+    /// Refuses every download.
+    func download(
+        id: String, revision: String?, matching patterns: [String], useLatest: Bool,
+        progressHandler: @Sendable @escaping (Progress) -> Void
+    ) async throws -> URL {
+        throw CocoaError(.fileNoSuchFile)
+    }
+}
+
+/// Reads "--name value" pairs from the command line.
+struct Arguments {
+    var values: [String: String] = [:]
+
+    init(_ arguments: ArraySlice<String>) {
+        var iterator = arguments.makeIterator()
+        while let key = iterator.next() {
+            if key.hasPrefix("--") { values[String(key.dropFirst(2))] = iterator.next() ?? "" }
+        }
+    }
+
+    func string(_ name: String) -> String {
+        guard let value = values[name] else { fatalError("missing --\(name)") }
+        return value
+    }
+
+    func int(_ name: String, default fallback: Int) -> Int {
+        values[name].flatMap(Int.init) ?? fallback
+    }
+}
+
+/// Writes a JSON object with sorted keys, so two reports can be compared as text.
+func writeJSON(_ object: Any, to path: String) throws {
+    let data = try JSONSerialization.data(
+        withJSONObject: object, options: [.prettyPrinted, .sortedKeys])
+    try data.write(to: URL(fileURLWithPath: path))
+}
+
+// MARK: - Order-preserving JSON
+
+/// Parses JSON straight into Jinja values and keeps the key order of objects.
+/// Foundation's JSONSerialization returns unordered dictionaries, and swift-jinja
+/// sorts the keys of those. Python keeps the order of the request, and the chat
+/// template prints tool schemas with tojson, so the order changes the prompt.
+struct OrderedJSONParser {
+    let bytes: [UInt8]
+    var index = 0
+
+    init(_ data: Data) { bytes = Array(data) }
+
+    mutating func parse() throws -> Jinja.Value {
+        let value = try parseValue()
+        skipWhitespace()
+        guard index == bytes.count else { throw error("trailing data") }
+        return value
+    }
+
+    func error(_ message: String) -> NSError {
+        NSError(domain: "json", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(message) at \(index)"])
+    }
+
+    mutating func skipWhitespace() {
+        while index < bytes.count, [0x20, 0x0A, 0x0D, 0x09].contains(bytes[index]) { index += 1 }
+    }
+
+    mutating func parseValue() throws -> Jinja.Value {
+        skipWhitespace()
+        guard index < bytes.count else { throw error("unexpected end") }
+        switch bytes[index] {
+        case UInt8(ascii: "{"):
+            index += 1
+            var object = OrderedDictionary<String, Jinja.Value>()
+            skipWhitespace()
+            if bytes[index] == UInt8(ascii: "}") { index += 1; return .object(object) }
+            while true {
+                skipWhitespace()
+                let key = try parseString()
+                skipWhitespace()
+                guard bytes[index] == UInt8(ascii: ":") else { throw error("expected :") }
+                index += 1
+                object[key] = try parseValue()
+                skipWhitespace()
+                if bytes[index] == UInt8(ascii: ",") { index += 1; continue }
+                guard bytes[index] == UInt8(ascii: "}") else { throw error("expected }") }
+                index += 1
+                return .object(object)
+            }
+        case UInt8(ascii: "["):
+            index += 1
+            var array = [Jinja.Value]()
+            skipWhitespace()
+            if bytes[index] == UInt8(ascii: "]") { index += 1; return .array(array) }
+            while true {
+                array.append(try parseValue())
+                skipWhitespace()
+                if bytes[index] == UInt8(ascii: ",") { index += 1; continue }
+                guard bytes[index] == UInt8(ascii: "]") else { throw error("expected ]") }
+                index += 1
+                return .array(array)
+            }
+        case UInt8(ascii: "\""):
+            return .string(try parseString())
+        case UInt8(ascii: "t"):
+            index += 4
+            return .boolean(true)
+        case UInt8(ascii: "f"):
+            index += 5
+            return .boolean(false)
+        case UInt8(ascii: "n"):
+            index += 4
+            return .null
+        default:
+            let start = index
+            while index < bytes.count, "+-0123456789.eE".utf8.contains(bytes[index]) { index += 1 }
+            let text = String(decoding: bytes[start ..< index], as: UTF8.self)
+            if let integer = Int(text) { return .int(integer) }
+            guard let double = Double(text) else { throw error("bad number") }
+            return .double(double)
+        }
+    }
+
+    // Lets JSONSerialization decode the escapes of one string, which keeps
+    // this parser small and the escape handling exact.
+    mutating func parseString() throws -> String {
+        guard bytes[index] == UInt8(ascii: "\"") else { throw error("expected string") }
+        let start = index
+        index += 1
+        while bytes[index] != UInt8(ascii: "\"") {
+            index += bytes[index] == UInt8(ascii: "\\") ? 2 : 1
+        }
+        index += 1
+        let literal = Data(bytes[start ..< index])
+        guard let string = try JSONSerialization.jsonObject(with: literal, options: .fragmentsAllowed) as? String
+        else { throw error("bad string") }
+        return string
+    }
+}
+
+/// Converts JSONSerialization output into values the stock tokenizer path accepts.
+func sendable(_ value: Any) -> any Sendable {
+    switch value {
+    case let string as String: return string
+    case let number as NSNumber:
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return number.boolValue }
+        if CFNumberIsFloatType(number) { return number.doubleValue }
+        return number.intValue
+    case let array as [Any]: return array.map(sendable)
+    case let dictionary as [String: Any]: return dictionary.mapValues(sendable)
+    default: return String?.none
+    }
+}
+
+// MARK: - Commands
+
+/// Renders one normalised conversation in two ways and writes text and tokens.
+/// "stock" is what mlx-swift-lm does with plain dictionaries, "ordered" keeps
+/// the key order of the request.
+func render(_ arguments: Arguments) async throws {
+    let directory = URL(fileURLWithPath: arguments.string("model"))
+    let tokenizer = try await AutoTokenizer.from(modelFolder: directory)
+    let inputData = try Data(contentsOf: URL(fileURLWithPath: arguments.string("input")))
+    var report: [String: Any] = [:]
+
+    let plain = try JSONSerialization.jsonObject(with: inputData) as! [String: Any]
+    let messages = (plain["messages"] as! [[String: Any]]).map { $0.mapValues(sendable) }
+    let tools = (plain["tools"] as? [[String: Any]])?.map { $0.mapValues(sendable) }
+    let kwargs = (plain["kwargs"] as? [String: Any])?.mapValues(sendable)
+    do {
+        let tokens = try tokenizer.applyChatTemplate(
+            messages: messages, tools: tools, additionalContext: kwargs)
+        report["stock"] = [
+            "tokens": tokens, "text": tokenizer.decode(tokens: tokens, skipSpecialTokens: false),
+        ]
+    } catch {
+        report["stock"] = ["error": "\(error)"]
+    }
+
+    var parser = OrderedJSONParser(inputData)
+    guard case .object(let ordered) = try parser.parse() else { fatalError("input is not an object") }
+    do {
+        let templateText = try String(
+            contentsOf: directory.appending(path: "chat_template.jinja"), encoding: .utf8)
+        let template = try Template(templateText, with: .init(lstripBlocks: true, trimBlocks: true))
+        var context: [String: Jinja.Value] = [
+            "messages": ordered[.string("messages")]!,
+            "add_generation_prompt": .boolean(true),
+        ]
+        if let toolValue = ordered[.string("tools")], toolValue != .null { context["tools"] = toolValue }
+        if case .object(let extra)? = ordered[.string("kwargs")] {
+            for (key, value) in extra { if case .string(let name) = key { context[name] = value } }
+        }
+        if let eos = tokenizer.eosToken { context["eos_token"] = .string(eos) }
+        let text = try template.render(context)
+        report["ordered"] = ["text": text, "tokens": tokenizer.encode(text: text, addSpecialTokens: false)]
+    } catch {
+        report["ordered"] = ["error": "\(error)"]
+    }
+    try writeJSON(report, to: arguments.string("out"))
+}
+
+/// Loads the model of `--model` for the teacher-forcing commands. With `--backed-gb N`, the
+/// lookup tables stay in the checkpoint file, as in the daemon, so Qwen4 fits on a 32 GB Mac.
+/// `--prompt-kernels all` or `none` turns the Qwen4 prompt-step kernels on or off, so a run with
+/// them can be compared with a run without them. `int8` adds the 8-bit expert kernels to `all`,
+/// and `int8-groups` adds them with one activation scale per group of 64.
+func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
+    let directory = URL(fileURLWithPath: arguments.string("model"))
+    switch arguments.values["prompt-kernels"] {
+    case "none": Qwen4PromptKernels.enabled = []
+    case "all", nil: Qwen4PromptKernels.enabled = .all
+    case "int8": Qwen4PromptKernels.enabled = Qwen4PromptKernels.all.union(.int8Experts)
+    case "int8-groups": Qwen4PromptKernels.enabled = Qwen4PromptKernels.all.union([.int8Experts, .int8GroupScales])
+    case let other?: fatalError("--prompt-kernels must be all, none, int8 or int8-groups, not \(other)")
+    }
+    let backedGigabytes = arguments.int("backed-gb", default: 0)
+    let context =
+        backedGigabytes > 0
+        ? try await loadModel(
+            from: LocalFilesOnly(), using: TransformersLoader(),
+            configuration: ModelConfiguration(directory: directory, embeddingStorage: .backed))
+        : try await loadModel(from: directory, using: TransformersLoader())
+    // MLX counts file-backed tables as active memory and waits for the GPU above its limit.
+    Memory.memoryLimit += backedGigabytes << 30
+    return context
+}
+
+/// Writes a sequence for `logits`: the first "length" tokens of a text file as
+/// the prompt, then a greedy answer of "answer" tokens. For models that no
+/// Python reference can load in memory, such as Qwen4 on a 32 GB Mac.
+func sequence(_ arguments: Arguments) async throws {
+    let context = try await loadForcingModel(arguments)
+    let text = try String(contentsOfFile: arguments.string("text"), encoding: .utf8)
+    let prompt = Array(
+        context.tokenizer.encode(text: text, addSpecialTokens: false)
+            .prefix(arguments.int("length", default: 1000)))
+    var iterator = try TokenIterator(
+        input: LMInput(text: .init(tokens: MLXArray(prompt))), model: context.model,
+        parameters: GenerateParameters(maxTokens: arguments.int("answer", default: 64), temperature: 0))
+    var answer: [Int] = []
+    while let token = iterator.next() { answer.append(token) }
+    try writeJSON(["tokens": prompt + answer, "start": prompt.count], to: arguments.string("out"))
+}
+
+/// Teacher forcing: feeds a fixed token sequence in chunks and records, for
+/// every position from "start", the top 5 log-probabilities and the
+/// log-probability of the token that actually follows. "answer-chunk" sets
+/// the chunk size from the last prompt token on. A size of 1 reads the answer
+/// one token at a time, as decoding does, so kernels that only run for a few
+/// tokens are part of the check.
+func logits(_ arguments: Arguments) async throws {
+    let context = try await loadForcingModel(arguments)
+    let input = try JSONSerialization.jsonObject(
+        with: Data(contentsOf: URL(fileURLWithPath: arguments.string("input")))) as! [String: Any]
+    let tokens = input["tokens"] as! [Int]
+    let start = input["start"] as! Int
+    let chunk = arguments.int("chunk", default: 512)
+    let answerChunk = arguments.int("answer-chunk", default: chunk)
+
+    let cache = try context.model.newCache(parameters: nil)
+    var state: LMOutput.State? = nil
+    var topIds: [[Int]] = [], topLogprobs: [[Float]] = [], targetLogprobs: [Float] = []
+    var offset = 0
+    while offset < tokens.count - 1 {
+        // The prompt chunks stop at the last prompt token, where the answer chunks start.
+        let end =
+            offset < start - 1
+            ? min(offset + chunk, start - 1) : min(offset + answerChunk, tokens.count - 1)
+        let piece = MLXArray(Array(tokens[offset ..< end])).reshaped(1, -1)
+        let output = context.model(LMInput.Text(tokens: piece), cache: cache, state: state)
+        state = output.state
+        // Positions before "start - 1" predict prompt tokens, which the checks skip.
+        let first = max(start - 1, offset)
+        if first < end {
+            let rows = output.logits[0, (first - offset) ..< (end - offset), 0...].asType(.float32)
+            let logprobs = rows - logSumExp(rows, axis: -1, keepDims: true)
+            let order = argSort(-logprobs, axis: -1)[0..., 0 ..< 5]
+            let values = takeAlong(logprobs, order, axis: -1)
+            let targets = MLXArray(Array(tokens[(first + 1) ... end])).reshaped(-1, 1)
+            let targetValues = takeAlong(logprobs, targets, axis: -1)
+            eval(order, values, targetValues)
+            let count = end - first
+            let orderFlat = order.asArray(Int32.self), valueFlat = values.asArray(Float.self)
+            for row in 0 ..< count {
+                topIds.append(orderFlat[row * 5 ..< row * 5 + 5].map { Int($0) })
+                topLogprobs.append(Array(valueFlat[row * 5 ..< row * 5 + 5]))
+            }
+            targetLogprobs += targetValues.asArray(Float.self)
+        } else {
+            eval(cache.flatMap { $0.state })
+        }
+        offset = end
+    }
+    try writeJSON(
+        ["top_ids": topIds, "top_logprobs": topLogprobs, "target_logprobs": targetLogprobs,
+         "start": start, "chunk": chunk, "answer_chunk": answerChunk],
+        to: arguments.string("out"))
+}
+
+// MARK: - Main
+
+let commandLine = CommandLine.arguments
+let arguments = Arguments(commandLine.dropFirst(2))
+switch commandLine.count > 1 ? commandLine[1] : "" {
+case "render": try await render(arguments)
+case "logits": try await logits(arguments)
+case "sequence": try await sequence(arguments)
+default: print("usage: oiu-compare render|logits|sequence --name value ...")
+}

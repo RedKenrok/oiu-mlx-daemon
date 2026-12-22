@@ -1,0 +1,36 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 4a1fd9a..5e68788 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -2221,6 +2221,13 @@ package final class Qwen4ExpModelInner: Module {
+         forward(ids, embeddings: embeddings, cache: cache, positions: positions).mixed
+     }
+ 
++    /// The most tokens a step may have for `forward` to send its layers to the GPU in groups.
++    /// Prefill chunks are larger, and their own work hides the time it takes to build them.
++    private static let groupedSubmitMaximumTokens = 16
++    /// The layers in each group. Groups of 6 to 10 layers made decode about 3% faster on the
++    /// Mac mini (M6, 32 GB), and groups of 4 a little less.
++    private static let layersPerSubmit = 8
++
+     /// The mixed hidden states and the hyper-connection streams `[B, L, hc * hidden]` they
+     /// mix, which an MTP head reads.
+     ///
+@@ -2240,10 +2247,17 @@ package final class Qwen4ExpModelInner: Module {
+         let rotary = rotary(positions: positions, batch: h.dim(0), length: h.dim(1), cache: cache)
+ 
+         h = tiled(h, repetitions: [1, 1, hc])
++        // A decode or verify step builds its graph while the GPU waits: the n-gram lookup of an
++        // early layer reads its rows back, and the GPU then idles until the rest is built. Sent
++        // in groups of layers, the GPU runs each group while the next one is built.
++        let submitsInGroups = h.dim(1) <= Self.groupedSubmitMaximumTokens
+         for (i, layer) in layers.enumerated() {
+             h = layer(
+                 h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
+                 checkpointAfter: checkpointAfter)
++            if submitsInGroups, (i + 1) % Self.layersPerSubmit == 0, i + 1 < layers.count {
++                asyncEval(h)
++            }
+         }
+         return (hyperConnectionMixer(h).mixed, h)
+     }

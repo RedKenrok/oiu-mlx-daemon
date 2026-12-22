@@ -1,0 +1,433 @@
+diff --git a/Libraries/MLXLMCommon/ContextCopyProposer.swift b/Libraries/MLXLMCommon/ContextCopyProposer.swift
+new file mode 100644
+index 0000000..2f579a3
+--- /dev/null
++++ b/Libraries/MLXLMCommon/ContextCopyProposer.swift
+@@ -0,0 +1,204 @@
++import Foundation
++
++/// Drafts by copying from the context. When the text being written repeats something already
++/// in it (a file being edited, quoted code, a table), the tokens that followed the earlier
++/// occurrence are usually a better draft than an MTP head can make. The target model still
++/// verifies every draft, so the output does not change; only the number of tokens per verify
++/// step does.
++///
++/// The proposer finds the longest earlier match of the end of the context, up to
++/// `maximumMatch` tokens, through an index of every three tokens in a row. It proposes the
++/// tokens after the match only when the match is at least `minimumMatch` tokens long, because
++/// shorter matches in chat and long replies are accepted less often than an MTP draft. A copy
++/// has at most `narrowCopy` tokens, or `wideCopy` right after a copy the target accepted whole.
++/// After several proposals whose first token was rejected, it stays quiet for a few rounds, so
++/// text that only looks repetitive does not keep paying for wide verify steps.
++public final class ContextCopyProposer {
++    /// The shortest match that leads to a proposal.
++    public let minimumMatch: Int
++    /// The longest match the proposer compares.
++    public let maximumMatch: Int
++    /// The most recent occurrences of a three-token key compared per proposal, which bounds the
++    /// CPU time a step spends on repetitive text.
++    public let candidates: Int
++    /// The longest copy in general.
++    public let narrowCopy: Int
++    /// The longest copy after a copy the target accepted whole, when the match is at least one
++    /// token longer than this. Text being written out, such as an edited file, repeats verbatim,
++    /// while a repeated pattern changes its details every few lines.
++    public let wideCopy: Int
++    private var lastCopyAccepted = false
++
++    /// The rounds that verified a copy, and the copied and accepted tokens.
++    public private(set) var rounds = 0
++    public private(set) var proposedCount = 0
++    public private(set) var acceptedCount = 0
++
++    private var tokens: [Int] = []
++    private var index: [UInt64: [Int]] = [:]
++    private var misses = 0
++    private var quietRounds = 0
++
++    private static let missesBeforeQuiet = 4
++    private static let quietLength = 8
++    private static let shortestProposal = 2
++    /// Three token IDs are packed into one 64-bit key (21 bits each).
++    public static let maximumIndexableToken = (1 << 21) - 1
++
++    /// - Parameters:
++    ///   - context: the tokens so far, usually the prompt.
++    ///   - minimumMatch: the shortest match that leads to a proposal.
++    ///   - maximumMatch: the longest match the proposer compares.
++    ///   - candidates: the most recent occurrences compared per proposal.
++    ///   - narrowCopy: the longest copy in general.
++    ///   - wideCopy: the longest copy after a copy the target accepted whole.
++    public init(
++        context: [Int] = [], minimumMatch: Int = 12, maximumMatch: Int = 64, candidates: Int = 32,
++        narrowCopy: Int = 7, wideCopy: Int = 15
++    ) {
++        self.minimumMatch = max(minimumMatch, 3)
++        self.maximumMatch = max(maximumMatch, self.minimumMatch, wideCopy + 1)
++        self.candidates = max(candidates, 1)
++        self.narrowCopy = max(narrowCopy, 2)
++        self.wideCopy = max(wideCopy, self.narrowCopy)
++        extend(context)
++    }
++
++    private init(copying other: ContextCopyProposer) {
++        self.minimumMatch = other.minimumMatch
++        self.maximumMatch = other.maximumMatch
++        self.candidates = other.candidates
++        self.narrowCopy = other.narrowCopy
++        self.wideCopy = other.wideCopy
++        self.tokens = other.tokens
++        self.index = other.index
++    }
++
++    /// The tokens the proposer has seen.
++    public var count: Int { tokens.count }
++
++    /// Returns a copy of the indexed context with fresh per-generation round counters, so a
++    /// branched turn cache entry can reuse the existing index without rebuilding it.
++    public func copy() -> ContextCopyProposer {
++        ContextCopyProposer(copying: self)
++    }
++
++    /// Resets per-generation observation counters and backoff state while keeping the indexed
++    /// context intact for the next turn.
++    public func resetRoundState() {
++        rounds = 0
++        proposedCount = 0
++        acceptedCount = 0
++        lastCopyAccepted = false
++        misses = 0
++        quietRounds = 0
++    }
++
++    /// Whether `token` is a non-negative token ID that fits in the 21-bit packed n-gram key.
++    @inline(__always)
++    private static func isIndexable(_ token: Int) -> Bool {
++        token >= 0 && token <= maximumIndexableToken
++    }
++
++    /// The three tokens ending at `end`, packed into one key.
++    @inline(__always)
++    private func key(endingAt end: Int) -> UInt64 {
++        let mask: UInt64 = UInt64(Self.maximumIndexableToken)
++        return (UInt64(truncatingIfNeeded: tokens[end - 2]) & mask) << 42
++            | (UInt64(truncatingIfNeeded: tokens[end - 1]) & mask) << 21
++            | (UInt64(truncatingIfNeeded: tokens[end]) & mask)
++    }
++
++    /// Add tokens to the end of the context. Negative sentinel keys (such as image placeholders)
++    /// and token IDs above `maximumIndexableToken` preserve boundaries without being indexed.
++    public func extend<S: Sequence>(_ newTokens: S) where S.Element == Int {
++        for token in newTokens {
++            tokens.append(token)
++            let end = tokens.count - 1
++            if end >= 2,
++                Self.isIndexable(tokens[end]),
++                Self.isIndexable(tokens[end - 1]),
++                Self.isIndexable(tokens[end - 2])
++            {
++                index[key(endingAt: end), default: []].append(end)
++            }
++        }
++    }
++
++    /// Trims the indexed context back to `newCount` tokens, removing only the index entries at
++    /// or past `newCount` in time proportional to the trimmed suffix.
++    public func trim(to newCount: Int) {
++        let target = max(0, min(newCount, tokens.count))
++        guard target < tokens.count else { return }
++        for end in stride(from: tokens.count - 1, through: max(target, 2), by: -1) {
++            guard Self.isIndexable(tokens[end]),
++                Self.isIndexable(tokens[end - 1]),
++                Self.isIndexable(tokens[end - 2])
++            else { continue }
++            let trigram = key(endingAt: end)
++            if var list = index[trigram], list.last == end {
++                list.removeLast()
++                if list.isEmpty {
++                    index.removeValue(forKey: trigram)
++                } else {
++                    index[trigram] = list
++                }
++            }
++        }
++        tokens.removeLast(tokens.count - target)
++    }
++
++    /// The tokens that followed the longest earlier match of the end of the context, at most
++    /// `limit`, or none when no match is long enough.
++    public func propose(limit: Int) -> [Int] {
++        if quietRounds > 0 {
++            quietRounds -= 1
++            return []
++        }
++        let tail = tokens.count - 1
++        guard limit >= Self.shortestProposal, tail >= minimumMatch,
++            Self.isIndexable(tokens[tail]),
++            Self.isIndexable(tokens[tail - 1]),
++            Self.isIndexable(tokens[tail - 2]),
++            let ends = index[key(endingAt: tail)]
++        else { return [] }
++        var bestEnd = -1
++        var bestLength = 0
++        // Newest first, so a tie keeps the most recent occurrence. The newest is the tail itself.
++        for end in ends.reversed().prefix(candidates + 1) where end < tail {
++            var length = 3
++            let cap = min(maximumMatch, end + 1)
++            while length < cap, tokens[end - length] >= 0, tokens[end - length] == tokens[tail - length] {
++                length += 1
++            }
++            if length > bestLength {
++                bestEnd = end
++                bestLength = length
++                if length == maximumMatch { break }
++            }
++        }
++        guard bestLength >= minimumMatch else { return [] }
++        let wide = lastCopyAccepted && bestLength > wideCopy
++        let take = min(limit, wide ? wideCopy : narrowCopy)
++        let upper = min(bestEnd + 1 + take, tokens.count)
++        let copied = Array(tokens[(bestEnd + 1) ..< upper].prefix(while: { $0 >= 0 }))
++        return copied.count >= Self.shortestProposal ? copied : []
++    }
++
++    /// Record how many of the last proposal's `drafted` tokens the target accepted.
++    public func observe(accepted: Int, drafted: Int) {
++        rounds += 1
++        proposedCount += drafted
++        acceptedCount += accepted
++        lastCopyAccepted = accepted == drafted
++        if accepted > 0 {
++            misses = 0
++            return
++        }
++        misses += 1
++        if misses >= Self.missesBeforeQuiet {
++            misses = 0
++            quietRounds = Self.quietLength
++        }
++    }
++}
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 32c98e3..ca53e79 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -201,6 +201,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+     /// Receives the drafter state at the end of the generation, or nil when there is none to keep.
+     private var continuationHandler: ((MTPDrafterContinuation?) -> Void)?
+ 
++    /// Drafts copied from the context, tried before the drafter in every round. It must already
++    /// hold the prompt; the iterator adds each emitted token. A copy can be longer than
++    /// `blockSize - 1` tokens, up to the target's native rewind depth.
++    public var copyProposer: ContextCopyProposer?
++
++    /// Whether a copy runs only when the drafter's first guess, already drawn at the end of the
++    /// last round, agrees with its first token. A copy whose first token the target rejects
++    /// costs a wide verify step for one token, and the drafter's guess is a cheap test of that
++    /// token. Drafters without a guess drawn ahead keep every copy.
++    public var copiesNeedDrafterAgreement = false
++
+     // Reason recorded the first time sticky-passthrough engaged, or nil if
+     // the iterator stayed speculative for the full stream. Surfaced through
+     // ``MTPStatsCollecting`` so `generateLoopTask` can include it on the
+@@ -637,10 +648,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         // A speculative round can emit up to `numDraft + 1` tokens: the
+         // accepted draft prefix plus the verifier's correction/bonus token.
+         // Keep the whole pending buffer within the remaining output budget.
+-        let numDraft: Int
++        var numDraft: Int
++        var copyBudget = Int.max
+         if let maxTokens {
+             let remaining = maxTokens - tokenCount
+             guard remaining > 0 else { return }
++            copyBudget = remaining - 1
+             numDraft = Swift.min(remaining - 1, drafts)
+         } else {
+             numDraft = drafts
+@@ -676,6 +689,27 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         let nativeRewindDepth =
+             (mainModel as? any SpeculativeCacheRewindModel)?
+             .maximumNativeTargetCacheRewind ?? 0
++
++        // A copy from the context replaces the drafter's guess for this round. It may be wider
++        // than the drafter's block, up to what the target can rewind in place and within any
++        // sliding attention window.
++        var copied = [Int]()
++        if let copyProposer {
++            let windowLimit =
++                KVCacheTree.leaves(in: mainCache).compactMap(\.cache.maxSize).min().map {
++                    Swift.max($0 - 1, 0)
++                } ?? Int.max
++            copied = copyProposer.propose(
++                limit: Swift.min(
++                    Swift.min(Swift.max(nativeRewindDepth, numDraft), copyBudget), windowLimit))
++            // The read waits for the drafter's last commit, which the verify step needs anyway.
++            if copiesNeedDrafterAgreement, let first = copied.first,
++                let seed = drafterState?.seedToken, seed.item(Int.self) != first
++            {
++                copied = []
++            }
++            if !copied.isEmpty { numDraft = copied.count }
++        }
+         // The full verify write must remain rewindable, including the committed bonus.
+         let nativeHybridRewind =
+             nativeRewindDepth >= numDraft
+@@ -727,7 +761,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+ 
+         let bonusToken = y.tokens
+         let draftTokens: MLXArray
+-        if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
++        if !copied.isEmpty {
++            draftTokens = MLXArray(copied).asType(bonusToken.dtype).reshaped(1, -1)
++        } else if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+             var currentDrafterState = drafterState
+         {
+             draftTokens = statefulDrafter.draftBlock(
+@@ -759,7 +795,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+ 
+         // A drafter draws every draft through the sampler, or none: then it drafts without
+         // drawing, and each proposal is the draft itself.
+-        let proposal = proposalSampler?.takeProposals()
++        // A copy is not drawn from a distribution: each proposal is the draft itself.
++        let proposal = copied.isEmpty ? proposalSampler?.takeProposals() : nil
+         guard proposal.map({ $0.dim(0) == numDraft }) ?? true else {
+             if let round { mainCacheStorage.rollback(round) }
+             switchToPassthrough(
+@@ -873,8 +910,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             drafted: numDraft,
+             accepted: accepted,
+             targetVerified: numDraft + 1,
+-            draftModelCalls: 1
++            draftModelCalls: copied.isEmpty ? 1 : 0
+         )
++        if !copied.isEmpty {
++            copyProposer?.observe(accepted: accepted, drafted: numDraft)
++        }
+ 
+         if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
+             var currentDrafterState = drafterState
+@@ -931,8 +971,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+         // at which point the target's emit-hook cannot provide full_attention
+         // shared K/V and the next round transitions to passthrough.
+         kvCachePlan.apply(to: mainCacheStorage)
+-        blockSizer?.record(
+-            drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
++        if copied.isEmpty {
++            blockSizer?.record(
++                drafted: numDraft, accepted: accepted, duration: roundStart.duration(to: .now))
++        }
+ 
+         y = .init(tokens: emittedFinalToken)
+     }
+@@ -1163,7 +1205,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             return emitPassthroughStep()
+         }
+ 
+-        // Run a new speculation round (may transition to passthrough).
++        // Run a new speculation round (may transition to passthrough). Every queued token was
++        // emitted, so the context copy sees it before the next round drafts.
++        copyProposer?.extend(pendingTokens)
+         pendingTokens.removeAll(keepingCapacity: true)
+         pendingLogProbabilities.removeAll(keepingCapacity: true)
+         pendingIndex = 0
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index 8b038bd..c3ab7f8 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -1353,8 +1353,9 @@ final class Qwen4MoETests: XCTestCase {
+         }
+     }
+ 
+-    /// Greedy decoding writes the plain tokens with chained drafts of three tokens a round.
+-    func testDeepDraftsWriteTheGreedyTokens() throws {
++    /// Greedy decoding writes the plain tokens with chained drafts of three tokens a round, and
++    /// with drafts copied from a repetitive prompt, which verify up to seven tokens a round.
++    func testDeepAndCopiedDraftsWriteTheGreedyTokens() throws {
+         let model = try textModel()
+         let parameters = GenerateParameters(maxTokens: 24, temperature: 0)
+         let pattern = (0 ..< 13).map { 200 + $0 * 31 }
+@@ -1366,17 +1367,74 @@ final class Qwen4MoETests: XCTestCase {
+         var expected = [Int]()
+         while let token = plain.next() { expected.append(token) }
+ 
+-        MLXRandom.seed(9)
+-        let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
+-        eval(drafter)
+-        var speculative = try MTPSpeculativeTokenIterator(
+-            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), mainModel: model,
+-            drafter: drafter, parameters: parameters, blockSize: 4)
+-        var tokens = [Int]()
+-        while let token = speculative.next() { tokens.append(token) }
++        for (blockSize, copies, agreement) in [
++            (4, false, false), (2, true, false), (4, true, false), (2, true, true),
++        ] {
++            let label = "block \(blockSize), copies \(copies), agreement \(agreement)"
++            MLXRandom.seed(9)
++            let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
++            eval(drafter)
++            var speculative = try MTPSpeculativeTokenIterator(
++                input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), mainModel: model,
++                drafter: drafter, parameters: parameters, blockSize: blockSize)
++            // An earlier copy of the answer for the proposer only, with one token changed, so
++            // rounds accept whole copies and a part of one.
++            var answer = expected
++            answer[10] += 1
++            let planted = Array(prompt.suffix(3)) + answer + [0]
++            let proposer = ContextCopyProposer(context: planted + prompt, minimumMatch: 3)
++            if copies { speculative.copyProposer = proposer }
++            speculative.copiesNeedDrafterAgreement = agreement
++            var tokens = [Int]()
++            while let token = speculative.next() { tokens.append(token) }
+ 
+-        XCTAssertEqual(tokens, expected)
+-        XCTAssertNil(speculative.passthroughReason)
++            XCTAssertEqual(tokens, expected, label)
++            XCTAssertNil(speculative.passthroughReason, label)
++            // The random test head rarely agrees with a copy, so only free copies must run.
++            if copies, !agreement {
++                XCTAssertGreaterThan(proposer.acceptedCount, 0, label)
++                XCTAssertLessThan(proposer.acceptedCount, proposer.proposedCount, label)
++            }
++        }
++    }
++
++    /// The context copy proposes what followed the longest earlier match, only from a match of
++    /// the minimum length, pauses after rejected copies, trims cleanly, and refuses out-of-range
++    /// token IDs that exceed 21 bits.
++    func testContextCopyProposesWhatFollowedTheMatch() {
++        let pattern = Array(100 ..< 120)
++        let proposer = ContextCopyProposer(context: pattern + Array(pattern[0 ..< 12]))
++        XCTAssertEqual(proposer.propose(limit: 7), Array(112 ..< 119))
++        XCTAssertEqual(proposer.propose(limit: 3), [112, 113, 114])
++
++        let short = ContextCopyProposer(context: pattern + Array(pattern[0 ..< 11]))
++        XCTAssertEqual(short.propose(limit: 7), [])
++
++        // After a copy accepted whole, a long enough match gives a wide copy.
++        let long = Array(100 ..< 160)
++        let wide = ContextCopyProposer(context: long + Array(long[0 ..< 20]))
++        XCTAssertEqual(wide.propose(limit: 15).count, 7)
++        wide.observe(accepted: 7, drafted: 7)
++        XCTAssertEqual(wide.propose(limit: 15), Array(120 ..< 135))
++        wide.observe(accepted: 3, drafted: 15)
++        XCTAssertEqual(wide.propose(limit: 15).count, 7)
++
++        for _ in 0 ..< 4 { proposer.observe(accepted: 0, drafted: 7) }
++        XCTAssertEqual(proposer.propose(limit: 7), [])
++        proposer.extend([112])
++        XCTAssertEqual(proposer.count, 33)
++
++        // Copying and trimming matches a fresh proposer built from the trimmed prefix.
++        let branched = proposer.copy()
++        branched.trim(to: pattern.count + 12)
++        XCTAssertEqual(branched.count, pattern.count + 12)
++        XCTAssertEqual(branched.propose(limit: 7), Array(112 ..< 119))
++
++        // Token IDs above 21 bits must not collide with masked lower IDs.
++        let huge = ContextCopyProposer.maximumIndexableToken + 1 + 111
++        let overflow = ContextCopyProposer(
++            context: pattern + Array(pattern[0 ..< 11]) + [huge], minimumMatch: 3)
++        XCTAssertEqual(overflow.propose(limit: 7), [])
+     }
+ 
+     /// A drafter's prompt prefill in chunks gives the streams of every row and the logits of

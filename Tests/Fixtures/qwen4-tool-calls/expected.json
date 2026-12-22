@@ -1,0 +1,405 @@
+[
+  {
+    "name": "plain",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "ls -la"
+        }
+      }
+    ]
+  },
+  {
+    "name": "string that looks like JSON",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "123",
+          "note": "true"
+        }
+      }
+    ]
+  },
+  {
+    "name": "string that is a JSON object",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "{\"a\": 1}"
+        }
+      }
+    ]
+  },
+  {
+    "name": "integer",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "line": 42
+        }
+      }
+    ]
+  },
+  {
+    "name": "integer written as float",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "line": 42
+        }
+      }
+    ]
+  },
+  {
+    "name": "integer that is text",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "line": "forty"
+        }
+      }
+    ]
+  },
+  {
+    "name": "number",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "ratio": 0.5
+        }
+      }
+    ]
+  },
+  {
+    "name": "number as integer",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "ratio": 3
+        }
+      }
+    ]
+  },
+  {
+    "name": "boolean",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "force": true
+        }
+      }
+    ]
+  },
+  {
+    "name": "boolean in Python case",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "force": "True"
+        }
+      }
+    ]
+  },
+  {
+    "name": "array",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "items": [
+            "x",
+            "y"
+          ]
+        }
+      }
+    ]
+  },
+  {
+    "name": "array that is text",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "items": "x, y"
+        }
+      }
+    ]
+  },
+  {
+    "name": "object",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "options": {
+            "deep": {
+              "k": [
+                1,
+                2
+              ]
+            }
+          }
+        }
+      }
+    ]
+  },
+  {
+    "name": "enum",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "mode": "b"
+        }
+      }
+    ]
+  },
+  {
+    "name": "anyOf string or null, given null",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "note": "null"
+        }
+      }
+    ]
+  },
+  {
+    "name": "type list integer or null",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "count": 7
+        }
+      }
+    ]
+  },
+  {
+    "name": "untyped number",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "extra": 12
+        }
+      }
+    ]
+  },
+  {
+    "name": "untyped text",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "extra": "hello world"
+        }
+      }
+    ]
+  },
+  {
+    "name": "parameter not in schema",
+    "content": "",
+    "calls": [
+      {
+        "name": "edit",
+        "arguments": {
+          "path": "a",
+          "unknown": 5
+        }
+      }
+    ]
+  },
+  {
+    "name": "multi-line string with blank edges",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "\nline one\n  line two\n"
+        }
+      }
+    ]
+  },
+  {
+    "name": "string with a parameter close inside",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "echo \"</parameter>\""
+        }
+      }
+    ]
+  },
+  {
+    "name": "string with a call open inside",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "echo \"<tool_call>\""
+        }
+      }
+    ]
+  },
+  {
+    "name": "string with a call close inside",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "echo \"</tool_call>\""
+        }
+      }
+    ]
+  },
+  {
+    "name": "string with a function open inside",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "echo \"<function=x>\""
+        }
+      }
+    ]
+  },
+  {
+    "name": "file with a whole call inside",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "cat > a.txt <<EOF\n<tool_call>\n<function=run>\n<parameter=command>\nls"
+        }
+      }
+    ]
+  },
+  {
+    "name": "two calls",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "a"
+        }
+      },
+      {
+        "name": "run",
+        "arguments": {
+          "command": "b"
+        }
+      }
+    ]
+  },
+  {
+    "name": "text before the call",
+    "content": "Let me look.\n\n",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "ls"
+        }
+      }
+    ]
+  },
+  {
+    "name": "no parameters",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {}
+      }
+    ]
+  },
+  {
+    "name": "unicode",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "echo \"héllo → wörld 😊\""
+        }
+      }
+    ]
+  },
+  {
+    "name": "tool not declared",
+    "content": "",
+    "calls": [
+      {
+        "name": "delete",
+        "arguments": {
+          "path": "a"
+        }
+      }
+    ]
+  },
+  {
+    "name": "crlf",
+    "content": "",
+    "calls": [
+      {
+        "name": "run",
+        "arguments": {
+          "command": "ls"
+        }
+      }
+    ]
+  }
+]

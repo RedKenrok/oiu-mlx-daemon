@@ -1,0 +1,638 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+index 6f0bc45..fe5108b 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+@@ -5,6 +5,9 @@
+ // no fused multiply-add where mlx rounds in between, so the outputs match them bit for bit.
+ 
+ import Foundation
++#if canImport(Metal)
++    import Metal
++#endif
+ import MLX
+ import MLXNN
+ 
+@@ -87,8 +90,8 @@ private final class Qwen4ExpKernels: Sendable {
+     }
+ }
+ 
+-/// mlx's `Sigmoid` and `LogAddExp` (kernels/unary_ops.h, binary_ops.h), and its 4-bit
+-/// `load_vector` and `qdot` (kernels/quantized.h).
++/// mlx's `Sigmoid` and `LogAddExp` (kernels/unary_ops.h, binary_ops.h), and its 4-bit and
++/// 8-bit `load_vector` and `qdot` (kernels/quantized.h).
+ private let mlxOperationsHeader = """
+         template <typename T> inline T mlx_sigmoid(T x) {
+             auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+@@ -133,6 +136,28 @@ private let mlxOperationsHeader = """
+             return sum;
+         }
+ 
++        // mlx's 8-bit load_vector and qdot: the values unscaled, one byte per weight.
++        template <typename T, int V, typename P>
++        inline float load_vector8_from(P x, thread float* x_thread) {
++            float sum = 0;
++            for (int i = 0; i < V; i++) {
++                sum += float(x[i]);
++                x_thread[i] = x[i];
++            }
++            return sum;
++        }
++
++        template <int V>
++        inline float qdot8(
++            const device uint8_t* w, const thread float* x_thread, float scale, float bias,
++            float sum) {
++            float accum = 0;
++            for (int i = 0; i < V; i++) {
++                accum += x_thread[i] * w[i];
++            }
++            return scale * accum + sum * bias;
++        }
++
+         template <int V>
+         inline float qdot4(
+             const device uint8_t* w, const thread float* x_thread, float scale, float bias,
+@@ -171,6 +196,65 @@ private let mlxOperationsHeader = """
+             return simd_sum(result);
+         }
+ 
++        // The lane's part of mlx's qmv_fast row of KD values at BITS bits, before the simd_sum:
++        // 16 values of every 512 at 4 bits, 8 of every 256 at 8 bits. `w`, `scales` and
++        // `biases` start at the row.
++        template <typename T, int BITS, int GS, int KD, typename P>
++        inline float qrow_lane(
++            const device uint8_t* w, const device T* scales, const device T* biases, P x,
++            uint lane) {
++            constexpr int V = BITS == 8 ? 8 : 16;
++            constexpr int BLOCK = V * 32;
++            thread float x_thread[V];
++            float result = 0;
++            for (int k = 0; k < KD; k += BLOCK) {
++                int k0 = k + lane * V;
++                int g = k0 / GS;
++                if (BITS == 8) {
++                    float sum = load_vector8_from<T, V>(x + k0, x_thread);
++                    result += qdot8<V>(w + k0, x_thread, float(scales[g]), float(biases[g]), sum);
++                } else {
++                    float sum = load_vector4_from<T, V>(x + k0, x_thread);
++                    result += qdot4<V>(
++                        w + k0 / 2, x_thread, float(scales[g]), float(biases[g]), sum);
++                }
++            }
++            return result;
++        }
++
++        // The lane's parts of F rows of a qmv_fast at BITS bits that read the same KD values
++        // of `x`, which are loaded once per block. `w`, `scales` and `biases` start at
++        // the first row.
++        template <typename T, int BITS, int GS, int KD, int F, typename P>
++        inline void qrows_lane(
++            const device uint8_t* w, const device T* scales, const device T* biases, P x,
++            uint lane, thread float* parts) {
++            constexpr int V = BITS == 8 ? 8 : 16;
++            constexpr int BLOCK = V * 32;
++            constexpr int RW = KD * BITS / 8;
++            constexpr int RG = KD / GS;
++            thread float x_thread[V];
++            for (int k = 0; k < KD; k += BLOCK) {
++                int k0 = k + lane * V;
++                int g = k0 / GS;
++                if (BITS == 8) {
++                    float sum = load_vector8_from<T, V>(x + k0, x_thread);
++                    for (int r = 0; r < F; r++) {
++                        parts[r] += qdot8<V>(
++                            w + r * RW + k0, x_thread, float(scales[r * RG + g]),
++                            float(biases[r * RG + g]), sum);
++                    }
++                } else {
++                    float sum = load_vector4_from<T, V>(x + k0, x_thread);
++                    for (int r = 0; r < F; r++) {
++                        parts[r] += qdot4<V>(
++                            w + r * RW + k0 / 2, x_thread, float(scales[r * RG + g]),
++                            float(biases[r * RG + g]), sum);
++                    }
++                }
++            }
++        }
++
+         // The lane's part of `qrow_fast`, before the simd_sum.
+         template <typename T, int GS, int KD>
+         inline float qrow_fast_lane(
+@@ -194,17 +278,37 @@ private let mlxOperationsHeader = """
+         }
+     """
+ 
++/// Whether the custom Qwen4Exp kernels are enabled and the GPU supports 1,024-thread threadgroups.
++/// Set `OIU_DISABLE_QWEN4_KERNELS=1` or `MLX_DISABLE_QWEN4_KERNELS=1` to compare with plain MLX
++/// operations without rebuilding.
++private let qwen4ExpKernelsSupported: Bool = {
++    let environment = ProcessInfo.processInfo.environment
++    if environment["OIU_DISABLE_QWEN4_KERNELS"] == "1"
++        || environment["MLX_DISABLE_QWEN4_KERNELS"] == "1"
++    {
++        return false
++    }
++    #if canImport(Metal)
++        let device = MTLCopyAllDevices().first ?? MTLCreateSystemDefaultDevice()
++        return (device?.maxThreadsPerThreadgroup.width ?? 0) >= 1024
++    #else
++        return false
++    #endif
++}()
++
+ /// Whether the decode kernels run for arrays of `dtype` on the default device.
+ private func runsDecodeKernels(_ dtype: DType) -> Bool {
+-    Device.defaultDevice().deviceType == .gpu && (dtype == .bfloat16 || dtype == .float16)
++    qwen4ExpKernelsSupported && Device.defaultDevice().deviceType == .gpu
++        && (dtype == .bfloat16 || dtype == .float16)
+ }
+ 
+ // MARK: - Hyper-connections
+ 
+ /// Grouped RMSNorm of each token's streams `h` [G * D] times `norm_weight` (mlx's
+-/// rms_single_row), then the 4-bit down projection [N] (mlx's qmv_fast, as it runs one row):
+-/// a simdgroup per (row, 512-value block) computes the block's `qdot`, then each row adds its
+-/// blocks in order. A threadgroup of 1024 threads per (RPT rows, token).
++/// rms_single_row), then the 4-bit or 8-bit down projection [N] (mlx's qmv_fast, as it runs one
++/// row): a simdgroup per (row, block) computes the block's `qdot`, then each row adds its
++/// blocks in order. A block is 512 values at 4 bits and 256 at 8 bits, as in qmv_fast. A
++/// threadgroup of 1024 threads per (RPT rows, token).
+ private func hyperConnectionDownSplitSource(injecting: Bool) -> String {
+     // With `injecting`, `h` is first updated as the compiled inject rounds it:
+     // h + y * (2 * sigmoid(inject / G)), per stream. The new streams go to `hyper`.
+@@ -225,10 +329,10 @@ private func hyperConnectionDownSplitSource(injecting: Bool) -> String {
+         """ : ""
+     return """
+             constexpr int HC = G * D;
+-            constexpr int WORDS = HC / 8;
++            constexpr int WORDS = HC * BITS / 32;
+             constexpr int READS = 4;
+             constexpr int SIMDS = D / READS / 32;
+-            constexpr int V = 16;
++            constexpr int V = BITS == 8 ? 8 : 16;
+             constexpr int BLOCK = V * 32;
+             constexpr int BLOCKS = HC / BLOCK;
+             constexpr int UNITS = RPT * BLOCKS;
+@@ -291,10 +395,16 @@ private func hyperConnectionDownSplitSource(injecting: Bool) -> String {
+                     xs[i] = static_cast<T>(static_cast<float>(hk) * inv_rms[k / D]) * norm_weight[k];
+                 }
+                 thread float x_thread[V];
+-                float sum = load_vector4_from<T, V>(xs, x_thread);
+-                const device uint8_t* ws = (const device uint8_t*)(w + row * WORDS) + k0 / 2;
++                const device uint8_t* ws =
++                    (const device uint8_t*)(w + row * WORDS) + k0 * BITS / 8;
+                 int g = row * (HC / GS) + k0 / GS;
+-                parts[u][lane] = qdot4<V>(ws, x_thread, float(scales[g]), float(biases[g]), sum);
++                if (BITS == 8) {
++                    float sum = load_vector8_from<T, V>(xs, x_thread);
++                    parts[u][lane] = qdot8<V>(ws, x_thread, float(scales[g]), float(biases[g]), sum);
++                } else {
++                    float sum = load_vector4_from<T, V>(xs, x_thread);
++                    parts[u][lane] = qdot4<V>(ws, x_thread, float(scales[g]), float(biases[g]), sum);
++                }
+             }
+             #undef HV
+             threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -309,16 +419,17 @@ private func hyperConnectionDownSplitSource(injecting: Bool) -> String {
+ }
+ 
+ /// The rows one threadgroup of the split down kernel projects: its (row, block) partial sums
+-/// fill at most 16 KB.
+-private func qwen4ExpHyperConnectionRows(width: Int) -> Int {
+-    Swift.max(1, Swift.min(32, 128 / (width / 512)))
++/// fill at most 16 KB. A block is 512 values at 4 bits and 256 at 8 bits.
++private func qwen4ExpHyperConnectionRows(width: Int, bits: Int) -> Int {
++    Swift.max(1, Swift.min(32, 128 / (width / (bits == 8 ? 256 : 512))))
+ }
+ 
+-/// silu(down[:LR] / G), the 4-bit up projection [G * D] (mlx's qmv_impl for K <= 256, as it
+-/// runs one row), then the mean over the G streams of sigmoid(up) * normed: a simdgroup per
+-/// (column, stream), then each column adds its streams in order. Tokens along y.
++/// silu(down[:LR] / G), the 4-bit or 8-bit up projection [G * D] (mlx's qmv_impl for K <= 256,
++/// as it runs one row: blocks of 256 values at 4 bits and 128 at 8 bits), then the mean over the
++/// G streams of sigmoid(up) * normed: a simdgroup per (column, stream), then each column adds its
++/// streams in order. Tokens along y.
+ private let hyperConnectionUpSplitSource = """
+-        constexpr int WORDS = LR / 8;
++        constexpr int WORDS = LR * BITS / 32;
+         constexpr int GROUPS = LR / GS;
+         constexpr int COLS = 8 / G;
+         threadgroup T gate_tg[LR];
+@@ -339,15 +450,23 @@ private let hyperConnectionUpSplitSource = """
+         int s = sg % G;
+         int d = threadgroup_position_in_grid.x * COLS + sg / G;
+         int row = s * D + d;
+-        constexpr int V = 8;
+-        bool active = lane * V < LR;
++        constexpr int V = BITS == 8 ? 4 : 8;
++        constexpr int BLOCK = V * 32;
+         thread float x_thread[V];
+-        float sum = active ? load_vector4<T, V>(gate_tg + lane * V, x_thread) : 0.0f;
+         float result = 0;
+-        if (active) {
+-            const device uint8_t* wl = (const device uint8_t*)(w + row * WORDS) + lane * 4;
+-            int g = row * GROUPS + lane / (GS / V);
+-            result = qdot4<V>(wl, x_thread, float(scales[g]), float(biases[g]), sum);
++        for (int k = 0; k < LR; k += BLOCK) {
++            int k0 = k + lane * V;
++            if (k0 < LR) {
++                const device uint8_t* wl = (const device uint8_t*)(w + row * WORDS) + k0 * BITS / 8;
++                int g = row * GROUPS + k0 / GS;
++                if (BITS == 8) {
++                    float sum = load_vector8_from<T, V>(gate_tg + k0, x_thread);
++                    result += qdot8<V>(wl, x_thread, float(scales[g]), float(biases[g]), sum);
++                } else {
++                    float sum = load_vector4<T, V>(gate_tg + k0, x_thread);
++                    result += qdot4<V>(wl, x_thread, float(scales[g]), float(biases[g]), sum);
++                }
++            }
+         }
+         T up = static_cast<T>(simd_sum(result));
+         if (lane == 0) products[sg] = mlx_sigmoid(up) * normed[row];
+@@ -383,8 +502,11 @@ func qwen4ExpSupportsHyperConnection(
+         lowrank <= 256,
+         let down = down as? QuantizedLinear, let up = up as? QuantizedLinear
+     else { return false }
++    // The down projection is a qmv_fast row, at most 128 blocks wide.
++    guard width / (down.bits == 8 ? 256 : 512) <= 128 else { return false }
+     return [down, up].allSatisfy { linear in
+-        type(of: linear) == QuantizedLinear.self && linear.mode == .affine && linear.bits == 4
++        type(of: linear) == QuantizedLinear.self && linear.mode == .affine
++            && [4, 8].contains(linear.bits)
+             && [32, 64, 128].contains(linear.groupSize) && linear.bias == nil
+             && linear.biases != nil && linear.scales.dtype == hyper.dtype
+             && linear.biases?.dtype == hyper.dtype
+@@ -420,7 +542,7 @@ private func hyperConnection(
+     let d = width / streams
+     let rows = down.shape.0
+     let dtype = hyper.dtype
+-    let rowsPerGroup = qwen4ExpHyperConnectionRows(width: width)
++    let rowsPerGroup = qwen4ExpHyperConnectionRows(width: width, bits: down.bits)
+     let kernels = Qwen4ExpKernels.shared
+     var inputs = [hyper, normWeight, down.weight, down.scales, down.biases!, MLXArray([eps])]
+     var outputShapes = [[tokens, width], [tokens, rows]]
+@@ -434,7 +556,7 @@ private func hyperConnection(
+         inputs,
+         template: [
+             ("T", dtype), ("G", streams), ("D", d), ("N", rows), ("GS", down.groupSize),
+-            ("RPT", rowsPerGroup),
++            ("RPT", rowsPerGroup), ("BITS", down.bits),
+         ],
+         grid: (1024 * ((rows + rowsPerGroup - 1) / rowsPerGroup), tokens, 1),
+         threadGroup: (1024, 1, 1),
+@@ -444,7 +566,7 @@ private func hyperConnection(
+         [first[1], first[0], up.weight, up.scales, up.biases!],
+         template: [
+             ("T", dtype), ("G", streams), ("D", d), ("N", rows), ("LR", lowrank),
+-            ("GS", up.groupSize),
++            ("GS", up.groupSize), ("BITS", up.bits),
+         ],
+         grid: (32 * width, tokens, 1),
+         threadGroup: (256, 1, 1),
+@@ -939,9 +1061,9 @@ func qwen4ExpNGramEmbedding(
+ /// One token's experts up to their activation: for each of the K routed experts and the shared
+ /// expert, the gate and up rows (mlx's gather_qmv_fast and qmv_fast) and `silu(gate) * up` as
+ /// its compiled kernel rounds it; then the shared expert gate. A simdgroup per (expert, row).
++/// The routed experts (RBITS, RGS), the shared expert (SBITS, SGS) and the shared expert gate
++/// (GBITS, GGS) each have their own bits and group size, 4 or 8 bits.
+ private let moeExpertsUpSource = """
+-        constexpr int V = 16;
+-        constexpr int BLOCK = V * 32;
+         constexpr int UNITS = (K + 1) * I / 2;
+         uint lane = thread_index_in_simdgroup;
+         int unit = threadgroup_position_in_grid.x * 2 + simdgroup_index_in_threadgroup;
+@@ -951,17 +1073,9 @@ private let moeExpertsUpSource = """
+         idx += token * K;
+         act += token * (K + 1) * I;
+         shared_gate += token;
+-        thread float x_thread[V];
+         if (unit == UNITS) {
+             // The shared expert gate.
+-            float result = 0;
+-            for (int k = 0; k < D; k += BLOCK) {
+-                float sum = load_vector4_from<T, V>(x + k + lane * V, x_thread);
+-                int g = (k + lane * V) / GS;
+-                result += qdot4<V>(
+-                    (const device uint8_t*)sgw + (k + lane * V) / 2, x_thread, float(sgs[g]),
+-                    float(sgb[g]), sum);
+-            }
++            float result = qrow_lane<T, GBITS, GGS, D>((const device uint8_t*)sgw, sgs, sgb, x, lane);
+             result = simd_sum(result);
+             if (lane == 0) shared_gate[0] = static_cast<T>(result);
+             return;
+@@ -971,29 +1085,30 @@ private let moeExpertsUpSource = """
+         int slot = unit / (I / 2);
+         int i = (unit % (I / 2)) * 2;
+         bool routed = slot < K;
+-        long row = routed ? long(idx[slot]) * I + i : long(i);
+-        const device uint8_t* gw0 = (const device uint8_t*)(routed ? gw : shw) + row * (D / 2);
+-        const device uint8_t* uw0 = (const device uint8_t*)(routed ? uw : suw) + row * (D / 2);
+-        const device T* gs0 = (routed ? gs : shs) + row * (D / GS);
+-        const device T* gb0 = (routed ? gb : shb) + row * (D / GS);
+-        const device T* us0 = (routed ? us : sus) + row * (D / GS);
+-        const device T* ub0 = (routed ? ub : sub) + row * (D / GS);
+-        constexpr int RW = D / 2;
+-        constexpr int RG = D / GS;
+-        float g0 = 0, g1 = 0, u0 = 0, u1 = 0;
+-        for (int k = 0; k < D; k += BLOCK) {
+-            float sum = load_vector4_from<T, V>(x + k + lane * V, x_thread);
+-            int g = (k + lane * V) / GS;
+-            int o = (k + lane * V) / 2;
+-            g0 += qdot4<V>(gw0 + o, x_thread, float(gs0[g]), float(gb0[g]), sum);
+-            g1 += qdot4<V>(gw0 + RW + o, x_thread, float(gs0[RG + g]), float(gb0[RG + g]), sum);
+-            u0 += qdot4<V>(uw0 + o, x_thread, float(us0[g]), float(ub0[g]), sum);
+-            u1 += qdot4<V>(uw0 + RW + o, x_thread, float(us0[RG + g]), float(ub0[RG + g]), sum);
++        // Two gate rows and two up rows each read the token once per block.
++        float gate_rows[2] = {0, 0};
++        float up_rows[2] = {0, 0};
++        if (routed) {
++            long row = long(idx[slot]) * I + i;
++            qrows_lane<T, RBITS, RGS, D, 2>(
++                (const device uint8_t*)gw + row * (D * RBITS / 8), gs + row * (D / RGS),
++                gb + row * (D / RGS), x, lane, gate_rows);
++            qrows_lane<T, RBITS, RGS, D, 2>(
++                (const device uint8_t*)uw + row * (D * RBITS / 8), us + row * (D / RGS),
++                ub + row * (D / RGS), x, lane, up_rows);
++        } else {
++            long row = long(i);
++            qrows_lane<T, SBITS, SGS, D, 2>(
++                (const device uint8_t*)shw + row * (D * SBITS / 8), shs + row * (D / SGS),
++                shb + row * (D / SGS), x, lane, gate_rows);
++            qrows_lane<T, SBITS, SGS, D, 2>(
++                (const device uint8_t*)suw + row * (D * SBITS / 8), sus + row * (D / SGS),
++                sub + row * (D / SGS), x, lane, up_rows);
+         }
+-        g0 = simd_sum(g0);
+-        g1 = simd_sum(g1);
+-        u0 = simd_sum(u0);
+-        u1 = simd_sum(u1);
++        float g0 = simd_sum(gate_rows[0]);
++        float g1 = simd_sum(gate_rows[1]);
++        float u0 = simd_sum(up_rows[0]);
++        float u1 = simd_sum(up_rows[1]);
+         if (lane == 0) {
+             #pragma clang fp contract(off)
+             T a = static_cast<T>(g0);
+@@ -1007,13 +1122,10 @@ private let moeExpertsUpSource = """
+ 
+ /// One token's expert down rows (mlx's gather_qmv_fast and qmv_fast), then the combine of
+ /// ``moeCombineSource`` and the inject of ``moeCombineInjectStore``. A threadgroup per 4
+-/// features, a simdgroup per expert.
++/// features, a simdgroup per expert. The routed experts (RBITS, RGS) and the shared expert
++/// (SBITS, SGS) each have their own bits and group size, 4 or 8 bits.
+ private let moeExpertsDownSource = """
+-        constexpr int V = 16;
+-        constexpr int BLOCK = V * 32;
+         constexpr int F = 4;
+-        constexpr int RW = I / 2;
+-        constexpr int RG = I / GS;
+         threadgroup T rows_tg[K + 1][F];
+         uint lane = thread_index_in_simdgroup;
+         int j = simdgroup_index_in_threadgroup;
+@@ -1029,20 +1141,17 @@ private let moeExpertsDownSource = """
+ 
+         // Simdgroup j: rows f0 to f0 + F - 1 of routed expert j's down projection, or of the
+         // shared one for j = K.
+-        long row = j < K ? long(idx[j]) * D + f0 : long(f0);
+-        const device uint8_t* w = (const device uint8_t*)(j < K ? dw : sdw) + row * RW;
+-        const device T* sc = (j < K ? ds : sds) + row * RG;
+-        const device T* bi = (j < K ? db : sdb) + row * RG;
+         float parts[F] = {0, 0, 0, 0};
+-        thread float x_thread[V];
+-        for (int k = 0; k < I; k += BLOCK) {
+-            float sum = load_vector4_from<T, V>(act + j * I + k + lane * V, x_thread);
+-            int g = (k + lane * V) / GS;
+-            int o = (k + lane * V) / 2;
+-            for (int r = 0; r < F; r++) {
+-                parts[r] += qdot4<V>(
+-                    w + r * RW + o, x_thread, float(sc[r * RG + g]), float(bi[r * RG + g]), sum);
+-            }
++        if (j < K) {
++            long row = long(idx[j]) * D + f0;
++            qrows_lane<T, RBITS, RGS, I, F>(
++                (const device uint8_t*)dw + row * (I * RBITS / 8), ds + row * (I / RGS),
++                db + row * (I / RGS), act + j * I, lane, parts);
++        } else {
++            long row = long(f0);
++            qrows_lane<T, SBITS, SGS, I, F>(
++                (const device uint8_t*)sdw + row * (I * SBITS / 8), sds + row * (I / SGS),
++                sdb + row * (I / SGS), act + j * I, lane, parts);
+         }
+         for (int r = 0; r < F; r++) {
+             float total = simd_sum(parts[r]);
+@@ -1097,7 +1206,9 @@ struct Qwen4ExpMoEDecodeWeights {
+     let sharedDown: QuantizedLinear
+     let sharedExpertGate: QuantizedLinear
+ 
+-    /// The weights when every projection is a plain 4-bit affine one of `dtype` and group size.
++    /// The weights when every projection is a 4-bit or 8-bit affine one of `dtype`. The routed
++    /// experts share their bits and group size, as do the shared expert's projections; the
++    /// shared expert gate may differ from both, as in the mixed-precision oQ checkpoints.
+     init?(
+         gate: SwitchLinear, up: SwitchLinear, down: SwitchLinear, sharedGate: Linear,
+         sharedUp: Linear, sharedDown: Linear, sharedExpertGate: Linear, dtype: DType
+@@ -1110,20 +1221,27 @@ struct Qwen4ExpMoEDecodeWeights {
+             let sharedExpertGate = sharedExpertGate as? QuantizedLinear
+         else { return nil }
+         let switches = [gate, up, down]
+-        let linears = [sharedGate, sharedUp, sharedDown, sharedExpertGate]
+-        let groupSize = gate.groupSize
++        let linears = [sharedGate, sharedUp, sharedDown]
++        func supported(_ bits: Int, _ groupSize: Int) -> Bool {
++            [4, 8].contains(bits) && [32, 64, 128].contains(groupSize)
++        }
+         guard
+             switches.allSatisfy({
+-                type(of: $0) == QuantizedSwitchLinear.self && $0.bias == nil && $0.bits == 4
+-                    && $0.mode == .affine && $0.groupSize == groupSize
++                type(of: $0) == QuantizedSwitchLinear.self && $0.bias == nil
++                    && $0.bits == gate.bits && $0.mode == .affine
++                    && $0.groupSize == gate.groupSize && $0.scales.dtype == dtype
++                    && $0.biases?.dtype == dtype
++            }),
++            (linears + [sharedExpertGate]).allSatisfy({
++                type(of: $0) == QuantizedLinear.self && $0.bias == nil && $0.mode == .affine
+                     && $0.scales.dtype == dtype && $0.biases?.dtype == dtype
+             }),
+             linears.allSatisfy({
+-                type(of: $0) == QuantizedLinear.self && $0.bias == nil && $0.bits == 4
+-                    && $0.mode == .affine && $0.groupSize == groupSize
+-                    && $0.scales.dtype == dtype && $0.biases?.dtype == dtype
++                $0.bits == sharedGate.bits && $0.groupSize == sharedGate.groupSize
+             }),
+-            [32, 64, 128].contains(groupSize)
++            supported(gate.bits, gate.groupSize),
++            supported(sharedGate.bits, sharedGate.groupSize),
++            supported(sharedExpertGate.bits, sharedExpertGate.groupSize)
+         else { return nil }
+         let hidden = gate.inputDims
+         let intermediate = gate.outputDims
+@@ -1172,8 +1290,13 @@ func qwen4ExpMoEDecode(
+     let k = indices.dim(-1)
+     let tokens = x.size / hidden
+     let intermediate = weights.gate.outputDims
+-    let groupSize = weights.gate.groupSize
+     let kernels = Qwen4ExpKernels.shared
++    let routed: [(String, any KernelTemplateArg)] = [
++        ("RBITS", weights.gate.bits), ("RGS", weights.gate.groupSize),
++    ]
++    let shared: [(String, any KernelTemplateArg)] = [
++        ("SBITS", weights.sharedGate.bits), ("SGS", weights.sharedGate.groupSize),
++    ]
+     let units = (k + 1) * intermediate / 2 + 1
+     let up = kernels.moeExpertsUp(
+         [
+@@ -1185,7 +1308,11 @@ func qwen4ExpMoEDecode(
+             weights.sharedExpertGate.weight, weights.sharedExpertGate.scales,
+             weights.sharedExpertGate.biases!,
+         ],
+-        template: [("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize)],
++        template: [("T", dtype), ("K", k), ("D", hidden), ("I", intermediate)] + routed + shared
++            + [
++                ("GBITS", weights.sharedExpertGate.bits),
++                ("GGS", weights.sharedExpertGate.groupSize),
++            ],
+         grid: (64 * ((units + 1) / 2), tokens, 1),
+         threadGroup: (64, 1, 1),
+         outputShapes: [[tokens * (k + 1) * intermediate], [tokens]],
+@@ -1197,10 +1324,8 @@ func qwen4ExpMoEDecode(
+             weights.sharedDown.weight, weights.sharedDown.scales, weights.sharedDown.biases!,
+             hyper.reshaped(-1), inject.reshaped(-1),
+         ],
+-        template: [
+-            ("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("GS", groupSize),
+-            ("G", streams),
+-        ],
++        template: [("T", dtype), ("K", k), ("D", hidden), ("I", intermediate), ("G", streams)]
++            + routed + shared,
+         grid: (32 * (k + 1) * (hidden / 4), tokens, 1),
+         threadGroup: (32 * (k + 1), 1, 1),
+         outputShapes: [[hyper.size]],
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index c3ab7f8..c6836d8 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -633,22 +633,25 @@ final class Qwen4MoETests: XCTestCase {
+     }
+ 
+     /// The hyper-connection kernels against the mlx operations they replace, bit for bit, each
+-    /// token as the operations compute it alone.
++    /// token as the operations compute it alone, with 4-bit and 8-bit projections. A low rank of
++    /// 256 takes two blocks of the 8-bit up projection.
+     func testHyperConnectionKernelsMatchTheOperations() throws {
+         guard Device.defaultDevice().deviceType == .gpu else {
+             throw XCTSkip("The hyper-connection kernels need a Metal GPU")
+         }
+-        let (streams, d, lowrank) = (4, 256, 64)
++        let (streams, d) = (4, 256)
+         for dtype in [DType.bfloat16, .float16] {
+-            for groupSize in [32, 64] {
+-                MLXRandom.seed(UInt64(groupSize))
++            for (bits, groupSize, lowrank) in [
++                (4, 32, 64), (4, 64, 64), (8, 32, 64), (8, 64, 64), (8, 64, 256),
++            ] {
++                MLXRandom.seed(UInt64(groupSize + bits + lowrank))
+                 let down = Linear(streams * d, lowrank + streams, bias: false)
+                 let up = Linear(lowrank, streams * d, bias: false)
+                 for linear in [down, up] {
+                     linear.update(parameters: linear.mapParameters { $0.asType(dtype) })
+                 }
+-                let quantizedDown = QuantizedLinear(down, groupSize: groupSize, bits: 4)
+-                let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: 4)
++                let quantizedDown = QuantizedLinear(down, groupSize: groupSize, bits: bits)
++                let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: bits)
+                 let normWeight = (MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d])).asType(
+                     dtype)
+                 for (rows, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1), (8, 2), (16, 1)] {
+@@ -677,7 +680,9 @@ final class Qwen4MoETests: XCTestCase {
+                     }
+                     let expectedDown = concatenated(expected.map(\.0), axis: 1)
+                     let expectedMixed = concatenated(expected.map(\.1), axis: 1)
+-                    let label = "\(dtype) group \(groupSize) rows \(rows) scale \(scale)"
++                    let label =
++                        "\(dtype) bits \(bits) group \(groupSize) low rank \(lowrank) rows \(rows) "
++                        + "scale \(scale)"
+                     XCTAssertTrue(
+                         arrayEqual(projected.reshaped(-1), expectedDown.reshaped(-1)).item(
+                             Bool.self), label)
+@@ -873,17 +878,19 @@ final class Qwen4MoETests: XCTestCase {
+             (hyper: MLXArray, x: MLXArray, inject: MLXArray) in
+             hyper + x * (2 * sigmoid(inject / Float(4)))
+         }
+-        for (d, lowrank, groupSize, dtype) in [
+-            (256, 64, 32, DType.bfloat16), (256, 64, 64, .float16), (2048, 256, 64, .bfloat16),
++        // The last case has the shapes and the 8-bit projections of Qwen4-35B-A3B-oQ4e.
++        for (d, lowrank, groupSize, dtype, bits) in [
++            (256, 64, 32, DType.bfloat16, 4), (256, 64, 64, .float16, 4),
++            (2048, 256, 64, .bfloat16, 4), (256, 64, 32, .float16, 8), (2048, 256, 64, .bfloat16, 8),
+         ] {
+-            MLXRandom.seed(UInt64(d + groupSize))
++            MLXRandom.seed(UInt64(d + groupSize + bits))
+             let down = Linear(streams * d, lowrank + streams, bias: false)
+             let up = Linear(lowrank, streams * d, bias: false)
+             for linear in [down, up] {
+                 linear.update(parameters: linear.mapParameters { $0.asType(dtype) })
+             }
+-            let quantizedDown = QuantizedLinear(down, groupSize: groupSize, bits: 4)
+-            let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: 4)
++            let quantizedDown = QuantizedLinear(down, groupSize: groupSize, bits: bits)
++            let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: bits)
+             let normWeight = MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d]).asType(dtype)
+             for (tokens, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1)] {
+                 let hyper = (MLXRandom.normal([1, tokens, streams * d]) * scale).asType(dtype)
+@@ -956,17 +963,23 @@ final class Qwen4MoETests: XCTestCase {
+     }
+ 
+     /// The MoE decode kernels against the expert gathers, the shared expert and the combine
+-    /// kernel with its inject, bit for bit, each token as one-token decoding computes it.
++    /// kernel with its inject, bit for bit, each token as one-token decoding computes it. The
++    /// quantizations are (bits, group size) of the routed experts, the shared expert and the
++    /// shared expert gate: plain 4-bit, the mixed precision of oQ4e, and 8-bit.
+     func testMoEDecodeKernelsMatchTheOperations() throws {
+         guard Device.defaultDevice().deviceType == .gpu else {
+             throw XCTSkip("The MoE decode kernels need a Metal GPU")
+         }
+         let (hidden, intermediate, experts, streams) = (512, 512, 16, 4)
+-        for (dtype, k, tokens) in [
+-            (DType.bfloat16, 8, 1), (.float16, 8, 1), (.bfloat16, 4, 1), (.bfloat16, 8, 3),
+-            (.bfloat16, 8, 16),
++        let plain = [(4, 64), (4, 64), (4, 64)]
++        let mixed = [(4, 64), (8, 128), (8, 64)]
++        let eight = [(8, 64), (8, 32), (8, 64)]
++        for (dtype, k, tokens, quantization) in [
++            (DType.bfloat16, 8, 1, plain), (.float16, 8, 1, plain), (.bfloat16, 4, 1, plain),
++            (.bfloat16, 8, 3, plain), (.bfloat16, 8, 1, mixed), (.float16, 8, 3, mixed),
++            (.bfloat16, 8, 1, eight), (.bfloat16, 8, 16, mixed),
+         ] {
+-            MLXRandom.seed(UInt64(k + 11))
++            MLXRandom.seed(UInt64(k + 11 + quantization[1].0))
+             let switchGLU = SwitchGLU(
+                 inputDims: hidden, hiddenDims: intermediate, numExperts: experts)
+             let sharedGate = Linear(hidden, intermediate, bias: false)
+@@ -978,10 +991,12 @@ final class Qwen4MoETests: XCTestCase {
+             {
+                 module.update(parameters: module.mapParameters { $0.asType(dtype) * 0.5 })
+             }
+-            quantize(model: switchGLU, groupSize: 64, bits: 4)
+-            let shared = [sharedGate, sharedUp, sharedDown, sharedExpertGate].map {
+-                QuantizedLinear($0, groupSize: 64, bits: 4)
+-            }
++            let (routed, sharedExpert, gate) = (quantization[0], quantization[1], quantization[2])
++            quantize(model: switchGLU, groupSize: routed.1, bits: routed.0)
++            let shared =
++                [sharedGate, sharedUp, sharedDown].map {
++                    QuantizedLinear($0, groupSize: sharedExpert.1, bits: sharedExpert.0)
++                } + [QuantizedLinear(sharedExpertGate, groupSize: gate.1, bits: gate.0)]
+             let weights = try XCTUnwrap(
+                 Qwen4ExpMoEDecodeWeights(
+                     gate: switchGLU.gateProj, up: switchGLU.upProj, down: switchGLU.downProj,
+@@ -1020,7 +1035,8 @@ final class Qwen4MoETests: XCTestCase {
+                         ))
+                 }, axis: 1)
+             XCTAssertTrue(
+-                arrayEqual(actual, expected).item(Bool.self), "\(dtype) top \(k) \(tokens)x")
++                arrayEqual(actual, expected).item(Bool.self),
++                "\(dtype) top \(k) \(tokens)x \(quantization)")
+         }
+     }
+ 

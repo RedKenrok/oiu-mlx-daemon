@@ -1,0 +1,70 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 5c0ebae..ea88035 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -2539,14 +2539,22 @@ extension Qwen4ExpModelInner {
+         return ple.pleEmbedding
+     }
+ 
++    /// Checks a checkpoint's n-gram hash constant against the values rebuilt from the config on the CPU inside `withError`, so a GPU memory error during load throws an `MLXError` instead of reporting equal constants as a mismatch.
+     private func checkNGramConstant(_ key: String, value: MLXArray) throws {
+         let table = try ngramEmbedding(forKey: key)
+         let rebuilt = table.rebuiltConstant(String(key.split(separator: ".").last!))!
+-        if !arrayEqual(rebuilt, value.asType(rebuilt.dtype)).item(Bool.self) {
++        let (expected, actual) = try withError {
++            Device.withDefaultDevice(.cpu) {
++                (
++                    rebuilt.asType(.int64).asArray(Int64.self),
++                    value.asType(.int64).asArray(Int64.self)
++                )
++            }
++        }
++        if expected != actual {
+             throw ModelFactoryError.invalidConfiguration(
+                 "qwen4_exp: \(key): the n-gram hash constants rebuilt from the config do not "
+-                    + "match the checkpoint (\(rebuilt.asArray(Int64.self)) vs "
+-                    + "\(value.asType(.int64).asArray(Int64.self))); check `seed` and the hash "
++                    + "match the checkpoint (\(expected) vs \(actual)); check `seed` and the hash "
+                     + "parameters")
+         }
+     }
+diff --git a/Tests/MLXLMTests/Qwen4ExpTests.swift b/Tests/MLXLMTests/Qwen4ExpTests.swift
+index cab83ae..9370588 100644
+--- a/Tests/MLXLMTests/Qwen4ExpTests.swift
++++ b/Tests/MLXLMTests/Qwen4ExpTests.swift
+@@ -835,4 +835,35 @@ final class Qwen4ExpTests: XCTestCase {
+             }
+         }
+     }
++
++    /// Checking an n-gram hash constant evaluates on the CPU and surfaces MLX evaluation failures as `MLXError` instead of reporting equal constants as a configuration mismatch.
++    func testNGramConstantCheckReportsMLXErrorInsteadOfFalseMismatch() throws {
++        let model = Qwen4ExpModel(try configuration())
++        let constantKey = "model.layers.0.ple.ple_embedding.layer_multipliers"
++        let validMultipliers = MLXArray(
++            try XCTUnwrap(Qwen4ExpReferenceValues.ngramConstants[constantKey]))
++        let validResult = try model.prepareCheckpoint(.init(weights: [constantKey: validMultipliers]))
++        XCTAssertNil(validResult.weights[constantKey])
++
++        let wrongMultipliers = validMultipliers + 1
++        XCTAssertThrowsError(
++            try model.prepareCheckpoint(.init(weights: [constantKey: wrongMultipliers]))
++        ) { error in
++            XCTAssertTrue(error is ModelFactoryError, "expected invalidConfiguration, got \(error)")
++        }
++
++        // A failing MLX evaluation inside the constant tensor (such as Metal OOM during load) must surface as `MLXError.caught` rather than a bogus mismatch.
++        guard Device.defaultDevice().deviceType == .gpu else {
++            return
++        }
++        try Stream.withNewDefaultStream(device: .gpu) {
++            let failingConstant =
++                (MLXArray.ones([1 << 19, 1 << 19], type: Float.self) + 1)[0, 0 ..< 3]
++            XCTAssertThrowsError(
++                try model.prepareCheckpoint(.init(weights: [constantKey: failingConstant]))
++            ) { error in
++                XCTAssertTrue(error is MLXError, "expected MLXError, got \(error)")
++            }
++        }
++    }
+ }

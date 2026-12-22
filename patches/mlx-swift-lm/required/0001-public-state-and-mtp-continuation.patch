@@ -1,0 +1,125 @@
+diff --git a/Libraries/MLXLMCommon/LanguageModel.swift b/Libraries/MLXLMCommon/LanguageModel.swift
+index e1aabac..be0b7f9 100644
+--- a/Libraries/MLXLMCommon/LanguageModel.swift
++++ b/Libraries/MLXLMCommon/LanguageModel.swift
+@@ -321,11 +321,11 @@ public struct LMOutput {
+             self.contents = [:]
+         }
+ 
+-        init(serializedArrays: [String: MLXArray]) {
++        public init(serializedArrays: [String: MLXArray]) {
+             self.contents = serializedArrays.mapValues { $0 as Any }
+         }
+ 
+-        func serializedArrays() throws -> [String: MLXArray] {
++        public func serializedArrays() throws -> [String: MLXArray] {
+             var arrays: [String: MLXArray] = [:]
+             for (key, value) in contents {
+                 guard let array = value as? MLXArray else {
+@@ -347,9 +347,7 @@ public struct LMOutput {
+         }
+ 
+         /// Whether this state currently carries any model-owned values.
+-        /// Package code uses this to avoid persisting a non-nil shell after
+-        /// transient iterator exchange keys have been removed.
+-        package var isEmpty: Bool { contents.isEmpty }
++        public var isEmpty: Bool { contents.isEmpty }
+ 
+         enum SerializationError: LocalizedError {
+             case unsupportedValue(key: String, type: String)
+diff --git a/Libraries/MLXLMCommon/MTPDrafterModel.swift b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+index 6219ed5..36f5ea3 100644
+--- a/Libraries/MLXLMCommon/MTPDrafterModel.swift
++++ b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+@@ -354,12 +354,12 @@ package func finalizeShiftedMTPDrafterState(
+ ///
+ /// `targetProcessedTokenCount` is only an alignment witness. The authoritative
+ /// position remains `KVCacheStorage.processedTokenCount`.
+-package struct MTPDrafterContinuation {
+-    package var state: MTPDrafterState
+-    package let targetBoundaryHidden: MLXArray
+-    package let targetProcessedTokenCount: Int
++public struct MTPDrafterContinuation {
++    public var state: MTPDrafterState
++    public let targetBoundaryHidden: MLXArray
++    public let targetProcessedTokenCount: Int
+ 
+-    package init(
++    public init(
+         state: consuming MTPDrafterState,
+         targetBoundaryHidden: MLXArray,
+         targetProcessedTokenCount: Int
+diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+index 5f8bd58..32c98e3 100644
+--- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
++++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
+@@ -198,6 +198,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+     public private(set) var acceptedCount: Int = 0
+     public private(set) var proposedCount: Int = 0
+ 
++    /// Receives the drafter state at the end of the generation, or nil when there is none to keep.
++    private var continuationHandler: ((MTPDrafterContinuation?) -> Void)?
++
+     // Reason recorded the first time sticky-passthrough engaged, or nil if
+     // the iterator stayed speculative for the full stream. Surfaced through
+     // ``MTPStatsCollecting`` so `generateLoopTask` can include it on the
+@@ -229,6 +232,42 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+             components: components)
+     }
+ 
++    /// Continue a warm main cache with the drafter state that matches it.
++    ///
++    /// - Parameters:
++    ///   - mainCache: the target cache, which may already hold a prompt prefix.
++    ///   - mtpContinuation: the drafter state at the end of `mainCache`, from an earlier
++    ///     generation's `onFinish`. Without it, a warm cache continues without speculation.
++    ///   - onFinish: receives the drafter state at the end of this generation, or nil when the
++    ///     generation cannot provide one. Store it with the target cache to continue later.
++    public init(
++        input: LMInput,
++        mainModel: any LanguageModel,
++        drafter: any MTPDrafterModel,
++        mainCache: [KVCache],
++        mainState: LMOutput.State? = nil,
++        mtpContinuation: MTPDrafterContinuation?,
++        parameters: GenerateParameters,
++        blockSize: Int,
++        blockSizing: MTPBlockSizing = .fixed,
++        components: GenerationComponents = .init(),
++        onFinish: @escaping (MTPDrafterContinuation?) -> Void
++    ) throws {
++        try drafter.validateCompatibility(with: mainModel)
++        try self.init(
++            input: input,
++            mainModel: mainModel,
++            drafter: drafter,
++            mainCacheStorage: KVCacheStorage(mainCache, plan: try parameters.kvCachePlan()),
++            mainState: mainState,
++            mtpContinuation: mtpContinuation,
++            parameters: parameters,
++            blockSize: blockSize,
++            blockSizing: blockSizing,
++            components: components)
++        continuationHandler = onFinish
++    }
++
+     package init(
+         input: LMInput,
+         mainModel: any LanguageModel,
+@@ -1193,6 +1232,7 @@ extension MTPSpeculativeTokenIterator: GenerationFinalizingTokenIterator {
+ 
+     private mutating func finalizeDrafterContinuation(discardedTargetTokens: Int) {
+         finalizedContinuation = nil
++        defer { continuationHandler?(finalizedContinuation) }
+         guard !passthrough else { return }
+         guard let resumableDrafter = drafter as? any ResumableMTPDrafterModel else { return }
+         guard mainCacheStorage.processedTokenCount > 0 else { return }
+@@ -1273,7 +1313,7 @@ extension MTPDrafterState {
+ 
+ /// Remove MTP's transient target↔drafter exchange values while retaining
+ /// model-owned continuation state such as Qwen VLM M-RoPE anchors.
+-private func persistentTargetState(from state: LMOutput.State?) -> LMOutput.State? {
++public func persistentTargetState(from state: LMOutput.State?) -> LMOutput.State? {
+     guard var state else { return nil }
+     state[mtpEmitFlagKey] = nil
+     state[mtpCacheCheckpointIndexKey] = nil

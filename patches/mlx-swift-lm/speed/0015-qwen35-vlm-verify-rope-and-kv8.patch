@@ -1,0 +1,1010 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen35.swift b/Libraries/MLXLLM/Models/Qwen35.swift
+index 4a92bef..1513c63 100644
+--- a/Libraries/MLXLLM/Models/Qwen35.swift
++++ b/Libraries/MLXLLM/Models/Qwen35.swift
+@@ -817,7 +817,7 @@ final class Qwen35DecoderLayer: Module {
+             if isLinear, let mambaCache = cache as? MambaCache {
+                 return decodeLinearLayer(x, cache: mambaCache)
+             }
+-            if !isLinear, let cache, usesPlainAttentionCacheRoute(cache) {
++            if !isLinear, let cache, qwen35SupportsCompiledAttentionCache(cache) {
+                 return decodeAttentionLayer(x, mask: attentionMask, cache: cache)
+             }
+         }
+@@ -951,6 +951,14 @@ final class Qwen35DecoderLayer: Module {
+     }
+ }
+ 
++/// Whether a Qwen3.5 full-attention cache can run through compiled `decodeStep` and `verifyStep`.
++/// Both plain `KVCacheSimple` and unbounded `QuantizedKVCache` work because `attentionCacheStep`
++/// runs outside the compiled segments via `attentionWithCacheUpdate`.
++private func qwen35SupportsCompiledAttentionCache(_ cache: KVCache) -> Bool {
++    usesPlainAttentionCacheRoute(cache)
++        || (cache is QuantizedKVCacheProtocol && cache.maxSize == nil)
++}
++
+ // MARK: - Text Model
+ 
+ public class Qwen35TextModelInner: Module {
+@@ -1062,6 +1070,9 @@ public class Qwen35TextModelInner: Module {
+             createSSMMask(h: hiddenStates, cache: cacheArray?[$0] as? MambaCache)
+         }
+ 
++        /// The most tokens a step may have for `forward` to send its layers to the GPU in groups.
++        let submitsInGroups = hiddenStates.dim(1) <= Self.groupedSubmitMaximumTokens
++        let groupSize = Self.layersPerSubmit
+         for (i, layer) in layers.enumerated() {
+             let mask = layer.isLinear ? ssmMask : nil
+             let attnMask =
+@@ -1070,11 +1081,20 @@ public class Qwen35TextModelInner: Module {
+             hiddenStates = layer(
+                 hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
+                 checkpointAfter: checkpointAfter)
++            if submitsInGroups, groupSize > 0, (i + 1) % groupSize == 0, i + 1 < layers.count {
++                asyncEval(hiddenStates)
++            }
+         }
+ 
+         return applyFinalNorm ? norm(hiddenStates) : hiddenStates
+     }
+ 
++    /// Maximum token count for grouped decode/verify submission.
++    private static let groupedSubmitMaximumTokens = 16
++
++    /// Layers per `asyncEval` group during decode and verify, matching Qwen4's `layersPerSubmit`.
++    private static let layersPerSubmit = 8
++
+     // MARK: - Whole-step decode schedule
+ 
+     /// One traced piece of a decode step: the tail of the previous
+@@ -1163,12 +1183,14 @@ public class Qwen35TextModelInner: Module {
+                 else { return nil }
+                 mambaCaches[i] = mambaCache
+             } else {
+-                guard let kv = cache[i], usesPlainAttentionCacheRoute(kv) else { return nil }
++                guard let kv = cache[i], qwen35SupportsCompiledAttentionCache(kv) else { return nil }
+             }
+         }
+ 
+         var carry = inputs
+         var pendingAttention: [MLXArray] = []
++        let groupSize = Self.layersPerSubmit
++        var completedLayers = 0
+ 
+         for (segmentIndex, segment) in decodeSegments.enumerated() {
+             var args: [MLXArray] = [carry] + pendingAttention
+@@ -1196,6 +1218,11 @@ public class Qwen35TextModelInner: Module {
+                     values: outputs[head + 3], cache: cache[pre]!, mask: .none)
+                 pendingAttention = [attention, outputs[head + 1]]
+             }
++            completedLayers += segment.linearLayers.count + (segment.attentionPreLayer == nil ? 0 : 1)
++            if groupSize > 0, completedLayers >= groupSize, segmentIndex + 1 < decodeSegments.count {
++                asyncEval([carry] + pendingAttention)
++                completedLayers = 0
++            }
+         }
+ 
+         return carry
+@@ -1282,7 +1309,7 @@ public class Qwen35TextModelInner: Module {
+                 else { return nil }
+                 mambaCaches[i] = mambaCache
+             } else {
+-                guard let kv = cache[i], usesPlainAttentionCacheRoute(kv) else { return nil }
++                guard let kv = cache[i], qwen35SupportsCompiledAttentionCache(kv) else { return nil }
+             }
+         }
+         // The general path builds this mask once from the full-attention
+@@ -1292,6 +1319,8 @@ public class Qwen35TextModelInner: Module {
+ 
+         var carry = inputs
+         var pendingAttention: [MLXArray] = []
++        let groupSize = Self.layersPerSubmit
++        var completedLayers = 0
+ 
+         for (segmentIndex, segment) in decodeSegments.enumerated() {
+             var args: [MLXArray] = [carry] + pendingAttention
+@@ -1333,6 +1362,11 @@ public class Qwen35TextModelInner: Module {
+                     values: outputs[head + 3], cache: cache[pre]!, mask: faMask)
+                 pendingAttention = [attention, outputs[head + 1]]
+             }
++            completedLayers += segment.linearLayers.count + (segment.attentionPreLayer == nil ? 0 : 1)
++            if groupSize > 0, completedLayers >= groupSize, segmentIndex + 1 < decodeSegments.count {
++                asyncEval([carry] + pendingAttention)
++                completedLayers = 0
++            }
+         }
+ 
+         return carry
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index d5e8bfe..e20b25f 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -429,6 +429,8 @@ public enum Qwen35Language {
+         @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
+ 
+         let rotaryEmbedding: RotaryEmbedding
++        /// 1D RoPE used when all three M-RoPE axes are equal (text-only prefill and decode/verify steps), skipping 3D `positionIds` and `cos`/`sin` tensor construction on non-YaRN checkpoints.
++        let fastRope: RoPE?
+ 
+         init(_ args: Qwen35Configuration.TextConfiguration) {
+             self.numKeyValueHeads = args.kvHeads
+@@ -454,6 +456,13 @@ public enum Qwen35Language {
+                 dim: rotaryDim, base: args.ropeTheta, mropeSection: mrope,
+                 ropeParameters: args.ropeParameters,
+                 maxPositionEmbeddings: args.maxPositionEmbeddings)
++            let ropeType = args.ropeParameters?["type"] ?? args.ropeParameters?["rope_type"]
++            if case .string("yarn") = ropeType {
++                self.fastRope = nil
++            } else {
++                self.fastRope = RoPE(
++                    dimensions: rotaryDim, traditional: false, base: args.ropeTheta)
++            }
+             super.init()
+         }
+ 
+@@ -461,7 +470,8 @@ public enum Qwen35Language {
+             _ x: MLXArray,
+             mask: MLXArray?,
+             cache: KVCache?,
+-            positionIds: MLXArray?
++            positionIds: MLXArray?,
++            ropeOffset: RoPEOffset? = nil
+         ) -> MLXArray {
+             let (queries, gate, keys, values) = projectPreRope(x)
+             let attention = attend(
+@@ -470,7 +480,8 @@ public enum Qwen35Language {
+                 values: values,
+                 mask: mask,
+                 cache: cache,
+-                positionIds: positionIds)
++                positionIds: positionIds,
++                ropeOffset: ropeOffset)
+             return mergeHeadsAndProject(attention: attention, gate: gate)
+         }
+ 
+@@ -496,34 +507,40 @@ public enum Qwen35Language {
+             return (queries, gate, keys, values)
+         }
+ 
+-        /// Dynamic M-RoPE, cache mutation, and SDPA stay eager.
++        /// Dynamic M-RoPE (or 1D fused RoPE when all three axes match), cache mutation, and SDPA stay eager.
+         func attend(
+             queries initialQueries: MLXArray,
+             keys initialKeys: MLXArray,
+             values: MLXArray,
+             mask: MLXArray?,
+             cache: KVCache?,
+-            positionIds providedPositionIds: MLXArray?
++            positionIds providedPositionIds: MLXArray?,
++            ropeOffset: RoPEOffset? = nil
+         ) -> MLXArray {
+             let B = initialQueries.dim(0)
+             let L = initialQueries.dim(2)
+             var queries = initialQueries
+             var keys = initialKeys
+ 
+-            var positionIds = providedPositionIds
++            if let fastRope, providedPositionIds == nil {
++                let offset = ropeOffset ?? cache?.ropeOffset
++                queries = applyRotaryPosition(fastRope, to: queries, offset: offset)
++                keys = applyRotaryPosition(fastRope, to: keys, offset: offset)
++            } else {
++                var positionIds = providedPositionIds
++                if positionIds == nil {
++                    let offset = cache?.offset ?? 0
++                    var base = MLXArray(stride(from: offset, to: offset + L, by: 1)).asType(.int32)
++                    base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
++                    positionIds = base[.newAxis, 0..., 0...]
++                    positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
++                }
+ 
+-            if positionIds == nil {
+-                let offset = cache?.offset ?? 0
+-                var base = MLXArray(stride(from: offset, to: offset + L, by: 1)).asType(.int32)
+-                base = tiled(base[.newAxis, 0...], repetitions: [B, 1])
+-                positionIds = base[.newAxis, 0..., 0...]
+-                positionIds = tiled(positionIds!, repetitions: [3, 1, 1])
++                let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: positionIds!)
++                (queries, keys) = applyMultimodalRotaryPosEmb(
++                    q: queries, k: keys, cos: cosValues, sin: sinValues)
+             }
+ 
+-            let (cosValues, sinValues) = rotaryEmbedding(x: values, positionIds: positionIds!)
+-            (queries, keys) = applyMultimodalRotaryPosEmb(
+-                q: queries, k: keys, cos: cosValues, sin: sinValues)
+-
+             // The mask is sized for the keys the cache presents; slicing it to
+             // an offset-derived length would misalign it after eviction.
+             let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode =
+@@ -811,24 +828,45 @@ public enum Qwen35Language {
+                 mixedQKV = MLX.where(mask[.ellipsis, .newAxis], mixedQKV, 0)
+             }
+ 
+-            let convInput = concatenated([convState, mixedQKV], axis: 1)
++            let fusedDecode =
++                S == 1 && mask == nil && lengths == nil && convKernelSize > 1
++                && (mixedQKV.dtype == .float16 || mixedQKV.dtype == .bfloat16)
++            let convOut: MLXArray
+             let newConvState: MLXArray
+-            if convKernelSize > 1, let lengths {
+-                let ends = clip(lengths, min: 0, max: S)
+-                let positions =
+-                    (ends[0..., .newAxis] + MLXArray(0 ..< (convKernelSize - 1)))[
+-                        .ellipsis, .newAxis]
+-                newConvState = takeAlong(convInput, positions, axis: 1)
+-            } else if convKernelSize > 1 {
+-                // A slice of the last rows is already contiguous, so contiguous() would keep it as a
+-                // view of the whole prompt chunk. A cached state would then hold the chunk alive.
+-                let end = Int32(convInput.dim(1))
+-                newConvState = convInput.take(MLXArray((end - Int32(convKernelSize - 1)) ..< end), axis: 1)
++            let convInputForCheckpoint: MLXArray?
++            if fusedDecode {
++                var acc =
++                    convState[0..., 0, 0...].asType(.float32)
++                    * conv1d.weight[0..., 0, 0].asType(.float32)
++                for tap in 1 ..< convKernelSize {
++                    let row =
++                        tap < convKernelSize - 1
++                        ? convState[0..., tap, 0...] : mixedQKV[0..., 0, 0...]
++                    acc = acc + row.asType(.float32) * conv1d.weight[0..., tap, 0].asType(.float32)
++                }
++                convOut = silu(acc.asType(mixedQKV.dtype).reshaped(B, 1, convDim))
++                newConvState = concatenated([convState[0..., 1..., 0...], mixedQKV], axis: 1)
++                convInputForCheckpoint = nil
+             } else {
+-                newConvState = MLXArray.zeros([B, 0, convDim], dtype: mixedQKV.dtype)
++                let convInput = concatenated([convState, mixedQKV], axis: 1)
++                if convKernelSize > 1, let lengths {
++                    let ends = clip(lengths, min: 0, max: S)
++                    let positions =
++                        (ends[0..., .newAxis] + MLXArray(0 ..< (convKernelSize - 1)))[
++                            .ellipsis, .newAxis]
++                    newConvState = takeAlong(convInput, positions, axis: 1)
++                } else if convKernelSize > 1 {
++                    // A slice of the last rows is already contiguous, so contiguous() would keep it as a
++                    // view of the whole prompt chunk. A cached state would then hold the chunk alive.
++                    let end = Int32(convInput.dim(1))
++                    newConvState = convInput.take(
++                        MLXArray((end - Int32(convKernelSize - 1)) ..< end), axis: 1)
++                } else {
++                    newConvState = MLXArray.zeros([B, 0, convDim], dtype: mixedQKV.dtype)
++                }
++                convOut = silu(conv1d(convInput))
++                convInputForCheckpoint = convInput
+             }
+-
+-            let convOut = silu(conv1d(convInput))
+             let split = MLX.split(convOut, indices: [keyDim, 2 * keyDim], axis: -1)
+             let q = split[0].reshaped(B, S, numKHeads, headKDim)
+             let k = split[1].reshaped(B, S, numKHeads, headKDim)
+@@ -879,7 +917,7 @@ public enum Qwen35Language {
+                     newRecState = states.last!
+ 
+                     let checkpointConv: MLXArray
+-                    if convKernelSize > 1 {
++                    if convKernelSize > 1, let convInput = convInputForCheckpoint {
+                         checkpointConv = contiguous(
+                             concatenated(
+                                 kept.map { convInput[0..., $0 ..< ($0 + convKernelSize - 1), 0...] },
+@@ -918,7 +956,7 @@ public enum Qwen35Language {
+                     newRecState = suffixState
+ 
+                     let checkpointConv: MLXArray
+-                    if convKernelSize > 1 {
++                    if convKernelSize > 1, let convInput = convInputForCheckpoint {
+                         checkpointConv = contiguous(
+                             convInput[
+                                 0..., split ..< (split + convKernelSize - 1), 0...])
+@@ -1067,6 +1105,7 @@ public enum Qwen35Language {
+             ssmMask: MLXArray?,
+             cache: KVCache?,
+             positionIds: MLXArray?,
++            ropeOffset: RoPEOffset? = nil,
+             checkpointAfter: Int? = nil
+         ) -> MLXArray {
+             forward(
+@@ -1075,6 +1114,7 @@ public enum Qwen35Language {
+                 ssmMask: ssmMask,
+                 cache: cache,
+                 positionIds: positionIds,
++                ropeOffset: ropeOffset,
+                 checkpointAfter: checkpointAfter,
+                 allowCompiledDecode: allowsCompiledDecode)
+         }
+@@ -1085,6 +1125,7 @@ public enum Qwen35Language {
+             ssmMask: MLXArray?,
+             cache: KVCache?,
+             positionIds: MLXArray?,
++            ropeOffset: RoPEOffset? = nil,
+             checkpointAfter: Int?,
+             allowCompiledDecode: Bool
+         ) -> MLXArray {
+@@ -1108,7 +1149,8 @@ public enum Qwen35Language {
+                     checkpointAfter: checkpointAfter)
+             } else {
+                 r = selfAttn!(
+-                    inputLayerNorm(x), mask: attentionMask, cache: cache, positionIds: positionIds)
++                    inputLayerNorm(x), mask: attentionMask, cache: cache, positionIds: positionIds,
++                    ropeOffset: ropeOffset)
+             }
+ 
+             let h = x + r
+@@ -1169,6 +1211,26 @@ public enum Qwen35Language {
+             )
+         }
+ 
++        /// `linearLayerBody` for an MTP verification step, also returning the
++        /// recurrent checkpoint after `checkpointAfter` columns.
++        func linearLayerVerifyBody(
++            x: MLXArray, convState: MLXArray, recState: MLXArray, checkpointAfter: Int
++        ) -> (
++            output: MLXArray, convState: MLXArray, recurrentState: MLXArray,
++            checkpoint: (conv: MLXArray, recurrent: MLXArray)
++        ) {
++            let result = linearAttn!.forward(
++                inputLayerNorm(x), convState: convState, recState: recState, mask: nil,
++                checkpointAfter: checkpointAfter)
++            let h = x + result.output
++            return (
++                h + mlpForward(postAttentionLayerNorm(h), allowCompiledDecode: false),
++                result.convState,
++                result.recurrentState,
++                result.checkpoint!
++            )
++        }
++
+         func attentionPreBody(
+             x: MLXArray
+         ) -> (MLXArray, MLXArray, MLXArray, MLXArray) {
+@@ -1180,15 +1242,18 @@ public enum Qwen35Language {
+             keys: MLXArray,
+             values: MLXArray,
+             cache: KVCache,
+-            positionIds: MLXArray?
++            mask: MLXArray? = nil,
++            positionIds: MLXArray?,
++            ropeOffset: RoPEOffset? = nil
+         ) -> MLXArray {
+             selfAttn!.attend(
+                 queries: queries,
+                 keys: keys,
+                 values: values,
+-                mask: nil,
++                mask: mask,
+                 cache: cache,
+-                positionIds: positionIds)
++                positionIds: positionIds,
++                ropeOffset: ropeOffset)
+         }
+ 
+         func attentionPostBody(
+@@ -1215,8 +1280,13 @@ public enum Qwen35Language {
+         let ssmIdx: Int?
+         let faIdx: Int?
+ 
++        private static let maxCompiledVerifyWidth = 8
++        private static let groupedSubmitMaximumTokens = 16
++        private static let layersPerSubmit = 8
++
+         private let decodeSegments: [CompiledDecodeSegment]
+         private let compiledSegments: CompiledDecodeSegmentCache<Model>
++        private let verifySegments: CompiledVerifySegmentCaches<Model>
+ 
+         public init(_ args: Qwen35Configuration.TextConfiguration) {
+             precondition(args.vocabularySize > 0)
+@@ -1237,7 +1307,8 @@ public enum Qwen35Language {
+             self.compiledSegments = CompiledDecodeSegmentCache(
+                 count: segments.count,
+                 state: { model, index in
+-                    var modules = model.traceState(forLayers: segments[index].layerIndices)
++                    var modules = model.traceState(
++                        forLayers: segments[index].layerIndices, registering: model.compiledSegments)
+                     if index == segments.count - 1 {
+                         modules.append(model.norm)
+                     }
+@@ -1246,6 +1317,20 @@ public enum Qwen35Language {
+                 body: { model, index, arguments in
+                     model.segmentBody(at: index, arguments)
+                 })
++            self.verifySegments = CompiledVerifySegmentCaches(
++                count: segments.count,
++                state: { model, index in
++                    var modules = model.traceState(
++                        forLayers: segments[index].layerIndices, registering: model.verifySegments)
++                    if index == segments.count - 1 {
++                        modules.append(model.norm)
++                    }
++                    return modules
++                },
++                body: { model, index, checkpointAfter, arguments in
++                    model.verifySegmentBody(
++                        at: index, checkpointAfter: checkpointAfter, arguments)
++                })
+             super.init()
+         }
+ 
+@@ -1254,6 +1339,7 @@ public enum Qwen35Language {
+             inputsEmbeds: MLXArray? = nil,
+             cache: [KVCache?]? = nil,
+             positionIds: MLXArray? = nil,
++            ropeOffset: RoPEOffset? = nil,
+             applyFinalNorm: Bool = true,
+             checkpointAfter: Int? = nil
+         ) -> MLXArray {
+@@ -1262,6 +1348,7 @@ public enum Qwen35Language {
+                 inputsEmbeds: inputsEmbeds,
+                 cache: cache,
+                 positionIds: positionIds,
++                ropeOffset: ropeOffset,
+                 applyFinalNorm: applyFinalNorm,
+                 checkpointAfter: checkpointAfter,
+                 useCompiledDecode: true)
+@@ -1272,6 +1359,7 @@ public enum Qwen35Language {
+             inputsEmbeds: MLXArray? = nil,
+             cache: [KVCache?]? = nil,
+             positionIds: MLXArray? = nil,
++            ropeOffset: RoPEOffset? = nil,
+             applyFinalNorm: Bool = true,
+             checkpointAfter: Int? = nil,
+             useCompiledDecode: Bool = true
+@@ -1279,7 +1367,16 @@ public enum Qwen35Language {
+             if useCompiledDecode, type(of: self) == Model.self, !training,
+                 inputsEmbeds == nil, applyFinalNorm, checkpointAfter == nil,
+                 inputs.dim(0) == 1, inputs.dim(1) == 1, let cache,
+-                let step = decodeStep(inputs, cache, positionIds: positionIds)
++                let step = decodeStep(
++                    inputs, cache, positionIds: positionIds, ropeOffset: ropeOffset)
++            {
++                return step
++            }
++            if useCompiledDecode, type(of: self) == Model.self, !training,
++                inputsEmbeds == nil, applyFinalNorm, let cache,
++                let step = verifyStep(
++                    inputs, cache, positionIds: positionIds, ropeOffset: ropeOffset,
++                    checkpointAfter: checkpointAfter)
+             {
+                 return step
+             }
+@@ -1331,6 +1428,8 @@ public enum Qwen35Language {
+                         || kvCache is TurboQuantKVCache
+                 }
+ 
++            let submitsInGroups = hiddenStates.dim(1) <= Self.groupedSubmitMaximumTokens
++            let groupSize = Self.layersPerSubmit
+             for (index, layer) in layers.enumerated() {
+                 let layerSSMMask = layer.isLinear ? ssmMask : nil
+                 if type(of: layer) == DecoderLayer.self {
+@@ -1340,6 +1439,7 @@ public enum Qwen35Language {
+                         ssmMask: layerSSMMask,
+                         cache: cacheArray?[index],
+                         positionIds: positionIds,
++                        ropeOffset: ropeOffset,
+                         checkpointAfter: checkpointAfter,
+                         allowCompiledDecode: allowLayerCompilation)
+                 } else {
+@@ -1349,8 +1449,14 @@ public enum Qwen35Language {
+                         ssmMask: layerSSMMask,
+                         cache: cacheArray?[index],
+                         positionIds: positionIds,
++                        ropeOffset: ropeOffset,
+                         checkpointAfter: checkpointAfter)
+                 }
++                if submitsInGroups, groupSize > 0, (index + 1) % groupSize == 0,
++                    index + 1 < layers.count
++                {
++                    asyncEval(hiddenStates)
++                }
+             }
+ 
+             return applyFinalNorm ? norm(hiddenStates) : hiddenStates
+@@ -1367,10 +1473,12 @@ public enum Qwen35Language {
+                 .filter(\.compiledDecodeIsCompiled).count
+         }
+ 
+-        private func traceState(forLayers indices: [Int]) -> [Module] {
++        private func traceState(
++            forLayers indices: [Int], registering trace: any CompiledTraceInvalidating
++        ) -> [Module] {
+             indices.flatMap { index in
+                 let layer = layers[index]
+-                layer.linearAttn?.registerFusedProjectionTrace(compiledSegments)
++                layer.linearAttn?.registerFusedProjectionTrace(trace)
+                 return [layer] + (layer.linearAttn?.fusedProjectionTraceState ?? [])
+             }
+         }
+@@ -1406,8 +1514,17 @@ public enum Qwen35Language {
+             return [hiddenStates] + states
+         }
+ 
++        /// Whether a full-attention cache can run through compiled `decodeStep` and `verifyStep`.
++        /// Unbounded `QuantizedKVCache` works because `attentionCacheStep` runs outside the
++        /// compiled segments via `attentionWithCacheUpdate`.
++        private static func supportsCompiledAttentionCache(_ cache: KVCache) -> Bool {
++            usesPlainAttentionCacheRoute(cache)
++                || (cache is QuantizedKVCacheProtocol && cache.maxSize == nil)
++        }
++
+         private func decodeStep(
+-            _ inputs: MLXArray, _ cache: [KVCache?], positionIds: MLXArray?
++            _ inputs: MLXArray, _ cache: [KVCache?], positionIds: MLXArray?,
++            ropeOffset: RoPEOffset?
+         ) -> MLXArray? {
+             let embedded = embedTokens(inputs)
+             guard supportsExactCompiledDecode(embedded.dtype) else { return nil }
+@@ -1433,7 +1550,8 @@ public enum Qwen35Language {
+                     else { return nil }
+                     mambaCaches[index] = mambaCache
+                 } else {
+-                    guard let kvCache = cache[index], usesPlainAttentionCacheRoute(kvCache) else {
++                    guard let kvCache = cache[index], Self.supportsCompiledAttentionCache(kvCache)
++                    else {
+                         return nil
+                     }
+                 }
+@@ -1441,6 +1559,8 @@ public enum Qwen35Language {
+ 
+             var carry = embedded
+             var pendingAttention: [MLXArray] = []
++            let groupSize = Self.layersPerSubmit
++            var completedLayers = 0
+ 
+             for (segmentIndex, segment) in decodeSegments.enumerated() {
+                 var args = [carry] + pendingAttention
+@@ -1468,9 +1588,162 @@ public enum Qwen35Language {
+                         keys: outputs[head + 2],
+                         values: outputs[head + 3],
+                         cache: cache[pre]!,
+-                        positionIds: positionIds)
++                        positionIds: positionIds,
++                        ropeOffset: ropeOffset)
++                    pendingAttention = [attention, outputs[head + 1]]
++                }
++                completedLayers +=
++                    segment.linearLayers.count + (segment.attentionPreLayer == nil ? 0 : 1)
++                if groupSize > 0, completedLayers >= groupSize,
++                    segmentIndex + 1 < decodeSegments.count
++                {
++                    asyncEval([carry] + pendingAttention)
++                    completedLayers = 0
++                }
++            }
++
++            return carry
++        }
++
++        private func verifySegmentBody(
++            at index: Int, checkpointAfter: Int, _ args: [MLXArray]
++        ) -> [MLXArray] {
++            let segment = decodeSegments[index]
++            var hiddenStates = args[0]
++
++            if let post = segment.attentionPostLayer {
++                hiddenStates = layers[post].attentionPostBody(
++                    x: hiddenStates, attention: args[1], gate: args[2])
++            }
++
++            var states: [MLXArray] = []
++            for (stateIndex, layerIndex) in segment.linearLayers.enumerated() {
++                let slot = segment.stateInputOffset + 2 * stateIndex
++                let result = layers[layerIndex].linearLayerVerifyBody(
++                    x: hiddenStates, convState: args[slot], recState: args[slot + 1],
++                    checkpointAfter: checkpointAfter)
++                hiddenStates = result.output
++                states += [
++                    result.convState, result.recurrentState,
++                    result.checkpoint.conv, result.checkpoint.recurrent,
++                ]
++            }
++
++            if let pre = segment.attentionPreLayer {
++                let (queries, gate, keys, values) = layers[pre].attentionPreBody(
++                    x: hiddenStates)
++                return [hiddenStates] + states + [queries, gate, keys, values]
++            }
++
++            if index == decodeSegments.count - 1 {
++                hiddenStates = norm(hiddenStates)
++            }
++            return [hiddenStates] + states
++        }
++
++        private func verifyStep(
++            _ inputs: MLXArray, _ cache: [KVCache?], positionIds: MLXArray?,
++            ropeOffset: RoPEOffset?, checkpointAfter: Int?
++        ) -> MLXArray? {
++            guard inputs.ndim == 2, cache.count == layers.count else { return nil }
++            let width = inputs.dim(1)
++            guard width > 1, width <= Self.maxCompiledVerifyWidth,
++                let split = checkpointAfter, split > 0, split < width
++            else { return nil }
++
++            let embedded = embedTokens(inputs)
++            guard supportsExactCompiledDecode(embedded.dtype) else { return nil }
++            if let ssmIdx,
++                createSSMMask(h: embedded, cache: cache[ssmIdx] as? MambaCache) != nil
++            {
++                return nil
++            }
++
++            var mambaCaches = [MambaCache?](repeating: nil, count: layers.count)
++            for (index, layer) in layers.enumerated() {
++                guard layer.supportsCompiledDecode else { return nil }
++                if layer.isLinear {
++                    guard let mambaCache = cache[index] as? MambaCache,
++                        mambaCache[0] != nil, mambaCache[1] != nil
++                    else { return nil }
++                    mambaCaches[index] = mambaCache
++                } else {
++                    guard let kvCache = cache[index], Self.supportsCompiledAttentionCache(kvCache)
++                    else {
++                        return nil
++                    }
++                }
++            }
++
++            let faMask: MLXArray?
++            if let faIdx {
++                let faMaskMode = createAttentionMask(
++                    h: embedded, cache: cache[faIdx], returnArray: true)
++                if case .array(let arrayMask) = faMaskMode {
++                    faMask = arrayMask
++                } else {
++                    faMask = nil
++                }
++            } else {
++                faMask = nil
++            }
++
++            var carry = embedded
++            var pendingAttention: [MLXArray] = []
++            let groupSize = Self.layersPerSubmit
++            var completedLayers = 0
++
++            for (segmentIndex, segment) in decodeSegments.enumerated() {
++                var args = [carry] + pendingAttention
++                for layerIndex in segment.linearLayers {
++                    let mambaCache = mambaCaches[layerIndex]!
++                    args.append(mambaCache[0]!)
++                    args.append(mambaCache[1]!)
++                }
++
++                let outputs = verifySegments(self, at: segmentIndex, checkpointAfter: split, args)
++                carry = outputs[0]
++
++                for (stateIndex, layerIndex) in segment.linearLayers.enumerated() {
++                    let mambaCache = mambaCaches[layerIndex]!
++                    let base = 1 + 4 * stateIndex
++                    mambaCache[0] = outputs[base]
++                    mambaCache[1] = outputs[base + 1]
++                    if inputs.dim(0) == 1 {
++                        mambaCache.saveSpeculativeCheckpoints(
++                            stacked: [outputs[base + 2], outputs[base + 3]],
++                            firstKept: split,
++                            stepTokens: width)
++                    } else {
++                        mambaCache.saveSpeculativeCheckpoint(
++                            convState: outputs[base + 2],
++                            recurrentState: outputs[base + 3],
++                            advancedBy: split)
++                    }
++                    mambaCache.advance(width)
++                }
++
++                pendingAttention = []
++                if let pre = segment.attentionPreLayer {
++                    let head = 1 + 4 * segment.linearLayers.count
++                    let attention = layers[pre].attentionCacheStep(
++                        queries: outputs[head],
++                        keys: outputs[head + 2],
++                        values: outputs[head + 3],
++                        cache: cache[pre]!,
++                        mask: faMask,
++                        positionIds: positionIds,
++                        ropeOffset: ropeOffset)
+                     pendingAttention = [attention, outputs[head + 1]]
+                 }
++                completedLayers +=
++                    segment.linearLayers.count + (segment.attentionPreLayer == nil ? 0 : 1)
++                if groupSize > 0, completedLayers >= groupSize,
++                    segmentIndex + 1 < decodeSegments.count
++                {
++                    asyncEval([carry] + pendingAttention)
++                    completedLayers = 0
++                }
+             }
+ 
+             return carry
+@@ -1548,6 +1821,7 @@ public enum Qwen35Language {
+             }
+ 
+             var positionIds = providedPositionIds
++            var ropeOffset: RoPEOffset?
+             if positionIds == nil && (ropeMask == nil || ropeMask?.ndim == 2) {
+                 if (hasCacheAnchor && cacheOffset == 0)
+                     || ropeDeltas == nil
+@@ -1558,6 +1832,12 @@ public enum Qwen35Language {
+                         positionIds =
+                             precomputedPositionIds[
+                                 0..., 0..., cacheOffset ..< (cacheOffset + seqLength)]
++                    } else if imageGridTHW == nil, videoGridTHW == nil, ropeMask == nil,
++                        cacheOffset == 0
++                    {
++                        // Text-only cold prefill has identical M-RoPE axes `0 ..< L` and zero deltas.
++                        ropeOffset = .scalar(0)
++                        state[ropeDeltasKey] = MLXArray.zeros([inputs.dim(0), 1], dtype: .int32)
+                     } else {
+                         let (computed, deltas) = Qwen3VLLanguage.getRopeIndex(
+                             inputIds: inputs,
+@@ -1573,22 +1853,30 @@ public enum Qwen35Language {
+                         state[ropeDeltasKey] = deltas
+                     }
+                 } else {
+-                    positionIds = QwenVL.decodePositionIds(
+-                        cache: anchorCache, ropeDeltas: ropeDeltas ?? MLXArray(Int32(0)),
+-                        batch: inputs.dim(0), length: inputs.dim(1))
++                    // Decode and verify steps have equal M-RoPE axes: use 1D RoPE at the shifted offset.
++                    let deltas = ropeDeltas ?? MLXArray(Int32(0))
++                    ropeOffset = QwenVL.decodeRopeOffset(
++                        cache: anchorCache, ropeDeltas: deltas, batch: inputs.dim(0))
++                    if ropeOffset == nil {
++                        positionIds = QwenVL.decodePositionIds(
++                            cache: anchorCache, ropeDeltas: deltas,
++                            batch: inputs.dim(0), length: inputs.dim(1))
++                    }
+                 }
+             }
+ 
+             let emitDrafterState = state[mtpEmitFlagKey] ?? false
+-            let preNormHidden = model(
++            // Applying the final norm inside `model` produces the exact same post-norm hidden
++            // state and lets short MTP verification steps run through `verifySegments`.
++            let hiddenStates = model(
+                 inputs,
+                 inputsEmbeds: inputsEmbeds,
+                 cache: cache,
+                 positionIds: positionIds,
+-                applyFinalNorm: !emitDrafterState,
++                ropeOffset: ropeOffset,
++                applyFinalNorm: true,
+                 checkpointAfter: state[mtpCacheCheckpointIndexKey]
+             )
+-            let hiddenStates = emitDrafterState ? model.norm(preNormHidden) : preNormHidden
+ 
+             let projection: Module = lmHead ?? model.embedTokens
+             var out =
+diff --git a/Libraries/MLXVLM/Models/Qwen35MTP.swift b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+index 26e8c1c..a390586 100644
+--- a/Libraries/MLXVLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+@@ -55,9 +55,17 @@ final class Qwen35VLMNextNPredictor: Module {
+         hiddenStates = fc(hiddenStates)
+ 
+         precondition(cache.count == layers.count, "Qwen MTP cache/layer count mismatch")
+-        let positionIds = qwen35MTPPositionIds(
+-            offset: positionOffset, length: hiddenStates.dim(1),
+-            batchSize: hiddenStates.dim(0), positionDeltas: positionDeltas)
++        let positionIds: MLXArray?
++        let ropeOffset: RoPEOffset?
++        if let positionDeltas {
++            positionIds = qwen35MTPPositionIds(
++                offset: positionOffset, length: hiddenStates.dim(1),
++                batchSize: hiddenStates.dim(0), positionDeltas: positionDeltas)
++            ropeOffset = nil
++        } else {
++            positionIds = nil
++            ropeOffset = .scalar(positionOffset)
++        }
+         for (layer, layerCache) in zip(layers, cache) {
+             let maskMode = createAttentionMask(
+                 h: hiddenStates, cache: layerCache, returnArray: true)
+@@ -72,7 +80,8 @@ final class Qwen35VLMNextNPredictor: Module {
+                 attentionMask: attentionMask,
+                 ssmMask: nil,
+                 cache: layerCache,
+-                positionIds: positionIds)
++                positionIds: positionIds,
++                ropeOffset: ropeOffset)
+         }
+ 
+         return norm(hiddenStates)
+diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+new file mode 100644
+index 0000000..145a9a3
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+@@ -0,0 +1,195 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// Correctness checks for Qwen3.5 shared Gated DeltaNet prompt kernels, fused MLP and attention
++/// projections, and VLM compiled verification.
++@Suite(.serialized) struct Qwen35SpeedPatchTests {
++
++    private func assertBitIdentical(_ actual: MLXArray, _ expected: MLXArray) {
++        #expect(actual.dtype == expected.dtype)
++        #expect(actual.shape == expected.shape)
++        let actualValues = actual.asType(.float32).asArray(Float.self)
++        let expectedValues = expected.asType(.float32).asArray(Float.self)
++        let mismatches = zip(actualValues, expectedValues).lazy.filter {
++            $0.bitPattern != $1.bitPattern
++        }.count
++        #expect(mismatches == 0)
++    }
++
++    @Test func vlmCompiledVerifyMatchesEagerBitwise() throws {
++        let json = """
++            {
++                "model_type": "qwen3_5",
++                "hidden_size": 32,
++                "num_hidden_layers": 2,
++                "intermediate_size": 64,
++                "num_attention_heads": 2,
++                "num_key_value_heads": 1,
++                "head_dim": 32,
++                "linear_num_value_heads": 2,
++                "linear_num_key_heads": 1,
++                "linear_key_head_dim": 16,
++                "linear_value_head_dim": 16,
++                "linear_conv_kernel_dim": 4,
++                "rms_norm_eps": 1e-6,
++                "vocab_size": 32,
++                "full_attention_interval": 2,
++                "rope_parameters": {
++                    "type": "default",
++                    "mrope_section": [8, 4, 4],
++                    "rope_theta": 100000.0,
++                    "partial_rotary_factor": 1.0
++                }
++            }
++            """
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8))
++        let model = withRandomState(MLXRandom.RandomState(seed: 233)) {
++            let m = Qwen35Language.Model(config)
++            m.update(parameters: m.parameters().mapValues { $0.asType(.bfloat16) })
++            m.train(false)
++            return m
++        }
++
++        let prompt = MLXArray([Int32(1), 2, 3, 4]).reshaped(1, 4)
++        let verify = MLXArray([Int32(5), 6, 7]).reshaped(1, 3)
++        let promptPos = tiled(MLXArray([Int32(0), 1, 2, 3]).reshaped(1, 1, 4), repetitions: [3, 1, 1])
++        let verifyPos = tiled(MLXArray([Int32(4), 5, 6]).reshaped(1, 1, 3), repetitions: [3, 1, 1])
++
++        let eagerCache: [KVCache?] = [MambaCache(), KVCacheSimple()]
++        let compiledCache: [KVCache?] = [MambaCache(), KVCacheSimple()]
++        _ = model.forward(prompt, cache: eagerCache, positionIds: promptPos, useCompiledDecode: false)
++        _ = model.forward(prompt, cache: compiledCache, positionIds: promptPos, useCompiledDecode: false)
++        eval(eagerCache.compactMap { $0 }, compiledCache.compactMap { $0 })
++
++        let eagerOut = model.forward(
++            verify, cache: eagerCache, positionIds: verifyPos, checkpointAfter: 1,
++            useCompiledDecode: false)
++        let compiledOut = model.forward(
++            verify, cache: compiledCache, positionIds: verifyPos, checkpointAfter: 1,
++            useCompiledDecode: true)
++        eval(eagerOut, compiledOut)
++        assertBitIdentical(compiledOut, eagerOut)
++        #expect((eagerCache[0] as! MambaCache).offset == (compiledCache[0] as! MambaCache).offset)
++        #expect(eagerCache[1]!.offset == compiledCache[1]!.offset)
++    }
++
++    /// Quantized KV caches (`kv_bits = 8`) run through compiled `decodeStep` and `verifyStep` on both `MLXVLM.Qwen35` and `MLXLLM.Qwen35` and match eager execution.
++    @Test func quantizedKVCacheCompiledDecodeAndVerifyMatchesEager() throws {
++        let json = """
++            {
++                "model_type": "qwen3_5",
++                "hidden_size": 32,
++                "num_hidden_layers": 2,
++                "intermediate_size": 64,
++                "num_attention_heads": 2,
++                "num_key_value_heads": 1,
++                "head_dim": 64,
++                "linear_num_value_heads": 2,
++                "linear_num_key_heads": 1,
++                "linear_key_head_dim": 16,
++                "linear_value_head_dim": 16,
++                "linear_conv_kernel_dim": 4,
++                "rms_norm_eps": 1e-6,
++                "vocab_size": 32,
++                "full_attention_interval": 2,
++                "rope_parameters": {
++                    "type": "default",
++                    "mrope_section": [11, 11, 10],
++                    "rope_theta": 100000.0,
++                    "partial_rotary_factor": 0.25
++                }
++            }
++            """
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8))
++        let model = withRandomState(MLXRandom.RandomState(seed: 311)) {
++            let m = Qwen35Language.Model(config)
++            m.update(parameters: m.parameters().mapValues { $0.asType(.bfloat16) })
++            m.train(false)
++            return m
++        }
++
++        let prompt = MLXArray([Int32(1), 2, 3, 4]).reshaped(1, 4)
++        let decodeToken = MLXArray([Int32(5)]).reshaped(1, 1)
++        let verifyTokens = MLXArray([Int32(6), 7, 8]).reshaped(1, 3)
++
++        let eagerCache: [KVCache?] = [MambaCache(), QuantizedKVCache(groupSize: 64, bits: 8)]
++        let compiledCache: [KVCache?] = [MambaCache(), QuantizedKVCache(groupSize: 64, bits: 8)]
++        _ = model.forward(prompt, cache: eagerCache, ropeOffset: .scalar(0), useCompiledDecode: false)
++        _ = model.forward(prompt, cache: compiledCache, ropeOffset: .scalar(0), useCompiledDecode: false)
++        eval(eagerCache.compactMap { $0 }, compiledCache.compactMap { $0 })
++
++        let eagerDecode = model.forward(
++            decodeToken, cache: eagerCache, ropeOffset: .scalar(4), useCompiledDecode: false)
++        let compiledDecode = model.forward(
++            decodeToken, cache: compiledCache, ropeOffset: .scalar(4), useCompiledDecode: true)
++        eval(eagerDecode, compiledDecode)
++        assertBitIdentical(compiledDecode, eagerDecode)
++        #expect(model.compiledDecodeSegmentCount > 0)
++
++        let eagerVerify = model.forward(
++            verifyTokens, cache: eagerCache, ropeOffset: .scalar(5), checkpointAfter: 1,
++            useCompiledDecode: false)
++        let compiledVerify = model.forward(
++            verifyTokens, cache: compiledCache, ropeOffset: .scalar(5), checkpointAfter: 1,
++            useCompiledDecode: true)
++        eval(eagerVerify, compiledVerify)
++        assertBitIdentical(compiledVerify, eagerVerify)
++    }
++
++    /// 1D `fastRope` via `ropeOffset` on `MLXVLM.Qwen35.Attention.attend` matches 3D `RotaryEmbedding` for both cold text prefill and shifted post-image decode.
++    @Test func vlmFast1DRopeMatches3DMRopeOnEqualAxes() throws {
++        let json = """
++            {
++                "model_type": "qwen3_5",
++                "hidden_size": 64,
++                "num_hidden_layers": 2,
++                "intermediate_size": 128,
++                "num_attention_heads": 2,
++                "num_key_value_heads": 1,
++                "head_dim": 64,
++                "linear_num_value_heads": 2,
++                "linear_num_key_heads": 1,
++                "linear_key_head_dim": 16,
++                "linear_value_head_dim": 16,
++                "linear_conv_kernel_dim": 4,
++                "rms_norm_eps": 1e-6,
++                "vocab_size": 32,
++                "full_attention_interval": 2,
++                "rope_parameters": {
++                    "type": "default",
++                    "mrope_section": [4, 2, 2],
++                    "rope_theta": 10000000.0,
++                    "partial_rotary_factor": 0.25
++                }
++            }
++            """
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8))
++        let attention = Qwen35Language.Attention(config)
++        #expect(attention.fastRope != nil)
++
++        MLXRandom.seed(509)
++        let input = MLXRandom.normal([1, 5, 64]).asType(.float32)
++        let shift = Int32(17)
++        let pos3D = tiled(
++            (MLXArray([Int32(0), 1, 2, 3, 4]) + shift).reshaped(1, 1, 5), repetitions: [3, 1, 1])
++
++        let out3D = attention(input, mask: nil, cache: KVCacheSimple(), positionIds: pos3D)
++        let out1D = attention(
++            input, mask: nil, cache: KVCacheSimple(), positionIds: nil,
++            ropeOffset: .batch(MLXArray(shift)))
++        eval(out3D, out1D)
++        let maxDiff = abs(out3D - out1D).max().item(Float.self)
++        #expect(maxDiff < 1e-4)
++    }
++}

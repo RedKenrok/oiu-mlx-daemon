@@ -1,0 +1,109 @@
+diff --git a/Libraries/MLXLMCommon/Tool/Parsers/QwenXMLPayloadScanner.swift b/Libraries/MLXLMCommon/Tool/Parsers/QwenXMLPayloadScanner.swift
+index 6677781..282d16b 100644
+--- a/Libraries/MLXLMCommon/Tool/Parsers/QwenXMLPayloadScanner.swift
++++ b/Libraries/MLXLMCommon/Tool/Parsers/QwenXMLPayloadScanner.swift
+@@ -114,16 +114,15 @@ enum QwenXMLPayloadScanner {
+             }
+             let valueStart = text.index(after: parameterNameEnd)
+ 
+-            // The parameter value is opaque text up to the first
+-            // `</parameter>`. Qwen models can omit that close before the next
++            // The parameter value is opaque text up to its structural
++            // `</parameter>` (see `valueClose`). Qwen models can omit that close before the next
+             // parameter, which they always open on a new line; Qwen's reference
+             // parser (`qwen3coder_tool_parser.py`) then ends the value there.
+             // Ending it there too keeps every argument, instead of folding the
+             // remaining parameters into this value. An unterminated value may
+             // simply need more input; the bounded buffer upstream decides when
+             // to give up.
+-            let explicitClose = text.range(
+-                of: parameterClose, range: valueStart ..< text.endIndex)
++            let explicitClose = valueClose(in: text, from: valueStart)
+             if let implicitClose = text.range(
+                 of: implicitParameterClose,
+                 range: valueStart ..< (explicitClose?.lowerBound ?? text.endIndex))
+@@ -142,6 +141,29 @@ enum QwenXMLPayloadScanner {
+         }
+     }
+ 
++    /// The first `</parameter>` after `valueStart` that the payload's structure
++    /// follows: another parameter, the function close, or the end of the text so far.
++    /// A close followed by other text belongs to the value, for example a file that
++    /// mentions the tag. Qwen4's own parser (`qwen4_detector.py`) keeps such values too.
++    private static func valueClose(
++        in text: Substring, from valueStart: String.Index
++    ) -> Range<String.Index>? {
++        var searchStart = valueStart
++        while let close = text.range(of: parameterClose, range: searchStart ..< text.endIndex) {
++            var next = close.upperBound
++            while next < text.endIndex, text[next].isWhitespace {
++                next = text.index(after: next)
++            }
++            if next == text.endIndex { return close }
++            for literal in [parameterOpen, functionClose] {
++                if case .noMatch = matchLiteral(literal, in: text, at: next) { continue }
++                return close
++            }
++            searchStart = close.upperBound
++        }
++        return nil
++    }
++
+     /// Whether `payload` is canonical in full: structurally valid with nothing
+     /// but whitespace after the closing tag.
+     static func isCanonical(_ payload: Substring) -> Bool {
+diff --git a/Tests/MLXLMTests/XMLFunctionParserLiteralCloseTests.swift b/Tests/MLXLMTests/XMLFunctionParserLiteralCloseTests.swift
+new file mode 100644
+index 0000000..843724b
+--- /dev/null
++++ b/Tests/MLXLMTests/XMLFunctionParserLiteralCloseTests.swift
+@@ -0,0 +1,49 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLXLMCommon
++import Testing
++
++/// Parameter values that contain the `</parameter>` literal.
++struct XMLFunctionParserLiteralCloseTests {
++
++    private let parser = XMLFunctionParser(startTag: "<tool_call>", endTag: "</tool_call>")
++
++    @Test("A </parameter> inside a value stays in the value")
++    func literalCloseInsideValue() throws {
++        let payload = """
++            <tool_call>
++            <function=run>
++            <parameter=command>
++            echo "</parameter>" > tags.txt
++            </parameter>
++            <parameter=cwd>
++            /tmp
++            </parameter>
++            </function>
++            </tool_call>
++            """
++        let call = try #require(parser.parse(content: payload, tools: nil))
++        #expect(call.function.arguments["command"] == .string("echo \"</parameter>\" > tags.txt"))
++        #expect(call.function.arguments["cwd"] == .string("/tmp"))
++    }
++
++    @Test("A value with only a stray </parameter> never becomes a call")
++    func strayCloseWithoutRealCloseIsRejected() {
++        let payload = "<function=run><parameter=command>a</parameter>b</function>"
++        #expect(parser.parse(content: payload, tools: nil) == nil)
++    }
++
++    @Test("The processor keeps a streamed value with a </parameter> inside")
++    func processorKeepsLiteralClose() {
++        let processor = ToolCallProcessor(format: .xmlFunction)
++        let text =
++            "<tool_call>\n<function=run>\n<parameter=command>\necho \"</parameter>\"\n"
++            + "</parameter>\n</function>\n</tool_call>"
++        for character in text { _ = processor.processChunk(String(character)) }
++        processor.processEOS()
++        #expect(processor.toolCalls.count == 1)
++        let command = processor.toolCalls.first?.function.arguments["command"]
++        #expect(command == .string("echo \"</parameter>\""))
++    }
++}

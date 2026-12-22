@@ -1,0 +1,458 @@
+# Performance
+
+This page holds the current speed, memory and correctness results of `oiu`, compared with Python `mlx-lm` and oMLX. It also lists [what did not work](#what-did-not-work), so nobody has to try it again. [Correctness checks](correctness.md) describes the tools. Raw output stays local in the git-ignored `comparisons/out/`. The oiu commits from before the first release belong to a private history, so they cannot be looked up in this repository.
+
+## Current numbers at a glance
+
+| Metric | Model and Mac | Result | Details |
+| --- | --- | --- | --- |
+| Qwen4 decode | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 55 to 130 tok/s, level with or faster than oMLX | [Qwen4](#qwen4-on-the-mac-mini-m6-32-gb) |
+| Qwen4 long prompts (21,000 to 32,000 tokens) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1,547 to 1,584 tok/s, 2 to 5% behind oMLX without INT8 prefill | [Prompt attention](#tensor-unit-attention-based-on-omlx) |
+| Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Prompts 3 to 6% faster | [INT8 prefill](#int8-prefill-ported-from-omlx) |
+| Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
+| Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
+| Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
+| Inkling 2 decode | Inkling-2-Mini-oQ4e-mtp, Mac mini (M6, 32 GB) | 33.0 to 36.4 tok/s, without drafts | [Inkling 2](#inkling-2-on-the-mac-mini-m6-32-gb) |
+| Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
+| 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
+| Idle memory under launchd | Any model | About 0 MB, against about 415 MB for oMLX in headless mode | [Start on demand](#start-on-demand) |
+
+## Setup
+
+| Item | Value |
+|---|---|
+| MacBook Air (M1, 8 GB) | Apple M1, 8 GB of memory, macOS 27.2.1. It has no fan, so long runs can slow down from heat. |
+| Mac mini (M6, 32 GB) | Apple M6 with a 12-core GPU, 32 GB of memory, macOS 27.2.1. The GPU working set is 26.8 GB with the macOS default (`iogpu.wired_limit_mb` 0). |
+| mlx-swift-lm | `4ad9076` with the patches in `patches/`, mlx-swift 0.33.1, MLX `cfc675e` (0.32.5). Sections that used an older commit say so. |
+| mlx-lm | 0.32.2 with MLX 0.32.5 (Homebrew) on the MacBook Air (M1, 8 GB), 0.32.3.dev8 (from oMLX) on the Mac mini (M6, 32 GB) |
+| oMLX | 0.8.6rc1 for speed, 0.8.8 for image and embedding answers |
+
+Most Qwen4, Qwen3.8 and Inkling 2 runs use three requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, and an **edit** that renames a variable in a 160-line file and writes the whole file. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
+
+## Qwen4 on the Mac mini (M6, 32 GB)
+
+Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. The oMLX numbers are from an earlier day, on the same requests and the same Mac.
+
+| Request | oiu (tok/s) | oMLX (tok/s) |
+|---|---|---|
+| Story | 55.3 | 53.5 to 57.1 |
+| Paragraph | 61.0 | 45.1 to 52.5 |
+| Edit | 129.8 | 118.8 to 119.0 |
+
+- **It fits.** The model loads in about 13 s, tokenizer included, and takes 20 GB. The peak is 23 to 24 GB with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file. Without the file-backed table, the footprint reached 31 GB within 5 seconds.
+- **Agent turns are level with oMLX on most turns.** With the same prompts, the session decoded at 48 to 99 tokens per second in oiu and at 57 to 105 in oMLX. oMLX was 13% faster on the change turn and 2 to 5% on the rewrite. Later patches made oiu's session about 5% faster.
+- **Memory bandwidth limits decode.** A step of one token reads about 2.9 GB of weights at about 113 GB/s, and a step of 8 tokens reads about 6.9 GB at the same rate. So a step gets cheaper only when it reads fewer bytes, which needs another checkpoint. A round with one draft takes about 31 ms, of which about 28.5 ms is the verify step. The GPU is busy for 92% of the time.
+- **The MTP head drafts as well as oMLX's head.** On the same 384 positions, oiu's first draft was right 331 times and oMLX's 329 times.
+- **Copies carry the edits.** A step can check up to 15 tokens copied from the conversation. The model accepted 985 of 991 copied tokens in the edit. A copy runs only when the head's guess is its first token, which removes most rejected copies.
+
+These changes gave the most speed:
+
+| Change | Effect |
+|---|---|
+| Leaving the file-backed table out of MLX's memory limit | Decode from 24 to 43 tok/s. The GPU had waited for memory that was never used. |
+| The MTP head with one draft | Decode about a third faster |
+| Copies from the conversation | Edits twice as fast |
+| Building MLX with `NDEBUG`, and keeping its pool of freed buffers | 8 to 11% faster decode |
+| Sending decode layers to the GPU in groups of 8 (`speed/0007`) | 2 to 5% faster decode |
+
+### Qwen4 decode hot path
+
+`speed/0021` reads the n-gram rows of a decode step directly on the CPU, instead of through about 40 MLX operations (21 December 2026, three runs per cell):
+
+| MTP head | Request | Patch off (tok/s) | Patch on (tok/s) |
+|---|---|---|---|
+| on | Story | 53.2 to 55.3 | 54.9 to 55.7 |
+| on | Paragraph | 59.3 to 60.1 | 56.2 to 60.5 |
+| on | Edit | 126.8 to 127.2 | 128.9 to 130.2 |
+| on | After 33,891 tokens | 55.4 to 55.8 | 55.9 to 56.1 |
+| off | Story | 43.1 to 43.2 | 43.0 to 43.1 |
+| off | After 33,891 tokens | 40.6 to 40.7 | 40.6 to 40.8 |
+
+Edits gain about 2.5%, because a wide copy step reads 256 rows. The rest moves within the noise. The predictions are the same bit for bit.
+
+### Tensor-unit attention based on oMLX
+
+Time to the first token of a cold prompt, 20 December 2026, with `iogpu.wired_limit_mb` at 28,672 (`speed/0019`):
+
+| Build | 21,004 tokens | 31,580 tokens |
+|---|---|---|
+| Without the attention kernel | 15.0 s | 22.4 s |
+| With it (the default) | 13.26 to 13.33 s | 20.37 to 20.41 s |
+
+oMLX read almost the same prompts (21,001 and 31,618 tokens) in 12.70 to 12.86 s and 19.80 to 20.09 s without INT8 prefill, and in 11.41 s and 17.91 to 17.99 s with it. So oMLX is 2 to 5% faster without INT8 prefill and 14 to 17% faster with it. At 1,125 tokens, oiu took 0.83 s and oMLX 0.61 to 0.81 s.
+
+The prompt kernels closed most of a gap that was 1.4 to 1.6 times before. What each one gave, measured on 21,000 to 33,000 tokens:
+
+| Change | Effect |
+|---|---|
+| Prompt steps of 2,048 tokens instead of 512 | From about 840 to about 1,120 tok/s |
+| Reading n-gram rows one step ahead (`speed/0008`) | The rows take 7 to 30 ms per step instead of 60 to 240 ms |
+| Kernels for the hyper-connections | About 1.1 s per 21,000 tokens |
+| Fused expert kernels (`speed/0011`) | About 1.5 s per 21,000 tokens |
+| Gated DeltaNet kernels (`speed/0012`) | 3 to 6% of a long prompt |
+| Attention and indexer kernels (`speed/0019`) | About 1.7 s per 21,000 tokens |
+| Feeding the MTP head in groups of prompt steps | About 1.5 s per 21,000 tokens |
+
+- **The block attention is limited by its memory reads.** Each call reads about 8.6 GB of gathered keys and values. Four other kernel layouts were slower ([what did not work](#what-did-not-work)).
+- **The first prompt after a load is no longer slower.** Wide MTP steps now compile only after the engine has been idle for 1 s. Four prompts of about 1,400 tokens took 0.82 to 0.88 s each. The first one took 1.38 to 1.49 s before.
+- **More prefetch threads do not help.** 1 to 32 threads for the n-gram rows gave the same times, even with a cold file cache.
+
+### INT8 prefill ported from oMLX
+
+`int8_prefill` (`speed/0020`) rounds the activations of the routed experts to 8-bit integers (21 December 2026):
+
+| Build | 1,241 tokens | 21,004 tokens | 31,580 tokens |
+|---|---|---|---|
+| 16-bit prefill | 1.39 to 1.45 s | 13.27 to 13.35 s | 20.38 to 20.43 s |
+| 8-bit experts | 1.31 to 1.33 s | 12.63 to 12.91 s | 19.33 to 19.44 s |
+
+The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default, and a [plan](../plans/int8-prefill-more.md) holds ways to gain more. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
+
+### Qwen4 prompt attention on Apple M1 to M4
+
+These GPUs have no tensor units, so `speed/0014` uses `simdgroup_matrix` kernels. Milliseconds per call at Qwen4's shapes on the MacBook Air (M1, 8 GB), with 2,048 rows and 20,000 cached tokens (21 December 2026):
+
+| Part | MLX | `speed/0014` |
+|---|---|---|
+| Norms and rotary | 4.33 | 2.07 |
+| Indexer (scores and top-k) | 47.61 | 22.62 |
+| Attention, picks as in a real prompt | 96.34 | 82.65 |
+| Total | 154.23 | 107.78 |
+
+- The rows come from two runs, so they do not add up exactly to the total. The total is 1.43 times faster.
+- The fused expert kernels (`speed/0011`) are 6.3% faster for gate and up, and 8.9% faster for down, at 2,048 rows. At 512 rows MLX is faster, so they only run from 64 routes per expert.
+
+### Maximum usable context against oMLX
+
+Longest prompts that passed three times with up to 512 answer tokens, with the macOS default wired limit and a fresh server per try:
+
+| | oiu | oMLX |
+|---|---|---|
+| Longest passing prompts | 97,877 to 107,636 tokens | 76,634 to 86,506 tokens |
+| Decode at that length | 49.1 to 54.3 tok/s (66,000 to 108,000 tokens) | 32.5 to 44.2 tok/s (66,000 to 87,000 tokens) |
+| Prefill at that length | 906 to 1,058 tok/s | 1,076 to 1,239 tok/s |
+
+Both stop at the GPU working set, not at the system memory. A prompt above the limit gets 503 `insufficient_memory`, and the next request runs normally. [Calibration](#calibration) finds the limit.
+
+### Alternating Qwen4 conversations
+
+Two conversations of up to about 23,000 tokens took turns for five turns each, with the default prompt cache of 2 GB (22 December 2026). The daemon once counted the n-gram table as GPU memory, and then moved a conversation out of memory on every switch:
+
+| | Table counted | Table left out (now) |
+|---|---|---|
+| Prompts moved out of memory | 4 | 0 |
+| Turns continued from memory / from the SSD | 4 / 4 | 8 / 0 |
+| Written to the SSD between turns | 0.82 GB | 0 |
+
+Four conversations of 32,000 to 38,000 tokens with `cache_memory_mb` 8192 also passed. The footprint reached 24 GB, and swap did not grow.
+
+## Qwen3.8-27B on the Mac mini (M6, 32 GB)
+
+- **Memory.** The model loads in 5.0 to 6.2 s and holds 17 GB. After a prompt of 21,066 tokens it holds 20 GB, or 21 to 22 GB with the MTP head.
+- **Prefill.** About 215 to 250 tokens per second. 21,066 tokens took 97 s.
+- **Decode without drafts.** 7.5 to 7.9 tokens per second, level with oMLX. Each token reads about 19 GB of weights, so memory bandwidth is the limit. oMLX cannot use the MTP head of this checkpoint, because it does not read `optiq/mtp.safetensors`.
+- **uio completes its task in the default working set.** At a context window of 59,392 tokens and with two parallel subagents, the task took 17 minutes and 26 seconds and 24 requests, and memory peaked at 24.3 GB. Earlier runs ran out of GPU memory: MLX's pool of freed buffers grew to 5.8 GB, and recurrent states that MLX had not computed yet held 2.1 GB that no array reported. [Architecture](architecture.md#memory-pressure) describes the fixes.
+
+### Choosing the number of drafts per step
+
+Tokens per second, with the accepted share of the drafts (22 December 2026). "Chosen per step" uses upstream's `MTPBlockSizer`, which compares the measured time of each step width with the share of drafts that passed:
+
+| `mtp_drafts` | Story | Paragraph | Edit | Story, temperature 0.7 |
+|---|---|---|---|---|
+| off | about 7.9 | about 7.9 | about 7.9 | about 7.9 |
+| 1 | 12.3 (68%) | 13.9 (73%) | 18.0 (83%) | 12.9 (75%) |
+| 3, fixed | 14.7 (44%) | 17.0 (54%) | 15.3 (48%) | 14.7, 18.0 (47%, 63%) |
+| up to 3, chosen per step | 14.3 (41%) | 16.9 (54%) | 27.7 (73%) | 16.4 (55%) |
+| up to 7, chosen per step | 14.6 (32%) | 16.6 | 23.6 (55%) | 15.7 (36%) |
+
+- **`mtp_drafts` 3 is the best setting for Qwen3.8.** It is 16 to 54% faster than the default of 1. The default stays 1, because Qwen4 does not gain from more drafts.
+- **The same request can give another text.** The step widths follow measured times, and bfloat16 rounding differs per width. So two runs can part where two tokens are almost equally likely. For the same reason, `seed` does not reproduce an answer with `mtp_drafts` above 1.
+
+## Inkling 2 on the Mac mini (M6, 32 GB)
+
+Inkling-2-Mini-oQ4e-mtp loads in 2.3 to 4.6 s and holds 15.6 GB, plus 0.44 GB with its DSpark draft head. It reads prompts at about 960 tokens per second. Decode in tokens per second, with the accepted share of the drafts (22 December 2026):
+
+| `mtp_drafts` | Story | Paragraph | Edit | Story, temperature 0.7 |
+|---|---|---|---|---|
+| off (default) | 35.6 to 36.4 | 33.0 to 33.9 | 33.2 to 34.0 | 34.3 to 36.1 |
+| 1 | 27.3 to 28.7 (55%) | 25.9 to 26.1 (78%) | 28.2 to 28.5 (84%) | 25.4 to 29.6 (54 to 60%) |
+| up to 3, chosen per step | 32.0 (43%) | 32.3 (69%) | 35.1 (68%) | 32.7 (47%) |
+| 7 | 18.9 (14%) | 22.8 (28%) | 24.4 (29%) | 19.0 (15%) |
+
+- **Drafts do not pay off yet.** A step of 2 to 8 tokens takes twice as long as a step of 1, because only single tokens use the fused decode kernels. The head also always computes its whole block of 8. Decode kernels for 2 to 8 tokens would change this.
+- **The turn cache works, the SSD cache is off.** In a live conversation, the third turn reused 803 of 930 tokens. The SSD cache cannot store layers that combine attention keys with convolution states.
+
+## Qwen3.5 on the MacBook Air (M1, 8 GB)
+
+Decode of 128 tokens after `speed/0005` and `speed/0015` to `speed/0018` (21 December 2026):
+
+| Model | Mode | First version of the patches (tok/s) | All patches (tok/s) |
+|---|---|---|---|
+| Qwen3.5-0.8B | MTP, temperature 0 | 66.1 to 66.8 | 81.0 to 81.3 |
+| Qwen3.5-0.8B | MTP, temperature 0.7 | 51.8 to 53.2 | 58.1 to 62.1 |
+| Qwen3.5-0.8B | 8-bit KV cache, no MTP | 73.7 to 74.1 | 76.5 to 76.6 |
+| Qwen3.5-4B | no MTP | 14.8 to 15.6 | 16.4 to 17.0 |
+| Qwen3.5-4B | MTP, temperature 0 | 20.8 to 21.1 | 21.9 to 22.6 |
+| Qwen3.5-4B | MTP, temperature 0.7 | 18.1 to 19.6 | 20.7 to 21.5 |
+
+The 4B model reads prompts at about 143 tokens per second here, and the 0.8B model at about 800. On the Mac mini (M6, 32 GB), the 4B model reads 1,000 tokens at 1,887 tokens per second and decodes at 40 without drafts and 65 to 164 with them.
+
+### Against mlx-lm
+
+- **The 0.8B model is level with mlx-lm.** oiu decoded at 70.0 to 72.3 tokens per second through its HTTP server, and mlx-lm at 71.4 to 73.6 in its own loop (20 December 2026, mlx-swift-lm `dd9d655b`). An earlier gap of 6.1% closed when MLX was built with `NDEBUG` and mlx-swift-lm was updated.
+- **The 4B model on the Mac mini (M6, 32 GB) is 1 to 4% behind in decode** and 3 to 4.5% in prefill, at an older commit. Peak memory was 65 to 155 MiB lower in Swift.
+
+### Long prompt repeatability
+
+On the MacBook Air (M1, 8 GB), one early run of the 4B model read 16,000 tokens at only 66 tokens per second, while macOS swapped heavily. Five later runs with the same settings gave 135.6 to 139.9 tokens per second at the same peak memory of 4,822 MiB, although macOS still compressed and swapped. The cause of the slow run is unknown.
+
+### Fused projections in the Qwen3.5 drafter
+
+Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `speed/0016` does for the target model, gave no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.
+
+## What the speed patches gain
+
+A build with only the required patches (`make PATCH_SET=required build`) against the normal build, on the Mac mini (M6, 32 GB) (22 December 2026, one run each). The long prompts are 22,358 tokens on Qwen4 and 8,450 on Qwen3.8:
+
+| Model | Build | Story | Paragraph | Edit | Story, temperature 0.7 | Long prompt |
+|---|---|---|---|---|---|---|
+| Qwen4-35B-A3B | required only | 55.5 | 53.7 | 62.6 | 50.8 | 1,186 tok/s |
+| Qwen4-35B-A3B | all patches | 55.3 | 61.0 | 129.8 | 50.8 | 1,589 tok/s |
+| Qwen3.8-27B | required only | 12.1 | 12.2 | 12.9 | 11.8 | 250 tok/s |
+| Qwen3.8-27B | all patches | 14.7 | 17.0 | 15.3 | 18.0 | 249 tok/s |
+
+On Qwen4, long prompts are 34% faster and an edit decodes twice as fast. On Qwen3.8, decoding is 18 to 53% faster, mostly because more drafts per step work, and prompts do not change.
+
+## Long contexts with 16-bit and 8-bit caches
+
+One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (22 December 2026):
+
+| Model | Prompt tokens | `kv_bits` | Prefill | Decode (tok/s) | Footprint after |
+|---|---|---|---|---|---|
+| Qwen3.5-9B | 44,090 | 16 | 55.7 s | 19.5 | 8.8 GB |
+| Qwen3.5-9B | 44,090 | 8 | 67.9 s | 16.7 | 8.0 GB |
+| Qwen3.5-9B | 57,600 | 16 | 78.6 s | 18.1 | 11 GB |
+| Qwen3.5-9B | 57,600 | 8 | 94.3 s | 14.6 | 8.4 GB |
+| Qwen3.8-27B | 34,553 | 16 | 146.0 s | 6.7 | 22 GB |
+| Qwen3.8-27B | 34,553 | 8 | 161.5 s | 6.1 | 20 GB |
+
+- **The 8-bit cache helps to fit a longer prompt, not to answer faster.** Prompts take 11 to 22% longer, and decoding is 9 to 19% slower.
+- **The answers stay close.** Over 127 answer positions, 4 top tokens changed on the 0.8B model and 2 on the 4B model. [Configuration](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) has the drift per model.
+
+## Calibration
+
+`oiu calibrate --dry-run` on Qwen3.5-4B on the MacBook Air (M1, 8 GB), and on the other models on the Mac mini (M6, 32 GB) with a working set of 26.8 GB:
+
+| Model | MTP | `kv_bits` | Context window | Time |
+|---|---|---|---|---|
+| Qwen3.5-4B-OptiQ-4bit | on | 16 | 26,624 | 540 s |
+| Qwen3.5-4B-OptiQ-4bit | off | 16 | 31,744 | 957 s |
+| Qwen3.5-4B-OptiQ-4bit | off | 8 | 76,800 | 2,115 s |
+| Qwen4-35B-A3B-oQ4e-mtp | on | 16 | 122,880 | 155 s |
+| Qwen4-35B-A3B-oQ4e-mtp | off | 16 | 169,984 | 188 s |
+| Qwen3.8-27B-OptiQ-4bit | on | 16 | 59,392 | 354 s |
+| Qwen3.8-27B-OptiQ-4bit | off | 16 | 67,584 | 389 s |
+| Qwen3.8-27B-OptiQ-4bit | on | 8 | 86,016 | 1,330 s |
+| Inkling-2-Mini-oQ4e-mtp | off | 16 | 133,120 | 389 s |
+
+- **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
+- **Two patches made the windows larger on the MacBook Air (M1, 8 GB).** `required/0013` raised the window with MTP from 8,192 to 26,624 tokens. `required/0007` raised the 8-bit window from 32,768 to 76,800.
+
+## Start-up and memory
+
+### Loading and unloading Qwen4
+
+On the Mac mini (M6, 32 GB), with `model_idle_seconds` 30 and prompts of 903 to 1,880 tokens (22 December 2026):
+
+| Moment | Time to the answer | Footprint |
+|---|---|---|
+| Before the first request | | 8 MB |
+| First request | 14.5 s | 20 GB |
+| Straight after | 1.4 s | |
+| After 12 s idle, in background priority | 1.0 s | 20 GB |
+| First request after an unload | 14.1 s | 85 MB before it |
+
+The tokenizer takes 4.7 to 4.8 s, and then the model 8.3 to 8.4 s. An unload gives all memory back. The default `model_idle_seconds` of 300 avoids paying the 13 s between two questions.
+
+### Start on demand
+
+158 requests around the idle exit of a LaunchAgent on the MacBook Air (M1, 8 GB), some with clients that gave up at once, all succeeded over 45 daemon starts. With the 0.8B model, a request that starts the daemon gets its answer within about 1.2 s. After the idle exit no oiu process is left. A repeat on the Mac mini (M6, 32 GB) with the SSD cache on lost none of its 60 requests either.
+
+The `oiu` command-line program is 27 MB and starts in 0.01 s with 13.6 MiB of memory. The daemon `oiud` is 68 MB.
+
+### Without a login session
+
+On 17 December 2026, a LaunchDaemon in launchd's system domain ran oiu as a normal user on the Mac mini (M6, 32 GB) with FileVault on.
+
+- **It gets the GPU with nobody logged in.** Three requests at the login window each started a new daemon and answered in 8.8 to 8.9 s.
+- **launchd hands the socket to the user** with `SockPathOwner` and `SockPathGroup`.
+- **The Mac sleeps at the login window.** A Mac that serves with nobody logged in needs a system-wide setting, such as `sudo pmset -c sleep 0`.
+- **FileVault blocks a start after a restart** until a user logs in. `sudo fdesetup authrestart` unlocks the volume once, for the next restart.
+
+### The first request after a start
+
+The first request after a load once took 3.7 to 7.7 s for 4 new tokens on the Mac mini (M6, 32 GB), because macOS had compressed the weights during the load. oiu now sets MLX's wired limit before the load, because macOS does not compress wired pages. With that alone, a request sent 15 s after the load still took 0.62 to 7.6 s.
+
+### Keeping the GPU awake
+
+Apple silicon parks the GPU after about a second without work. macOS then unwires the model's buffers, about 23.6 GB for Qwen4, and may compress them. A kernel of one element every 0.5 s keeps the GPU awake for `keep_warm_seconds` after a load or a request. The first request then took 0.22 to 0.24 s in all 10 runs. Decode speed did not change, and the macOS default wired limit is enough.
+
+### A cold file cache
+
+After `sudo purge`, the daemon listened after 9.3 s, and the first token of a 1,223-token prompt came 10.9 s after the start. A prompt of 21,077 tokens took 22.7 s with its n-gram rows on the SSD and 22.3 s with them in the file cache.
+
+## Turn cache
+
+A recorded uio conversation of 12 steps, up to 4,725 tokens, took 96 s of prefill with the turn cache and 408 s without it (Qwen3.5-4B, MacBook Air (M1, 8 GB)). In a conversation of 36 steps, up to 10,070 tokens, 32 of the 35 later steps took 1.0 to 4.5 s, while a fresh read of the last prompt alone takes 75 to 78 s.
+
+- **A new user message costs more on Qwen3.5.** Its template renders earlier turns differently after one, so the cache goes back to the end of the previous user message. Those steps took 12.0 and 34.7 s. Qwen4's template does not do this.
+- **A snapshot costs memory, not time.** One is about 48 MiB for Qwen3.5-4B.
+- **A cancelled prompt keeps its work.** A prompt that was cancelled after 48 s reused 6,144 of 10,070 tokens the next time.
+- **Ten screenshots in one prompt** took 10.0 s of prefill with the 4B model, and 0.36 s on the next turn.
+- **Request preparation is quick.** 112,915 tokens took 0.55 s with Qwen4 on the Mac mini (M6, 32 GB). 117,193 tokens took 1.8 s with Qwen3.5-0.8B on the MacBook Air (M1, 8 GB), mostly in the chat template.
+
+## SSD cache
+
+Each turn of the Qwen4 agent session started a new daemon on the Mac mini (M6, 32 GB), so each one continued from the SSD:
+
+| Turn | Prompt tokens | Reused | Prefill from the SSD | Prefill from memory | Fresh prefill |
+|---|---|---|---|---|---|
+| Test | 2,216 | 1,023 | 1.45 to 1.57 s | 1.29 to 1.37 s | |
+| Explanation | 3,873 | 2,212 | 2.19 to 2.21 s | 1.79 to 1.90 s | |
+| Build fix | 5,330 | 3,869 | 2.04 to 2.10 s | 1.74 to 1.81 s | |
+| Rewrite | 6,307 | 5,326 | 1.46 to 1.48 s | 1.23 to 1.27 s | 6.75 s |
+| Summary | 7,239 | 6,303 | 1.19 to 1.24 s | 1.05 to 1.07 s | 8.08 s |
+
+- **Writes are short.** A write at an idle exit took 0.0 to 0.1 s. During a uio task, nothing went to the SSD, and the three conversations took 0.4 s to write at the stop.
+- **Space.** A Qwen4 conversation of 27,000 tokens takes about 0.7 GB, plus 0.3 to 0.4 GB for the points it can resume from. About four of them fit in the default budget of 5 GB.
+- **A very long conversation resumes too.** After a restart, the next turn of a conversation of 111,810 tokens needed 5.6 s of preparation with the tokenizer load, the model load, and 0.8 s of prefill. The first read took 82.9 s.
+
+### Memory or SSD
+
+When both hold a part of the conversation, oiu picks the one with the shorter predicted time:
+
+| Model and Mac | The SSD holds more by | Chosen | Time | The other way |
+|---|---|---|---|---|
+| Qwen4, Mac mini (M6, 32 GB) | 169 tokens | SSD | 0.55 s | 0.55 s |
+| Qwen4, Mac mini (M6, 32 GB) | 9,741 tokens | SSD | 0.59 s | 6.53 s |
+| Qwen3.5-4B, MacBook Air (M1, 8 GB) | 13 tokens | memory | 0.65 s | 0.99 s |
+| Qwen3.5-4B, MacBook Air (M1, 8 GB) | 94 tokens | SSD | 0.78 s | 1.02 s |
+| Qwen3.5-4B, MacBook Air (M1, 8 GB) | 7,934 tokens | SSD | 0.57 s | 55.16 s |
+
+### Memory pressure events
+
+`sudo memory_pressure -S` simulated the events for a LaunchAgent with Qwen3.5-4B on the Mac mini (M6, 32 GB). On a warning, the daemon moved the older conversation to the SSD in 0.0 s and kept the newest. On a critical event, it stopped the running answer, wrote the newest cache in 0.0 s and exited. The next request started it again and reused 809 of 853 tokens from the SSD.
+
+## Real uio runs
+
+### uio with Qwen4 on the Mac mini (M6, 32 GB)
+
+The task was a small Go module: two packages written by two parallel subagents, and then a `main.go` with checks. uio finished in 193 s and 11 turns, and `go vet` and `go test` passed. The daemon answered 33 requests without an error, and 32 of them reused the cache. Decode ran at 50 to 85 tokens per second. A subagent waited at most 18 s for the model, so batching is not needed for this task.
+
+- **Smaller models are weaker agents.** The 9B model wrote the same module, but sent 6 tool calls with broken arguments and stopped at uio's step limit. The 4B model wrote Go code that did not compile.
+- **Set uio's `tools.timeout_seconds` high.** uio stops a Bash command after 60 s by default, and a queued subagent is a Bash command.
+- **Images work.** Inkling 2, Qwen4 and Qwen3.8 each described a screenshot, a diagram and a photo correctly, except for one letter.
+
+### uio's evaluation tasks
+
+`tools/eval` in uio runs 10 small tasks, one attempt each, with a context window of 40,960 tokens:
+
+| Model | `kv_bits` | Passed |
+|---|---|---|
+| Qwen4-35B-A3B-oQ4e-mtp | 16 | 10 of 10 |
+| Inkling-2-Mini-oQ4e-mtp (`mtp` on) | 16 | 9 of 10 |
+| Qwen3.8-27B-OptiQ-4bit | 16 | 8 of 10 |
+| Qwen3.8-27B-OptiQ-4bit | 8 | 8 of 10 |
+| Qwen3.5-9B-OptiQ-4bit | 16 | 7 of 10 |
+| Qwen3.5-9B-OptiQ-4bit | 8 | 6 of 10 |
+
+One attempt per task cannot separate two settings that differ by one task. The task `patch-numbered-edit` fails for most models, because its own script calls `printf '--- %s ---\n'`, which `sh` on macOS refuses.
+
+## Correctness
+
+[Correctness checks](correctness.md) explains the method: a difference may be up to twice the noise.
+
+`PromptCacheCorrectnessTests` on real models on the Mac mini (M6, 32 GB) (22 December 2026). Each cell holds the largest difference and the noise:
+
+| Model | Memory and SSD hit | Branch | Image hit | Other image | MTP |
+|---|---|---|---|---|---|
+| Qwen3.5-4B-OptiQ-4bit | 0.25 / 0.25 | 0.23 / 0.35 | 0.24 / 0.24 | 0.25 / 0.37 | 0.13 / 0.19 |
+| Qwen3.5-9B-OptiQ-4bit | 0.25 / 0.56 | 0.12 / 0.50 | 0.25 / 0.31 | 0.21 / 0.51 | 0.37 / 0.25 |
+| Qwen3.8-27B-OptiQ-4bit | 0.25 / 0.31 | 0.43 / 0.67 | 0.25 / 0.47 | 0.25 / 0.37 | 0.19 / 0.13 |
+| Qwen4-35B-A3B-oQ4e-mtp | 1.90 / 1.44 | 1.36 / 2.35 | 1.47 / 2.49 | 2.33 / 2.87 | 2.56 / 2.44 |
+| Inkling-2-Mini-oQ4e-mtp (memory only) | 1.55 / 3.00 | 0.66 / 1.57 | 1.74 / 5.65 | 5.51 / 5.71 | 1.15 / 2.96 |
+
+Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 tokens:
+
+| Model and conversation | Largest difference (limit) | Changed top tokens |
+|---|---|---|
+| Qwen3.5-0.8B, conv03 | 0.50 (0.97) | 0 |
+| Qwen3.5-0.8B, conv08 | 0.65 (1.25) | 0 |
+| Qwen3.5-4B, conv03 | 2.00 (3.25) | 0 |
+
+- **Qwen3.8 passes too,** on conv03 and conv08, with answer steps of 1 and 2 tokens. No top token changes where its lead is above the noise.
+- **Qwen4 is checked against itself,** because mlx-lm cannot load it in 32 GB. The prompt kernels were compared with a run without them over 4,000 prompt tokens. The largest difference was 3.13 against a limit of 3.75, and no top token changed. Decode steps of 8 and 16 tokens also pass.
+- **The final norms and rotary of the Qwen4 attention pass narrowly.** The largest difference for the fixed answer was 0.622 with prompt chunks of 2,048 tokens. The limit is 1.19 with the noise that [correctness](correctness.md) asks for (chunks of 512 and 4,096 tokens), but 0.575 with the noise between chunks of 512 and 2,048.
+- **A greedy text with MTP can differ from one without it.** Every place where they part is a tie, or a lead of one bfloat16 step.
+
+### Chat templates
+
+oiu's rendering gives the same text and the same tokens as Python `transformers` for all 9 conversations in `Tests/Fixtures/conversations/` that both can render. mlx-swift-lm's own path differs in all 8 conversations with tools, because swift-jinja sorts the keys of plain Swift dictionaries. The tenth conversation has a `system` message in the middle, which the template refuses, so the daemon turns it into a user message.
+
+For Qwen4, the tokens equal those of the checkpoint's own encoder for all six session turns and four effort requests.
+
+### Checkpoints without tokenizer.json
+
+Qwen4-35B-A3B-oQ4e-mtp ships only `tiktoken.model`. With the tokenizer that oiu derives from it, and the template from `oiu models template`, the greedy answers were byte-identical to those with a separate `tokenizer.json`.
+
+### Image answers against oMLX
+
+oiu's greedy answers to three images, scored by oMLX 0.8.8 on the same weights (22 December 2026). Both engines expand every image to the same number of tokens:
+
+| Model | Mean difference | Largest difference (limit), screenshot / diagram / photo |
+|---|---|---|
+| Qwen4-35B-A3B-oQ4e-mtp | 0.027 to 0.036 | 0.45 (0.88) / 0.92 (3.14) / 0.81 (1.13) |
+| Qwen3.8-27B-OptiQ-4bit | 0.006 to 0.014 | 0.38 (0.25) / 0.12 (0.21) / 0.09 (0.28) |
+| Inkling-2-Mini-oQ4e-mtp | 0.011 to 0.024 | 0.48 (0.37) / 0.22 (0.47) / 0.16 (0.23) |
+
+Three of the nine answers pass the strict check. The other six miss it at one or two positions where the two best tokens are close together. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
+
+### Embeddings
+
+`/v1/embeddings` against `mlx_embeddings` 0.1.0 on the Mac mini (M6, 32 GB) (22 December 2026). All three models pass:
+
+| Model | Largest difference (limit) | Lowest cosine similarity (limit) |
+|---|---|---|
+| Qwen3-Embedding-0.6B-4bit-DWQ | 0.0032 (0.0051) | 0.99983 (0.99962) |
+| Qwen3-Embedding-4B-4bit-DWQ | 0.0019 (0.0051) | 0.99979 (0.99954) |
+| Qwen3-Embedding-8B-4bit-DWQ | 0.0040 (0.0069) | 0.99988 (0.99979) |
+
+## Decision
+
+oiu is built on mlx-swift-lm. The first comparison on the MacBook Air (M1, 8 GB) asked for a decode speed of 1.2 times oMLX, and mlx-swift-lm did not reach it: the engines were within about 10% of each other. The choice was made because templates and answers were correct, and because Swift used less memory. It read 16,000 tokens with the 4B model, where oMLX ran out of memory at 8,000.
+
+## What did not work
+
+Decode on Qwen4:
+
+- **More than one draft.** A second draft is accepted 58 to 60% of the time and a round then takes 39.5 instead of 31.9 ms, so it only breaks even.
+- **Drafting over the whole vocabulary.** It accepts the same drafts as the 65,536 most common tokens and is 3 to 9% slower.
+- **Shorter matches for copies without the head's agreement.** They gain 2.5% on the agent session, but lose 4 to 6% on prose.
+- **A GPU lookup in the file-backed n-gram table.** Metal makes every buffer it binds resident, so each step read whole 80 MB shards. The lookup stays on the CPU, and its read-back costs about 1.4 ms per round.
+- **Larger command buffers and a higher memory limit.** Both were level or slower.
+
+Prompts on Qwen4:
+
+- **Other layouts of the block attention.** Two queries per tile, fewer exchanges between simdgroups, and scoring all head dimensions in each simdgroup were slower. One large tensor operation does not compile.
+- **The portable attention kernels (`speed/0013`).** They were slower than MLX on the Mac mini (M6, 32 GB) and no faster on the MacBook Air (M1, 8 GB), so `speed/0014` and `speed/0019` take their place.
+- **Tensor-unit kernels on M1.** They fail the numerical checks there.
+- **Hyper-connection kernels on M1.** Prototypes were 4 to 6% slower than MLX, so these kernels run only on M5 and newer.
+- **`madvise` for the n-gram rows.** It is about 6% slower than the reading threads at 21,000 tokens.
+- **Prompt steps of 4,096 tokens.** The one run crashed the Mac, possibly because another server still held its memory.
+
+Memory and loading:
+
+- **Reading the checkpoint past the file cache (`F_NOCACHE`).** The load took 24 to 26 s instead of 9 to 10 s.
+- **Turning off MLX's graph compilation.** Both Swift and Python became 5 to 6% slower.
+
+Two causes are still open. The [speed and accuracy investigation](../plans/speed-investigation.md) tracks them.

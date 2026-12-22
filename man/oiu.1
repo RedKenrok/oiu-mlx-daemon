@@ -1,0 +1,190 @@
+.\" Generated from Commands and SettingDescriptor; verified by OIUServerTests.
+.TH OIU 1 "2026" "oiu" "User Commands"
+.SH NAME
+oiu \- local MLX model server for macOS
+.SH SYNOPSIS
+.B oiu
+.I COMMAND
+[OPTIONS]
+.SH DESCRIPTION
+oiu serves local MLX checkpoints on Apple silicon over a Unix socket and optional HTTPS or loopback HTTP listeners, using the OpenAI Chat Completions, OpenAI Responses, and Anthropic Messages APIs.
+.SH COMMANDS
+.TP
+.B \-\-version
+\-\-version  Print the program version.
+.TP
+.B bench
+bench [MODEL] [\-\-prompt\-tokens N] [\-\-output\-tokens N] [\-\-runs N]  Benchmark cold prefill, cached prefill, and decode speed over the Unix socket.
+.TP
+.B cache
+cache list | clear  Inspect disk usage or remove prompt caches, recorded requests and cached tokenizers while the daemon is idle.
+.TP
+.B calibrate
+calibrate [MODEL] [\-\-config FILE] [\-\-dry\-run] [\-\-thorough]  Find how many tokens fit in GPU memory and save 95% as the model's context_window.
+.TP
+.B doctor
+doctor [\-\-live]  Check checkpoints, Metal toolchain, disk space and calibrations offline. \-\-live probes the socket and network listeners.
+.TP
+.B env
+env  Print shell exports (OIU_SOCKET and loopback HTTP base URLs) for eval.
+.TP
+.B help
+help [COMMAND]  Show commands or explain one command.
+.TP
+.B install
+install [SETTINGS]  Install or replace the on\-demand LaunchAgent.
+.TP
+.B load
+load [MODEL]  Load a configured model into memory through the daemon's Unix socket.
+.TP
+.B logs
+logs [\-\-follow]  Show recent unified log lines (subsystem local.oiu) and optionally stream new ones.
+.TP
+.B models
+models [template NAME [\-\-from REPO] [\-\-yes]]  List models offline, or download a pinned Jinja chat template for NAME.
+.TP
+.B reload
+reload [\-\-config FILE]  Validate settings and send SIGHUP so a running daemon applies keys, certificates, models and live settings.
+.TP
+.B remote
+remote enable (\-\-tailscale | \-\-lan | \-\-local) [\-\-port PORT] [\-\-bonjour] | disable | status | renew | keys (list | add LABEL | revoke LABEL)  Manage HTTPS, network listeners, and device keys.
+.TP
+.B serve
+serve [SETTINGS]  Run in the foreground.
+.TP
+.B settings
+settings [describe | get KEY | set KEY VALUE ... | unset KEY ...]  Inspect settings or edit TOML.
+.TP
+.B status
+status [\-\-watch [\-\-interval SECONDS]]  Show the LaunchAgent state, and the memory and requests of a running daemon, without waking it.
+.TP
+.B uninstall
+uninstall  Remove the service and keep its caches.
+.TP
+.B unload
+unload [\-\-timeout SECONDS | \-\-weights\-only [\-\-if\-idle]]  Stop a running daemon, or drop loaded weights without stopping it.
+.SH BASIC SETTINGS
+.TP
+.B model, \-\-model
+Path to one MLX checkpoint folder, with config.json, weights and tokenizer. Default: none.
+.TP
+.B models_directory, \-\-models\-directory
+Parent directory of MLX checkpoints, used when model is unset. Default: ~/Models when model is unset.
+.TP
+.B model_id, \-\-model\-id
+Alias listed by /v1/models instead of the checkpoint folder name. Default: none.
+.TP
+.B context_window, \-\-context\-window
+Maximum prompt and answer tokens combined, capped at the checkpoint's limit. Default: 32768, or 65536 on a Mac with 32 GB or more.
+.TP
+.B max_output_tokens, \-\-max\-output\-tokens
+Default output token limit for requests that send no max_tokens or max_output_tokens. Default: 16384.
+.TP
+.B temperature, \-\-temperature
+Sampling temperature when a request sends none. Default: checkpoint generation_config.json, then 0.7.
+.TP
+.B idle_seconds, \-\-idle\-seconds
+Seconds without generation before an idle LaunchAgent exits. Default: 600.
+.TP
+.B model_idle_seconds, \-\-model\-idle\-seconds
+Seconds without generation before unloading model weights; zero disables unloading. Default: 300 (capped at idle_seconds).
+.TP
+.B preload, \-\-preload
+Load the model at startup instead of waiting for the first generation request. Default: false.
+.TP
+.B ssd_cache_gb, \-\-ssd\-cache\-gb
+Shared SSD prompt cache budget in GB; zero disables SSD persistence globally or per model. Default: 5.
+.TP
+.B memory_guard, \-\-memory\-guard
+How much memory pressure the daemon accepts before refusing prompts or freeing caches. Default: balanced.
+.TP
+.B socket, \-\-socket
+Unix socket path. Default: ~/run/oiu.sock.
+.TP
+.B cache_directory, \-\-cache\-directory
+Directory for prompt caches, daemon state and recordings. Default: ~/Library/Caches/oiu.
+.TP
+.B tls.address, \-\-tls\-address
+Bind address for the HTTPS listener: loopback, lan, tailscale, all or one explicit IP. Default: loopback.
+.TP
+.B tls.port, \-\-tls\-port
+HTTPS TCP port; setting a port enables the TLS listener. Default: none.
+.TP
+.B tls.certificate, \-\-tls\-certificate
+PEM certificate chain for HTTPS. Default: none.
+.TP
+.B tls.key, \-\-tls\-key
+PEM private key for HTTPS (mode 0600). Default: none.
+.TP
+.B tls.api_key_file, \-\-tls\-api\-key\-file
+File containing the Bearer / x\-api\-key secret for HTTPS. Default: none.
+.TP
+.B tls.bonjour, \-\-tls\-bonjour
+Advertise the HTTPS socket over Bonjour as _oiu._tcp. Default: false.
+.TP
+.B http.port, \-\-http\-port
+Plain HTTP TCP port (loopback by default); cannot match tls.port. Default: none.
+.TP
+.B http.api_key_file, \-\-http\-api\-key\-file
+File containing the API key for the plain HTTP listener. Default: tls.api_key_file when set, else required.
+.TP
+.B http.insecure_address, \-\-http\-insecure\-address
+Bind address for the plain HTTP listener: loopback, lan, tailscale, all or an explicit IP. Default: loopback.
+.SH TUNING SETTINGS
+.TP
+.B queue_size, \-\-queue\-size
+Waiting requests allowed besides the active request. Default: 32.
+.TP
+.B prefill_step_size, \-\-prefill\-step\-size
+Prompt tokens processed per forward pass during prefill. Default: 512, or 2048 on a Mac with 32 GB or more.
+.TP
+.B cache_memory_mb, \-\-cache\-memory\-mb
+Memory in MiB for older prompt caches besides the most recent conversation. Default: 512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+).
+.TP
+.B snapshot_interval, \-\-snapshot\-interval
+Tokens between extra snapshots during long prefills; zero disables them. Default: 16384.
+.TP
+.B mtp, \-\-mtp
+Draft tokens with the checkpoint's MTP head when one is present. Default: true, false for Inkling 2.
+.TP
+.B mtp_drafts, \-\-mtp\-drafts
+Maximum tokens the MTP head drafts per model step, from 1 to 7. Above 1, each step chooses how many. Use 3 for Qwen3.8\-27B. Default: 1.
+.TP
+.B copy_drafts, \-\-copy\-drafts
+Draft tokens by copying repeated spans of the conversation when MTP is active. Default: true.
+.TP
+.B kv_bits, \-\-kv\-bits
+Bit width for plain attention KV caches (16 default, or opt\-in 8 for more context with small measured drift). Default: 16.
+.TP
+.B int8_prefill, \-\-int8\-prefill
+Read long prompts with 8\-bit activations on M5 and newer GPUs (Qwen4 only; faster, with small measured drift). Default: false.
+.TP
+.B prompt_kernels, \-\-prompt\-kernels
+Enabled Qwen4 prompt\-step Metal kernels, comma\-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). Default: all that beat MLX on this GPU.
+.TP
+.B embedding_storage, \-\-embedding\-storage
+Keep lookup\-only tables in the checkpoint file (backed), in memory (resident), or auto. Default: auto.
+.TP
+.B wire_memory, \-\-wire\-memory
+Keep MLX weight and cache buffers wired up to the GPU working set between requests. Default: true.
+.TP
+.B keep_warm_seconds, \-\-keep\-warm\-seconds
+Seconds to keep the GPU awake after the last request; zero disables keep\-warm ticks. Default: 300.
+.TP
+.B keep_warm_on_battery, \-\-keep\-warm\-on\-battery
+Run keep\-warm GPU ticks while the Mac is on battery power. Default: true.
+.TP
+.B record_requests, \-\-record\-requests
+Write full request bodies into requests/ in cache_directory for local replay. Default: false.
+.SH FILES
+.TP
+.I ~/.config/oiu/config.toml
+Main configuration file.
+.TP
+.I ~/Library/Application Support/oiu/endpoint.json
+Versioned discovery file (mode 0600) listing active listener endpoints.
+.TP
+.I ~/Library/Caches/oiu
+Prompt caches, daemon state, and optional recorded requests.
+.SH SEE ALSO
+log(1), launchctl(1)

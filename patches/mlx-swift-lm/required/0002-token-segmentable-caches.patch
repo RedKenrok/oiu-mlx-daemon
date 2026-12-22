@@ -1,0 +1,196 @@
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index 042642e..1eacee6 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -1420,6 +1420,11 @@ public class QuantizedKVCache: BaseKVCache, QuantizedKVCacheProtocol {
+             cache.state = state
+         }
+         cache.metaState = metaState
++        // Joined token segments may have a different token length than the metadata recorded from
++        // the first segment, so derive offset from the restored state arrays when present.
++        if let first = state.first {
++            cache.offset = first.dim(2)
++        }
+         return cache
+     }
+ 
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index c2d590c..28c4c9c 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -478,7 +478,7 @@ final class Qwen4ExpTracedFusion: @unchecked Sendable {
+ /// and the Python model never quantizes these layers' caches. The pooled blocks are not
+ /// saved: they are rebuilt from the raw keys. After an image, the cache also keeps the
+ /// (t, h, w) position of every token, which the blocks rotate to and text continues from.
+-private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCache {
++private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCache, TokenSegmentableKVCache {
+     override class var serializedClassName: String? { "MLXLLM.Qwen4ExpIndexerKeyCache" }
+ 
+     private static let registration: Void = {
+@@ -508,6 +508,10 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
+         }
+     }
+ 
++    /// Keys `[B, T, D]` and, after an image, positions `[B, T, 3]`. The pooled blocks are
++    /// rebuilt from the keys, so they are not part of the state.
++    var isTokenSegmentable: Bool { true }
++
+     private var keys: MLXArray?
+     // `[B, T, 3]` int32 (t, h, w) positions, from the first image on.
+     private var positions: MLXArray?
+diff --git a/Libraries/MLXLMCommon/TokenSegmentableKVCache.swift b/Libraries/MLXLMCommon/TokenSegmentableKVCache.swift
+new file mode 100644
+index 0000000..a00ba94
+--- /dev/null
++++ b/Libraries/MLXLMCommon/TokenSegmentableKVCache.swift
+@@ -0,0 +1,34 @@
++import MLX
++
++/// A cache whose state can be stored in token ranges and joined again.
++///
++/// Every array of its `state` holds one row per token on its second-to-last axis, and
++/// `restore(state:metaState:)` rebuilds the cache from those arrays after any number of tokens,
++/// with `metaState` the same at every length. A store can then cut the state into token ranges,
++/// keep each range once, and join the ranges of a longer conversation without saving the shorter
++/// one again.
++public protocol TokenSegmentableKVCache: KVCache {
++    /// Whether this instance meets the contract. A subclass can keep more state than its parent,
++    /// so a parent type answers only for itself.
++    var isTokenSegmentable: Bool { get }
++}
++
++extension KVCacheSimple: TokenSegmentableKVCache {
++    /// Keys and values `[B, H, T, D]`, with an empty placeholder as metadata.
++    public var isTokenSegmentable: Bool { type(of: self) == KVCacheSimple.self }
++}
++
++extension QuantizedKVCache: TokenSegmentableKVCache {
++    /// Quantized keys, values, scales and optional biases all lay tokens along axis -2.
++    public var isTokenSegmentable: Bool { type(of: self) == QuantizedKVCache.self }
++}
++
++extension CacheList: TokenSegmentableKVCache {
++    /// The children's arrays follow each other in `state`, so the list qualifies when they all do.
++    public var isTokenSegmentable: Bool {
++        type(of: self) == CacheList.self
++            && children.allSatisfy {
++                ($0 as? any TokenSegmentableKVCache)?.isTokenSegmentable == true
++            }
++    }
++}
+diff --git a/Tests/MLXLMTests/Qwen4ExpTests.swift b/Tests/MLXLMTests/Qwen4ExpTests.swift
+index 88598dc..58094c6 100644
+--- a/Tests/MLXLMTests/Qwen4ExpTests.swift
++++ b/Tests/MLXLMTests/Qwen4ExpTests.swift
+@@ -669,6 +669,39 @@ final class Qwen4ExpTests: XCTestCase {
+         XCTAssertTrue((restored[3] as? CacheList)?[1] is any AuxiliaryKVCache)
+     }
+ 
++    /// A store that cuts the attention and indexer caches into token ranges and joins them again
++    /// gives the same cache: the next token's logits are identical.
++    func testTokenSegmentsJoinToTheSameCache() throws {
++        let model = try referenceModel()
++        let tokens = referenceTokens
++        let cache = try model.newCache(parameters: nil)
++        _ = model(tokens[0..., ..<15], cache: cache)
++
++        var joined: [KVCache] = []
++        for layer in cache {
++            guard let segmentable = layer as? any TokenSegmentableKVCache, segmentable.isTokenSegmentable else {
++                XCTAssertTrue(layer is MambaCache)
++                joined.append(try type(of: layer).restore(state: layer.state, metaState: layer.metaState))
++                continue
++            }
++            let state = layer.state.map { array in
++                let axis = array.ndim - 2
++                let pieces = [0 ..< 6, 6 ..< 11, 11 ..< 15].map { range in
++                    array[.ellipsis, range, 0...] * MLXArray(1, dtype: array.dtype)
++                }
++                XCTAssertEqual(array.dim(axis), 15)
++                return concatenated(pieces, axis: axis)
++            }
++            joined.append(try type(of: layer).restore(state: state, metaState: layer.metaState))
++        }
++        XCTAssertTrue(joined.contains { $0 is CacheList })
++
++        let next = tokens[0..., 15 ..< 16]
++        let expected = model(next, cache: cache)
++        let actual = model(next, cache: joined)
++        XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
++    }
++
+     /// Each block is pooled once, and matches pooling every block again at each step,
+     /// also after a trim and a copy.
+     func testPooledBlocksMatchPoolingEveryStep() throws {
+diff --git a/Tests/MLXLMTests/TokenSegmentableKVCacheTests.swift b/Tests/MLXLMTests/TokenSegmentableKVCacheTests.swift
+new file mode 100644
+index 0000000..7e5ccab
+--- /dev/null
++++ b/Tests/MLXLMTests/TokenSegmentableKVCacheTests.swift
+@@ -0,0 +1,66 @@
++// Copyright © 2026 Apple Inc.
++
++import MLX
++import XCTest
++
++@testable import MLXLMCommon
++
++/// Which caches state that they can be stored in token ranges.
++final class TokenSegmentableKVCacheTests: XCTestCase {
++    func testPlainKeysAndValuesQualify() {
++        XCTAssertTrue(KVCacheSimple().isTokenSegmentable)
++    }
++
++    func testQuantizedKeysAndValuesQualify() {
++        XCTAssertTrue(QuantizedKVCache(groupSize: 64, bits: 8).isTokenSegmentable)
++    }
++
++    /// A subclass can keep more state than its parent, so it does not inherit the answer.
++    func testSubclassesDoNotQualify() {
++        XCTAssertFalse(ChunkedKVCache(chunkSize: 4).isTokenSegmentable)
++        XCTAssertFalse(CacheList(KVCacheSimple(), ChunkedKVCache(chunkSize: 4)).isTokenSegmentable)
++    }
++
++    func testAListQualifiesWhenEveryChildDoes() {
++        XCTAssertTrue(CacheList(KVCacheSimple(), KVCacheSimple()).isTokenSegmentable)
++        XCTAssertTrue(CacheList(QuantizedKVCache(groupSize: 64, bits: 8), KVCacheSimple()).isTokenSegmentable)
++        XCTAssertFalse(CacheList(KVCacheSimple(), MambaCache()).isTokenSegmentable)
++        XCTAssertFalse(CacheList(KVCacheSimple(), RotatingKVCache(maxSize: 4)).isTokenSegmentable)
++    }
++
++    /// Keys and values cut at any token and joined again restore the same cache.
++    func testCutAndJoinRestoresTheSameState() throws {
++        let cache = KVCacheSimple()
++        let values = MLXArray((0 ..< 12).map(Float.init)).reshaped([1, 2, 6, 1])
++        _ = cache.update(keys: values, values: values)
++        let state = cache.state.map { array in
++            concatenated(
++                [array[.ellipsis, 0 ..< 2, 0...], array[.ellipsis, 2 ..< 6, 0...]],
++                axis: array.ndim - 2)
++        }
++        let restored = try KVCacheSimple.restore(state: state, metaState: cache.metaState)
++        XCTAssertEqual(restored.offset, 6)
++        for (actual, expected) in zip(restored.state, cache.state) {
++            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
++        }
++    }
++
++    /// Quantized keys, values, scales and biases cut at any token and joined again restore the same cache.
++    func testQuantizedCutAndJoinRestoresTheSameState() throws {
++        let cache = QuantizedKVCache(groupSize: 32, bits: 8)
++        let values = MLXArray((0 ..< (1 * 2 * 6 * 32)).map { Float($0 % 29) * 0.1 }).reshaped([1, 2, 6, 32])
++        _ = cache.updateQuantized(keys: values, values: values)
++        // Simulate restoring a 6-token joined state using the 2-token metadata from the first block.
++        let firstMeta = [String(256), String(2), String(32), String(8)]
++        let state = cache.state.map { array in
++            concatenated(
++                [array[.ellipsis, 0 ..< 2, 0...], array[.ellipsis, 2 ..< 6, 0...]],
++                axis: array.ndim - 2)
++        }
++        let restored = try QuantizedKVCache.restore(state: state, metaState: firstMeta)
++        XCTAssertEqual(restored.offset, 6)
++        for (actual, expected) in zip(restored.state, cache.state) {
++            XCTAssertTrue(arrayEqual(actual, expected).item(Bool.self))
++        }
++    }
++}

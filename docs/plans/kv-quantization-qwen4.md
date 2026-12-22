@@ -1,0 +1,22 @@
+# An 8-bit KV cache for Qwen4
+
+This follows the general 8-bit KV cache (`kv_bits = 8`, [reference](../reference/configuration.md#8-bit-kv-cache-kv_bits--8)). On Qwen3.8 it raised the calibrated window by 45%, but long prompts took 11% longer ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). Start only when Qwen4 needs a longer window than its calibrated 122,880 tokens.
+
+## Why Qwen4 is separate
+
+Qwen4's attention is sparse: an indexer scores blocks of earlier tokens, and attention reads only the picked blocks. The prompt kernels of `speed/0013`, `speed/0014`, and `speed/0019` (attention, the indexer's scores and top-k, and the q and k norms with the rotary) and the decode path read the 16-bit keys and values directly. The indexer also keeps its own key cache, which `TokenSegmentableKVCache` covers through `CacheList`. None of this reads a quantized cache.
+
+## Expected memory and speed gains
+
+- **41.4% less KV memory per token.** In 16-bit, Qwen4 stores `23,200 B/tok` (`20,480 B` of attention keys and values plus `2,720 B` of indexer keys). Quantizing attention keys and values to 8-bit affine (`group_size = 64`, `1.0625 B` per value including scales and biases) shrinks attention K/V by 46.9% to `10,880 B/tok`, bringing total KV storage down to `13,600 B/tok` while leaving the indexer cache in 16-bit. On a 32 GB Mac (25.0 GiB GPU working set with ~20 GB model footprint), this expands the usable context window from ~100,000 tokens toward ~160,000 tokens and cuts SSD turn-cache read and write volume by ~41%.
+- **Lower memory bandwidth in block-sparse attention (when dequantized in-kernel).** As measured in [performance](../technical/performance.md#tensor-unit-attention-based-on-omlx), each 2,048-row block-sparse attention call reads about `8.6 GB` of gathered 16-bit keys and values (`~430 GB/s` on M6) and is strictly memory-bandwidth bound, not compute bound. Reading 8-bit keys and values directly inside the attention kernel and dequantizing them in registers or threadgroup memory cuts DRAM reads nearly in half (`~4.6 GB` per call instead of `~8.6 GB`), which is expected to make long-context sparse prefill and decode faster than 16-bit once in-kernel dequantization is in place.
+- **Why keeping the indexer cache 16-bit protects quality at minimal cost.** The indexer keys are only `11.7%` of total KV bytes (`2,720 B/tok`), yet their dot products select which 512 blocks enter attention. Quantizing indexer keys risks flipping block choices (dropping an entire 4-token block causes far larger logit drift than 8-bit attention rounding) while saving almost no memory.
+
+## Steps
+
+1. **Choose the path (measure pre-dequantization vs in-kernel dequantization).**
+   - **Prototype A (pre-dequantize picked blocks):** Gather and dequantize only the picked blocks into temporary 16-bit buffers before calling the existing attention kernels. This is quick to validate drift and context capacity, but it adds an extra 16-bit write and read (`~17 GB` extra traffic at 2,048 rows), so it is expected to slow down attention.
+   - **Production path (in-kernel 8-bit reads):** Teach the block-sparse attention kernels (`speed/0014` on M1 to M4 and `speed/0019` on M5 and newer) and Qwen4 decode attention to load packed `uint8` keys and values with their per-64-element scales and biases and dequantize inside the tile loader. Because gathered attention is bandwidth-bound on K/V loads, halving the bytes fetched per block is expected to speed up long-context attention while keeping the 41.4% memory reduction. Keep new kernels in their own file behind a `Qwen4PromptKernels` switch (see [development](../technical/development.md#dependencies)).
+2. **Keep the indexer cache 16-bit.** Leave the indexer key cache unquantized (`2,720 B/tok`) unless Mac mini (M6, 32 GB) profiling shows a reason to compress it, because preserving exact block selection keeps output drift low.
+3. **Turn cache and SSD cache.** `CacheList` with quantized children must trim, branch, and segment like today's. The layout hash keeps 8-bit and 16-bit chains apart, and SSD restore benefits automatically from ~41% smaller block files.
+4. **Measure** the drift, the indexer's block choices against the 16-bit cache (a changed block choice changes the answer more than rounding does), the context window from calibration, decode and prefill speed, and the uio task evaluation suite, as in the first plan.
