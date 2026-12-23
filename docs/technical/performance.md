@@ -191,6 +191,8 @@ A dense 30B model, so every token reads all the weights. Requests through the da
 
 - **The effort decides the waiting time.** One small riddle took 137 and 121 reasoning tokens at `low`, and 623 and 674 at `xhigh`, the default. That is about 25 against 75 to 107 seconds.
 - **Both follow a tool task.** Each listed a folder, read a file and answered in three requests. Both described the three images in `comparisons/images/` correctly.
+- **A large image and a long text fit together.** A prompt of 32,852 tokens, of which 4,096 are one image of 1,792 by 1,792 pixels, peaked at 24 GB with oQ4e, within the default working set of 26.8 GB.
+- **oiu needs less memory than oMLX for long text.** oiu loads the vision encoder only for images, so a text prompt of 19,101 tokens peaks at 19 GB with oQ4e. oMLX 0.8.9 holds 20 GB before the prompt, and its memory guard stopped the same prompt at 17,440 tokens while other programs were open.
 
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
@@ -393,7 +395,7 @@ One attempt per task cannot separate two settings that differ by one task. The t
 | Muse-Glimmer-1.5-30B-MLX-4bit | 0.25 / 0.27 | 0.13 / 0.16 | 0.20 / 0.25 | 0.24 / 0.30 | no head |
 | Muse-Glimmer-1.5-30B-oQ4e | 0.22 / 0.25 | 0.258 / 0.128 | 0.19 / 0.23 | 0.33 / 0.28 | no head |
 
-Muse-Glimmer-1.5-30B-oQ4e misses the branch limit by 1% (0.2583 against 0.2563), so the test reports a failure there, which is accepted. On conv08, where 13,610 of 14,118 tokens came from the cache and its window of 2,048 tokens is full, it passes with 1.14 against a noise of 2.27.
+Muse-Glimmer-1.5-30B-oQ4e misses the branch limit by 1% (0.2583 against 0.2563), so the test reports a failure there. The cache is exact: a fresh read that splits the prompt at the same positions gives the same numbers bit for bit, so the difference is only the rounding of other chunk sizes. On conv08, where 13,610 of 14,118 tokens came from the cache and its window of 2,048 tokens is full, it passes with 1.14 against a noise of 2.27.
 
 Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 tokens:
 
@@ -428,8 +430,10 @@ oiu's greedy answers to three images, scored by oMLX 0.8.8 on the same weights (
 | Qwen4-35B-A3B-oQ4e-mtp | 0.027 to 0.036 | 0.45 (0.88) / 0.92 (3.14) / 0.81 (1.13) |
 | Qwen3.8-27B-OptiQ-4bit | 0.006 to 0.014 | 0.38 (0.25) / 0.12 (0.21) / 0.09 (0.28) |
 | Inkling-2-Mini-oQ4e-mtp | 0.011 to 0.024 | 0.48 (0.37) / 0.22 (0.47) / 0.16 (0.23) |
+| Muse-Glimmer-1.5-30B-oQ4e | 0.0002 or less | 0.003 (0.001) / 0.001 (0.001) / 0.006 (0.001) |
+| Muse-Glimmer-1.5-30B-MLX-4bit | 0.005 to 0.010 | 0.25 (0.07) / 0.08 (0.03) / 0.16 (0.02) |
 
-Three of the nine answers pass the strict check. The other six miss it at one or two positions where the two best tokens are close together. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
+Muse Glimmer is scored by oMLX 0.8.9. Four of the fifteen answers pass the strict check. The others miss it at a few positions. The mean differences are small, and the one changed top token of Muse Glimmer has a lead of only 0.25. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
 
 ### Embeddings
 
