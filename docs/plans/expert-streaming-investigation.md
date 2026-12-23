@@ -57,7 +57,7 @@ Magnitude used a 4,096-token prompt and draft tokens. Its 2-bit file is about ha
 
 ### 1. Stream Qwen4 with oMLX
 
-Send the six requests of `Tests/Fixtures/qwen4-session/` in order with `comparisons/stream-time.sh`, and one cold prompt of about 21,000 tokens from `comparisons/source-prompt.sh`. For decode, prefill, the second turn and the footprint, `OMLX_MODEL_SETTINGS='{"moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.35}' comparisons/readme-bench.sh Qwen4-35B-A3B-oQ4e-mtp omlx` does a whole run. Use these settings:
+Send the six requests of `Tests/Fixtures/qwen4-session/` in order with `comparisons/stream-time.sh`, and one cold prompt of about 21,000 tokens from `comparisons/source-prompt.sh`. For decode, prefill, the second turn and the footprint, `OMLX_MODEL_SETTINGS='{"moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.35}' comparisons/readme-bench.sh Qwen4-35B-A3B-oQ4e-mtp omlx` does a whole run. Set `qwen4_ple_ssd_offload` to true in every run: otherwise oMLX moves the n-gram table into memory when enough experts are gone, and the runs differ in more than one way. Set `mtp_enabled` for the runs with and without the MTP head. Use these settings:
 
 | Run | `moe_expert_offload_enabled` | `moe_expert_offload_resident_fraction` |
 | --- | --- | --- |
@@ -79,7 +79,7 @@ Then give Mistral and Qwen4 the same real uio tasks, and compare the results. A 
 
 Stop here if Mistral misses any of these limits with oMLX, unless steps 1 and 2 show a clear cause that oiu can avoid:
 
-| Measure | Proposed limit |
+| Measure | Limit |
 | --- | --- |
 | Decode | At least 15 tokens per second |
 | First token of a cold 21,000-token prompt | At most 120 s |
@@ -87,7 +87,7 @@ Stop here if Mistral misses any of these limits with oMLX, unless steps 1 and 2 
 | Answers | Better than Qwen4 on at least some of the uio tasks |
 | Swap | Does not grow |
 
-The limits are a starting point. The user confirms them before step 1, so that the results do not shape them.
+The limits are fixed before step 1, so that the results do not shape them.
 
 ### 4. Record which experts Qwen4 picks
 
