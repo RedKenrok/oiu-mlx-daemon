@@ -12,7 +12,7 @@ In `MTPSpeculativeTokenIterator.speculateRound()`, two GPU idle gaps slowed spec
 ## The change
 
 - **Asynchronous drafter commit.** Immediately calls `asyncEval(drafterArrays)` right after `statefulDrafter.commitDrafterState(...)` so the GPU evaluates the drafter commit and next-round seed token in parallel with cache reconciliation and host token streaming. Because `commitDrafterState` already happened before `pendingTokens` drained, early stops (`maxTokens`, stop sequences, client cancellation) keep exact rewind and continuation boundaries.
-- **One-readback sampled verification.** Extends `verifyBySpeculativeSampling` and the sampled fallback branch to use `processDrafts` when `processor.supportsDraftReplay == true`, evaluating all `numDraft + 1` rows in one GPU readback and calling `processor.didSample` and `recordLogProbabilities` only for the emitted prefix. Non-replayable processors keep the sequential path.
+- **One-readback sampled verification.** Extends `verifyBySpeculativeSampling` and the sampled fallback branch to use `processDrafts` when `processor.supportsDraftReplay == true`, evaluating all `numDraft + 1` rows in one GPU readback and calling `processor.didSample` and `recordLogProbabilities` only for the emitted prefix. Non-replayable processors keep the sequential path. When the request asks for the model's own log probabilities, the batched calls pass `keepingInput`, as upstream does (#903), so a processor that writes into its input does not change the reported values.
 
 ## Checks
 

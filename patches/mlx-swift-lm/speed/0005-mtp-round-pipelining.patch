@@ -1,8 +1,8 @@
 diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
-index 85bfd2c..2ad696e 100644
+index 99315bc..71182ae 100644
 --- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
 +++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
-@@ -871,6 +871,40 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -884,6 +884,42 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
              (accepted, emittedFinalToken) = verifyBySpeculativeSampling(
                  logits: mainLogits[0, verifyStart ..< (verifyStart + numDraft + 1), 0...],
                  drafts: flatDraftTokens, proposal: proposal, sampler: proposalSampler)
@@ -13,7 +13,9 @@ index 85bfd2c..2ad696e 100644
 +            if replay, let processor {
 +                logits = processDrafts(modelLogits, drafts: flatDraftTokens, processor: processor)
 +            } else {
-+                logits = processor?.process(logits: modelLogits) ?? modelLogits
++                logits =
++                    processor?.process(logits: modelLogits, keepingInput: reportsModelLogits)
++                    ?? modelLogits
 +            }
 +            var sampledRows = [MLXArray]()
 +            sampledRows.reserveCapacity(numDraft + 1)
@@ -43,7 +45,7 @@ index 85bfd2c..2ad696e 100644
          } else {
              eval(flatDraftTokens)
              let draftTokensList = flatDraftTokens.asArray(Int.self)
-@@ -950,6 +984,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -963,6 +999,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
                  state: &currentDrafterState,
                  sampler: drafterSampler)
              drafterState = currentDrafterState
@@ -56,13 +58,14 @@ index 85bfd2c..2ad696e 100644
          }
  
          let rejected = numDraft - accepted
-@@ -1017,9 +1057,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1030,10 +1072,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          let distribution = proposals.distribution
          let randomState = proposals.randomState
  
 -        // A stateless processor lets every row be decided with one readback.
 -        if processor == nil || processor is SuppressTokensProcessor {
--            let logits = processor?.process(logits: rows) ?? rows
+-            let logits =
+-                processor?.process(logits: rows, keepingInput: reportsModelLogits) ?? rows
 +        // A stateless or draft-replayable processor lets every row be decided with one readback.
 +        if processor == nil || processor is SuppressTokensProcessor
 +            || processor?.supportsDraftReplay == true
@@ -72,12 +75,13 @@ index 85bfd2c..2ad696e 100644
 +            if replay, let processor {
 +                logits = processDrafts(rows, drafts: drafts, processor: processor)
 +            } else {
-+                logits = processor?.process(logits: rows) ?? rows
++                logits =
++                    processor?.process(logits: rows, keepingInput: reportsModelLogits) ?? rows
 +            }
              let target = distribution.logProbabilities(logits: logits)
              let decisions = speculativeSamplingDecisions(
                  target: target[..<numDraft], proposal: proposal, drafts: drafts,
-@@ -1032,11 +1080,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1046,11 +1096,18 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
              ]).asArray(Int.self)
              let accepted = (0 ..< numDraft).first { values[numDraft + $0] == 0 } ?? numDraft
              let tokens = Array(values[..<accepted]) + [values[2 * numDraft + accepted]]
@@ -98,10 +102,10 @@ index 85bfd2c..2ad696e 100644
  
          // Other processors see each emitted token before the next row.
 diff --git a/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift b/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift
-index 2939795..27de9cd 100644
+index 6b972a3..507f879 100644
 --- a/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift
 +++ b/Tests/MLXLMTests/MTPSpeculativeTokenIteratorTests.swift
-@@ -1015,7 +1015,7 @@ func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly(
+@@ -1034,7 +1034,7 @@ func testMTPVerifyLoopMutatesClassProcessorForEmittedTokensOnly(
      #expect(iter.acceptedCount == 1, "only draft[0] matched")
  
      #expect(iter._processorForTesting as? EmissionLog === emissionLog)
@@ -110,7 +114,7 @@ index 2939795..27de9cd 100644
      #expect(
          emissionLog.recordedTokens == [5, 9],
          "recordedTokens=\(emissionLog.recordedTokens) — expected one accepted draft and one correction only"
-@@ -2126,3 +2126,150 @@ func testDiscardingAGeneratedTokenDoesNotMoveTheTimeline() throws {
+@@ -2145,3 +2145,150 @@ func testDiscardingAGeneratedTokenDoesNotMoveTheTimeline() throws {
      #expect(timeline >= prompt.count + emitted - 1)
      #expect(iter.mainCacheStorage.nativeAttentionOffsetsAreAligned)
  }

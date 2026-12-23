@@ -23,7 +23,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 |---|---|
 | MacBook Air (M1, 8 GB) | Apple M1, 8 GB of memory, macOS 27.2.1. It has no fan, so long runs can slow down from heat. |
 | Mac mini (M6, 32 GB) | Apple M6 with a 12-core GPU, 32 GB of memory, macOS 27.2.1. The GPU working set is 26.8 GB with the macOS default (`iogpu.wired_limit_mb` 0). |
-| mlx-swift-lm | `4ad9076` with the patches in `patches/`, mlx-swift 0.33.1, MLX `cfc675e` (0.32.5). Sections that used an older commit say so. |
+| mlx-swift-lm | `4ad9076` with the patches in `patches/`, mlx-swift 0.33.1, MLX `cfc675e` (0.32.5). Sections that used another commit say so. The pin has since moved to `0566fdf`, where only the [turn cache test](#correctness) was run again. |
 | mlx-lm | 0.32.2 with MLX 0.32.5 (Homebrew) on the MacBook Air (M1, 8 GB), 0.32.3.dev8 (from oMLX) on the Mac mini (M6, 32 GB) |
 | oMLX | 0.8.6rc1 for speed, 0.8.8 for image and embedding answers |
 
@@ -372,7 +372,7 @@ One attempt per task cannot separate two settings that differ by one task. The t
 
 [Correctness checks](correctness.md) explains the method: a difference may be up to twice the noise.
 
-`PromptCacheCorrectnessTests` on real models on the Mac mini (M6, 32 GB) (22 December 2026). Each cell holds the largest difference and the noise:
+`PromptCacheCorrectnessTests` on real models on the Mac mini (M6, 32 GB) (22 December 2026). Qwen3.5-9B and Qwen4 gave the same numbers again with mlx-swift-lm `0566fdf` (23 December 2026). Each cell holds the largest difference and the noise:
 
 | Model | Memory and SSD hit | Branch | Image hit | Other image | MTP |
 |---|---|---|---|---|---|
