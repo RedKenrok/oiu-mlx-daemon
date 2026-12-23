@@ -49,7 +49,7 @@ A release is made on a Mac, with one command on a clean and pushed `main`:
 make publish VERSION=0.1.0
 ```
 
-There is no CI. GitHub's macOS runners took hours to get, and their small virtual machines failed on timing and GPU limits that no real Mac has. `scripts/publish.sh` works in this order, so nothing reaches GitHub before every check has passed:
+There is no CI, because the GPU and timing tests need a real Mac. `scripts/publish.sh` works in this order, so nothing reaches GitHub before every check has passed:
 
 1. It checks the version, the branch, the working tree, the tag and the write access to GitHub. The version is `X.Y.Z`, or `X.Y.Z-rc.N` for a prerelease.
 2. It runs `make check` and `make package` with the version and the full commit ID, so the archive holds the program that passed the checks.
