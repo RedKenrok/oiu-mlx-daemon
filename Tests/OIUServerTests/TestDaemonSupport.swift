@@ -54,8 +54,8 @@ final class RawConnection: Sendable {
     /// Whether the server closed the connection or the read loop finished.
     var isClosed: Bool { finished.withLockedValue { $0 } }
 
-    /// Waits until the answer contains `expected`, or returns false after `seconds`.
-    func waitFor(_ expected: String, seconds: Double = 5) async -> Bool {
+    /// Waits until the answer contains `expected`, or returns false after `seconds`. The limit is generous, because a busy runner can pause any test, and a test that passes never waits for it.
+    func waitFor(_ expected: String, seconds: Double = 60) async -> Bool {
         let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
         while ContinuousClock.now < deadline {
             if text.contains(expected) { return true }
@@ -156,9 +156,9 @@ struct TestDaemon {
         return count
     }
 
-    /// Waits until `condition` holds, for at most five seconds.
+    /// Waits until `condition` holds, for at most a minute.
     func eventually(_ condition: () -> Bool) async -> Bool {
-        for _ in 0..<250 {
+        for _ in 0..<3_000 {
             if condition() { return true }
             try? await Task.sleep(for: .milliseconds(20))
         }

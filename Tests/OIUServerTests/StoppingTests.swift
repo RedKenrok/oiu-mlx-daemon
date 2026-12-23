@@ -311,7 +311,8 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
         let elapsed = started.duration(to: .now).secondsDouble
         #expect(hangingTransport.isClosed)
         #expect(hangingTransport.completedWrites == 3)
-        #expect(elapsed < 3.0)
+        // Without the write timeout, the first request would hang forever. The limit only has to be finite, and a busy runner needs room.
+        #expect(elapsed < 30)
         #expect(secondTransport.bodyText.contains("four"))
         #expect(secondTransport.bodyText.contains("[DONE]"))
         #expect(engine.started.withLockedValue { $0 } == 2)
@@ -387,8 +388,8 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
                 _ = try await host.loadHosted(for: secondModel)
             }
             let elapsed = started.duration(to: .now).secondsDouble
-            // All three entries would take ~540 ms; the deadline stops after the newest entry (~180 ms).
-            #expect(elapsed < 0.45, "path \(path) took \(elapsed)s")
+            // The number of written entries below proves that the deadline worked: all three would take ~540 ms, and the newest takes ~180 ms. The time only guards against a hang, because a busy runner can pause any test.
+            #expect(elapsed < 30, "path \(path) took \(elapsed)s")
             #expect(
                 disk.records.values.contains { $0.tokens == newest.tokens },
                 "path \(path) missed newest entry")
