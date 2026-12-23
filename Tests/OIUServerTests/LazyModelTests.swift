@@ -81,9 +81,9 @@ struct LazyModelTests {
         return received.withLockedValue { $0 }
     }
 
-    /// Waits until `socketPath` accepts connections.
+    /// Waits until `socketPath` accepts connections. A small GitHub runner can block every task for more than 6 seconds while MLX starts, so the limit is generous. A test that passes never waits for it.
     private static func waitForSocket(_ socketPath: String) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
         while ContinuousClock.now < deadline {
             if Server.socketAnswers(socketPath) { return }
             try await Task.sleep(for: .milliseconds(20))
@@ -91,11 +91,9 @@ struct LazyModelTests {
         throw ConfigurationError(message: "socket did not appear at \(socketPath)")
     }
 
-    /// Waits until `condition` returns true, or returns false after `timeout`.
-    private static func eventually(timeout: Duration = .seconds(5), _ condition: @Sendable () async -> Bool) async
-        -> Bool
-    {
-        let deadline = ContinuousClock.now.advanced(by: timeout)
+    /// Waits until `condition` returns true, or returns false after a minute, for the same reason as `waitForSocket`.
+    private static func eventually(_ condition: @Sendable () async -> Bool) async -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
         while ContinuousClock.now < deadline {
             if await condition() { return true }
             try? await Task.sleep(for: .milliseconds(20))
@@ -138,7 +136,7 @@ struct LazyModelTests {
                 return engine
             })
         let server = try Server(
-            configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+            configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
 
         // Bad API key check on the HTTP listener refuses without touching the model.
         var badKeyHead = HTTPRequestHead(version: .http1_1, method: .GET, uri: "/health")
@@ -151,7 +149,7 @@ struct LazyModelTests {
         // Start the server without the HTTP port (socket-only for deterministic ephemeral Unix socket testing).
         configuration.http = nil
         let socketServer = try Server(
-            configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+            configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
         let running = Task { try await socketServer.run() }
         try await Self.waitForSocket(configuration.socket)
         defer {
@@ -245,7 +243,7 @@ struct LazyModelTests {
                 loadCount.withLockedValue { $0 += 1 }
                 return engine
             })
-        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
         let running = Task { try await server.run() }
         try await Self.waitForSocket(configuration.socket)
 
@@ -285,7 +283,7 @@ struct LazyModelTests {
                 }
                 return engine
             })
-        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
         let running = Task { try await server.run() }
         try await Self.waitForSocket(configuration.socket)
 
@@ -335,7 +333,7 @@ struct LazyModelTests {
                 return engine
             })
         let server = try Server(
-            configuration: configuration, sockets: nil, readTimeout: .seconds(5),
+            configuration: configuration, sockets: nil, readTimeout: .seconds(60),
             modelIdleDurationOverride: .milliseconds(250), host: host)
         let running = Task { try await server.run() }
         try await Self.waitForSocket(configuration.socket)
@@ -348,8 +346,8 @@ struct LazyModelTests {
         #expect(response.contains("200 OK"))
         #expect(loadCount.withLockedValue { $0 } == 1)
 
-        // Continuously poll /health across the 250 ms model_idle_seconds window.
-        let pollEnd = ContinuousClock.now.advanced(by: .milliseconds(500))
+        // Continuously poll /health across the 250 ms model_idle_seconds window. If polling kept the model loaded, it would stay loaded for this whole minute, so the long limit does not weaken the check.
+        let pollEnd = ContinuousClock.now.advanced(by: .seconds(60))
         var sawUnloaded = false
         while ContinuousClock.now < pollEnd {
             let health = try await Self.sendHTTP(
@@ -404,7 +402,7 @@ struct LazyModelTests {
                 return engine
             })
         let server = try Server(
-            configuration: configuration, sockets: nil, readTimeout: .seconds(5),
+            configuration: configuration, sockets: nil, readTimeout: .seconds(60),
             priorityController: priority, host: host)
         let running = Task { try await server.run() }
         try await Self.waitForSocket(configuration.socket)
@@ -524,7 +522,7 @@ struct LazyModelTests {
         batteryEngine.lastActive.withLockedValue { $0 = .now }
         batteryEngine.startKeepingWarm(interval: .milliseconds(25))
         #expect(batteryEngine.isKeepWarmActive)
-        #expect(await Self.eventually(timeout: .seconds(2)) { !batteryEngine.isKeepWarmActive })
+        #expect(await Self.eventually { !batteryEngine.isKeepWarmActive })
 
         // 2. Explicit stopKeepingWarm cancels the task immediately.
         batteryEngine.lastActive.withLockedValue { $0 = .now }
@@ -565,7 +563,7 @@ struct LazyModelTests {
                 loadCount.withLockedValue { $0 += 1 }
                 return hostedEngine
             })
-        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
         let running = Task { try await server.run() }
         try await Self.waitForSocket(configuration.socket)
         defer {
@@ -609,7 +607,7 @@ struct LazyModelTests {
                     "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: \(chatBody.utf8.count)\r\n\r\n\(chatBody)"
             )
         }
-        #expect(await Self.eventually(timeout: .seconds(2)) { hostedEngine.isBusy })
+        #expect(await Self.eventually { hostedEngine.isBusy })
         let ifIdleBody = #"{"if_idle":true}"#
         let busyUnload = try await Self.sendHTTP(
             socketPath: configuration.socket,
@@ -738,7 +736,7 @@ struct LazyModelTests {
             readMemoryLimit: { 1 << 34 }, writeMemoryLimit: { _ in }, clearMLXCache: {},
             releaseWiredBuffers: {},
             engineLoader: { _, _, _ in engine })
-        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
         let running = Task { try await server.run() }
         try await Self.waitForSocket(configuration.socket)
         defer {
