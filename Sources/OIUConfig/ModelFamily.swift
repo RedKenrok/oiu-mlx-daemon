@@ -31,7 +31,7 @@ public struct TemplateThinkingResult: Equatable, Sendable {
 /// Selected once from the checkpoint's `config.json` (`model_type` and `architectures`) and logged
 /// at model load (`model family: ...`).
 public protocol ModelFamily: Sendable {
-    /// Short stable identifier logged at load (for example `"qwen35"`, `"qwen4"`, `"inkling2"`, `"gemma"`, `"generic"`).
+    /// Short stable identifier logged at load (for example `"qwen35"`, `"qwen4"`, `"inkling2"`, `"muse_glimmer"`, `"gemma"`, `"generic"`).
     var identifier: String { get }
     /// Human-readable family name used in user-facing descriptions.
     var displayName: String { get }
@@ -79,6 +79,14 @@ public protocol ModelFamily: Sendable {
     /// True when this family emits Qwen XML tool calls (`<tool_call>\n<function=NAME>\n<parameter=KEY>...`)
     /// so forced named tool calls can constrain parameter tags and typed values against the tool schema.
     var supportsQwenXMLToolSchema: Bool { get }
+
+    /// True when this family addresses every message to a recipient (`to=user<|message|>...`), so a
+    /// forced tool call or structured answer must start after the header of the right frame.
+    var writesRecipientFrames: Bool { get }
+
+    /// True when the family's tool-call parser refuses a call that leaves out a required field, even
+    /// when the field accepts `null`.
+    var toolParserRejectsMissingNullableArguments: Bool { get }
 }
 
 extension ModelFamily {
@@ -143,6 +151,12 @@ extension ModelFamily {
         (preferredToolCallFormat == "json" || preferredToolCallFormat == "gemma") ? "}\n</tool_call>" : nil
     }
 
+    /// Most families write the answer and tool calls without a recipient.
+    public var writesRecipientFrames: Bool { false }
+
+    /// Most tool-call parsers accept a call without all required fields.
+    public var toolParserRejectsMissingNullableArguments: Bool { false }
+
     /// True for Qwen XML families (`qwen3_5`), whose forced named tool calls accept Qwen XML parameter constraints.
     public var supportsQwenXMLToolSchema: Bool {
         preferredToolCallFormat == "qwen3_5"
@@ -180,6 +194,12 @@ public enum ModelFamilyRegistry {
             || normalizedArchitectures.contains(where: { $0.contains("inkling2") })
         {
             return Inkling2Family()
+        }
+        // Not `muse` alone: other Muse models do not share these conventions.
+        if normalizedType.hasPrefix("muse_glimmer")
+            || normalizedArchitectures.contains(where: { $0.contains("museglimmer") })
+        {
+            return MuseGlimmerFamily()
         }
         if normalizedType.hasPrefix("gemma")
             || normalizedType == "diffusion_gemma"

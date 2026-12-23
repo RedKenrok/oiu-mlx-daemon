@@ -304,15 +304,26 @@ public struct InlineImage: Sendable, Equatable {
         }
         let yScale = Double(targetHeight) / Double(srgbImage.extent.height)
         let xScale = Double(targetWidth) / Double(srgbImage.extent.width)
-        let scaleFilter = CIFilter.bicubicScaleTransform()
-        scaleFilter.inputImage = srgbImage
-        scaleFilter.scale = Float(yScale)
-        scaleFilter.aspectRatio = Float(xScale / yScale)
-        if filter == .catmullRom {
-            scaleFilter.parameterB = 0.0
-            scaleFilter.parameterC = 0.5
+        let scaled: CIImage?
+        switch filter {
+        case .lanczos:
+            let scaleFilter = CIFilter.lanczosScaleTransform()
+            scaleFilter.inputImage = srgbImage
+            scaleFilter.scale = Float(yScale)
+            scaleFilter.aspectRatio = Float(xScale / yScale)
+            scaled = scaleFilter.outputImage
+        case .bicubic, .catmullRom:
+            let scaleFilter = CIFilter.bicubicScaleTransform()
+            scaleFilter.inputImage = srgbImage
+            scaleFilter.scale = Float(yScale)
+            scaleFilter.aspectRatio = Float(xScale / yScale)
+            if filter == .catmullRom {
+                scaleFilter.parameterB = 0.0
+                scaleFilter.parameterC = 0.5
+            }
+            scaled = scaleFilter.outputImage
         }
-        guard let scaledOutput = scaleFilter.outputImage else {
+        guard let scaledOutput = scaled else {
             throw APIError.invalidRequest("Image data could not be scaled.")
         }
         let exactRect = CGRect(x: 0, y: 0, width: targetWidth, height: targetHeight)

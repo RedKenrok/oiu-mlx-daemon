@@ -13,6 +13,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
 | Inkling 2 decode | Inkling-2-Mini-oQ4e-mtp, Mac mini (M6, 32 GB) | 33.0 to 36.4 tok/s, without drafts | [Inkling 2](#inkling-2-on-the-mac-mini-m6-32-gb) |
+| Muse Glimmer decode | Muse-Glimmer-1.5-30B, Mac mini (M6, 32 GB) | 6.5 to 9.6 tok/s | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
 | Idle memory under launchd | Any model | About 0 MB, against about 415 MB for oMLX in headless mode | [Start on demand](#start-on-demand) |
@@ -181,6 +182,21 @@ Inkling-2-Mini-oQ4e-mtp loads in 2.3 to 4.6 s and holds 15.6 GB, plus 0.44 GB wi
 
 - **Drafts do not pay off yet.** A step of 2 to 8 tokens takes twice as long as a step of 1, because only single tokens use the fused decode kernels. The head also always computes its whole block of 8. Decode kernels for 2 to 8 tokens would change this.
 - **The turn cache works, the SSD cache is off.** In a live conversation, the third turn reused 803 of 930 tokens. The SSD cache cannot store layers that combine attention keys with convolution states.
+
+## Muse Glimmer 1.5 on the Mac mini (M6, 32 GB)
+
+A dense 30B model, so every token reads all the weights. Requests through the daemon at temperature 0, one run each (23 December 2026):
+
+| | Muse-Glimmer-1.5-30B-MLX-4bit | Muse-Glimmer-1.5-30B-oQ4e |
+|---|---|---|
+| Load | 3.6 s | 3.5 s |
+| Weights without / with the vision encoder | 15.7 / 19.5 GB | 16.7 / 20.6 GB |
+| Decode | 6.5 to 9.6 tok/s | 6.8 to 9.1 tok/s |
+| Fresh prompt of 14,116 tokens | 63.4 s (223 tok/s) | 59.8 s (236 tok/s) |
+| Next turn, 14,114 of 14,130 tokens reused | 0.60 s | 0.62 s |
+
+- **The effort decides the waiting time.** One small riddle took 137 and 121 reasoning tokens at `low`, and 623 and 674 at `xhigh`, the default. That is about 25 against 75 to 107 seconds.
+- **Both follow a tool task.** Each listed a folder, read a file and answered in three requests. Both described the three images in `comparisons/images/` correctly.
 
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
@@ -381,6 +397,10 @@ One attempt per task cannot separate two settings that differ by one task. The t
 | Qwen3.8-27B-OptiQ-4bit | 0.25 / 0.31 | 0.43 / 0.67 | 0.25 / 0.47 | 0.25 / 0.37 | 0.19 / 0.13 |
 | Qwen4-35B-A3B-oQ4e-mtp | 1.90 / 1.44 | 1.36 / 2.35 | 1.47 / 2.49 | 2.33 / 2.87 | 2.56 / 2.44 |
 | Inkling-2-Mini-oQ4e-mtp (memory only) | 1.55 / 3.00 | 0.66 / 1.57 | 1.74 / 5.65 | 5.51 / 5.71 | 1.15 / 2.96 |
+| Muse-Glimmer-1.5-30B-MLX-4bit | 0.25 / 0.27 | 0.13 / 0.16 | 0.20 / 0.25 | 0.24 / 0.30 | no head |
+| Muse-Glimmer-1.5-30B-oQ4e | 0.22 / 0.25 | 0.258 / 0.128 | 0.19 / 0.23 | 0.33 / 0.28 | no head |
+
+Muse-Glimmer-1.5-30B-oQ4e misses the branch limit by 1% (0.2583 against 0.2563), so the test reports a failure there, which is accepted. On conv08, where 13,610 of 14,118 tokens came from the cache and its window of 2,048 tokens is full, it passes with 1.14 against a noise of 2.27.
 
 Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 tokens:
 
@@ -389,6 +409,7 @@ Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 
 | Qwen3.5-0.8B, conv03 | 0.50 (0.97) | 0 |
 | Qwen3.5-0.8B, conv08 | 0.65 (1.25) | 0 |
 | Qwen3.5-4B, conv03 | 2.00 (3.25) | 0 |
+| Muse-Glimmer-1.5-30B-MLX-4bit, conv06 (7,154 tokens, 64 answer tokens) | 0.92 (2.27) | 0 |
 
 - **Qwen3.8 passes too,** on conv03 and conv08, with answer steps of 1 and 2 tokens. No top token changes where its lead is above the noise.
 - **Qwen4 is checked against itself,** because mlx-lm cannot load it in 32 GB. The prompt kernels were compared with a run without them over 4,000 prompt tokens. The largest difference was 3.13 against a limit of 3.75, and no top token changed. Decode steps of 8 and 16 tokens also pass.
@@ -397,7 +418,7 @@ Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 
 
 ### Chat templates
 
-oiu's rendering gives the same text and the same tokens as Python `transformers` for all 9 conversations in `Tests/Fixtures/conversations/` that both can render. mlx-swift-lm's own path differs in all 8 conversations with tools, because swift-jinja sorts the keys of plain Swift dictionaries. The tenth conversation has a `system` message in the middle, which the template refuses, so the daemon turns it into a user message.
+oiu's rendering gives the same text and the same tokens as Python `transformers` for all 9 conversations in `Tests/Fixtures/conversations/` that both can render. mlx-swift-lm's own path differs in all 8 conversations with tools, because swift-jinja sorts the keys of plain Swift dictionaries. The tenth conversation has a `system` message in the middle, which the template refuses, so the daemon turns it into a user message. Muse Glimmer's template accepts it, and all 10 conversations render to the same text and tokens as in Python.
 
 For Qwen4, the tokens equal those of the checkpoint's own encoder for all six session turns and four effort requests.
 

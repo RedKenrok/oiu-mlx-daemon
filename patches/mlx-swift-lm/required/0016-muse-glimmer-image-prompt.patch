@@ -1,0 +1,101 @@
+diff --git a/Libraries/MLXVLM/Models/MuseGlimmer.swift b/Libraries/MLXVLM/Models/MuseGlimmer.swift
+index 6e7b55f..13a6d1c 100644
+--- a/Libraries/MLXVLM/Models/MuseGlimmer.swift
++++ b/Libraries/MLXVLM/Models/MuseGlimmer.swift
+@@ -1418,7 +1418,7 @@ func museSmartResize(height: Int, width: Int, factor: Int, maxTokens: Int) -> (I
+     return (best.0 * factor, best.1 * factor)
+ }
+ 
+-public struct MuseGlimmerProcessor: UserInputProcessor {
++public struct MuseGlimmerProcessor: UserInputProcessor, ImagePromptPreparing {
+     private let config: MuseGlimmerProcessorConfiguration
+     private let tokenizer: any Tokenizer
+ 
+@@ -1511,7 +1511,7 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
+ 
+         let messages = Qwen2VLMessageGenerator().generate(
+             from: input.removingSpecialTokenLabels(using: tokenizer))
+-        var promptTokens = try tokenizer.applyChatTemplate(
++        let promptTokens = try tokenizer.applyChatTemplate(
+             messages: messages, tools: input.tools, additionalContext: input.additionalContext)
+ 
+         guard !input.images.isEmpty else {
+@@ -1523,14 +1523,25 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
+             return LMInput(text: .init(tokens: promptArray))
+         }
+ 
+-        let processed = try input.images.map {
+-            try preprocess(image: $0.asCIImage(), processing: input.processing)
++        let prepared = try prepareImages(
++            input.images.map { try $0.asCIImage() }, in: promptTokens, processing: input.processing)
++        return LMInput(
++            text: .init(tokens: MLXArray(prepared.tokens).expandedDimensions(axis: 0)),
++            image: prepared.processedImage
++        )
++    }
++
++    /// Expands each `<|patch|>` of the template into `<|image_start|>`, one `<|patch|>` per
++    /// merged token, and `<|image_end|>`. The ranges cover only the `<|patch|>` tokens.
++    public func prepareImages(
++        _ images: [CIImage], in tokens: [Int], processing: UserInput.Processing?
++    ) throws -> PreparedImagePrompt {
++        guard !images.isEmpty else {
++            throw VLMError.processing("There are no images to prepare")
+         }
+-        let pixels = concatenated(processed.map { $0.0 })
++        let processed = try images.map { try preprocess(image: $0, processing: processing) }
+         let frames = processed.map { $0.1 }
+ 
+-        // The template emits one `<|patch|>` per image; expand each into
+-        // `<|image_start|>`, one `<|patch|>` per merged token, `<|image_end|>`.
+         let imageTokenId = tokenId("<|patch|>", default: Self.defaultImageTokenId)
+         let imageStartTokenId = tokenId(
+             "<|image_start|>", default: Self.defaultImageStartTokenId)
+@@ -1538,34 +1549,34 @@ public struct MuseGlimmerProcessor: UserInputProcessor {
+         let mergeLength = config.imageProcessor.mergeSize * config.imageProcessor.mergeSize
+ 
+         var expanded = [Int]()
+-        var imageIndex = 0
+-        for token in promptTokens {
++        var ranges = [Range<Int>]()
++        for token in tokens {
+             guard token == imageTokenId else {
+                 expanded.append(token)
+                 continue
+             }
+-            guard imageIndex < frames.count else {
++            guard ranges.count < frames.count else {
+                 throw VLMError.processing(
+                     "More image placeholders in the prompt than images supplied")
+             }
+-            let count = frames[imageIndex].product / mergeLength
++            let count = frames[ranges.count].product / mergeLength
+             expanded.append(imageStartTokenId)
++            ranges.append(expanded.count ..< expanded.count + count)
+             expanded.append(contentsOf: Array(repeating: imageTokenId, count: count))
+             expanded.append(imageEndTokenId)
+-            imageIndex += 1
+         }
+-        guard imageIndex == frames.count else {
++        guard ranges.count == frames.count else {
+             throw VLMError.processing(
+-                "Prompt has \(imageIndex) image placeholders but \(frames.count) images were "
++                "Prompt has \(ranges.count) image placeholders but \(frames.count) images were "
+                     + "supplied")
+         }
+-        promptTokens = expanded
+ 
+-        let promptArray = MLXArray(promptTokens).expandedDimensions(axis: 0)
+-        return LMInput(
+-            text: .init(tokens: promptArray),
+-            image: .init(pixels: pixels, frames: frames)
+-        )
++        return PreparedImagePrompt(
++            tokens: expanded,
++            imageRanges: ranges,
++            processedImage: .init(
++                pixels: concatenated(processed.map { $0.0 }), frames: frames),
++            pixelRowCounts: processed.map { $0.0.dim(0) })
+     }
+ }
+ 

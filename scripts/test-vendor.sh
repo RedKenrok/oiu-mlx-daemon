@@ -41,7 +41,7 @@ bundle="$root/.build/$name-tests.xcresult"
 suites="Qwen4MoETests Qwen4ExpTests Qwen4ExpTensorUnitsTests Qwen4ExpPromptKernelTests Qwen4ExpPromptAttentionSimdgroupTests Qwen4ExpPromptAttentionNAXTests Qwen4ExpPromptAttentionBenchmarkTests Qwen4ExpPromptInt8Tests Qwen35SpeedPatchTests CopyRowsTests TokenSegmentableKVCacheTests
 FileBackedEmbeddingTests PagePrefetcherTests XMLFunctionParserLiteralCloseTests Qwen35MTPCompatibilityTests
 Qwen35MTPMetalTests Qwen35MTPRegistrationTests Qwen35CheckpointLoadingTests
-MTPGenerateReadsPromptTests MTPPrefillReportingTests MTPKVCacheConfigurationTests"
+MTPGenerateReadsPromptTests MTPPrefillReportingTests MTPKVCacheConfigurationTests MuseGlimmerPreprocessingTests"
 
 # Tests that also fail on the pinned upstream base without oiu's patches. Run both again at every
 # vendor update, and drop a skip as soon as its test passes.

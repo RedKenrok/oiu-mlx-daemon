@@ -4,8 +4,8 @@ import Testing
 @testable import OIUConfig
 @testable import OIUProtocol
 
-/// Unit tests covering `ModelFamilyRegistry` detection and all five model families (`Qwen35Family`,
-/// `Qwen4Family`, `Inkling2Family`, `GemmaFamily`, and `GenericFamily`).
+/// Unit tests covering `ModelFamilyRegistry` detection and all six model families (`Qwen35Family`,
+/// `Qwen4Family`, `Inkling2Family`, `MuseGlimmerFamily`, `GemmaFamily`, and `GenericFamily`).
 struct ModelFamilyTests {
     /// Verifies that `ModelFamilyRegistry.detect` selects the expected family from `model_type` and `architectures`.
     @Test func detectsFamiliesFromModelTypeAndArchitectures() {
@@ -13,6 +13,8 @@ struct ModelFamilyTests {
         #expect(ModelFamilyRegistry.detect(modelType: "qwen3_8").identifier == "qwen35")
         #expect(ModelFamilyRegistry.detect(modelType: "qwen4_moe").identifier == "qwen4")
         #expect(ModelFamilyRegistry.detect(modelType: "inkling2").identifier == "inkling2")
+        #expect(ModelFamilyRegistry.detect(modelType: "muse_glimmer").identifier == "muse_glimmer")
+        #expect(ModelFamilyRegistry.detect(modelType: "muse_spark").identifier == "generic")
         #expect(ModelFamilyRegistry.detect(modelType: "gemma3").identifier == "gemma")
         #expect(ModelFamilyRegistry.detect(modelType: "gemma4").identifier == "gemma4")
         #expect(ModelFamilyRegistry.detect(modelType: "diffusion_gemma").identifier == "gemma4")
@@ -84,6 +86,19 @@ struct ModelFamilyTests {
         let inklingThinking = inkling.templateArguments(for: request, templateSource: "{{ messages }}")
         #expect(inklingThinking.arguments.isEmpty)
         #expect(inklingThinking.warning != nil)
+
+        // Muse Glimmer keeps every role, parses arguments, and has no level without reasoning.
+        let muse = MuseGlimmerFamily()
+        let museAdapted = muse.adapt(request)
+        #expect(museAdapted.messages.map { $0["role"]?.string } == ["developer", "user", "system", "assistant"])
+        #expect(museAdapted.messages[3]["tool_calls"]?.array?.first?["function"]?["arguments"]?["path"]?.string == ".")
+        #expect(
+            muse.templateArguments(for: request, templateSource: "").arguments["reasoning_effort"] == .string("xhigh"))
+        let levels = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "max", "unknown"]
+        #expect(
+            levels.map(MuseGlimmerFamily.templateEffort)
+                == ["low", "low", "low", "low", "medium", "high", "xhigh", "xhigh", nil])
+        #expect(muse.writesRecipientFrames && muse.toolParserRejectsMissingNullableArguments)
 
         // Gemma 3 and Gemma 4 preserve messages, declare sliding-window layers, and separate Gemma 4 reasoning.
         let gemma3 = GemmaFamily(isGemma4: false)

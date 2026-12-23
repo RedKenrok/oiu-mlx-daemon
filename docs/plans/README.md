@@ -30,8 +30,7 @@ All code and automated tests for these items are complete. Only checks that need
 2. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): sparse attention and indexer kernel support for `kv_bits = 8` on Qwen4.
 3. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts at least 10% faster and can become the default on M5 and newer GPUs.
 4. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
-5. [Muse Glimmer 1.5 for text, tools and reasoning](muse-glimmer-family.md): a model family for tool-call arguments, reasoning effort, forced tool calls and structured output. Starts after the investigation below.
-6. [Images for Muse Glimmer 1.5](muse-glimmer-images.md): the image size rule, the placeholder markers and the pixel preparation patch. Follows the family plan.
+5. [Remaining work for Muse Glimmer 1.5](muse-glimmer.md): a real uio task per reasoning effort, image numbers against Python, and the comparison with oMLX.
 
 Completed work belongs in the [technical documentation](../technical/README.md), with measurements in [performance](../technical/performance.md). Remove completed items from each plan, and remove a finished plan and its references.
 
@@ -39,6 +38,5 @@ Completed work belongs in the [technical documentation](../technical/README.md),
 
 These end in measurements and a decision, not a feature. Each replaces itself with an implementation plan or is removed.
 
-- [Can oiu already run Muse Glimmer 1.5?](muse-glimmer-investigation.md): runs both downloaded checkpoints on the current build, without code changes, and decides which parts of the two Muse Glimmer plans are needed.
 - [Can oiu run models whose experts do not fit in memory?](expert-streaming-investigation.md): streams experts from the SSD with oMLX, first for Qwen4 as a test model and then for Mistral 5 Nano (95B), and decides whether oiu should do this itself.
 - [Speed and accuracy](speed-investigation.md): tracks the occasional slow 16,000-token prefill on Qwen3.5-4B and a Qwen4 verify step on an empty cache that changed later answers (the earlier 6.1% 0.8B decode gap is resolved).
