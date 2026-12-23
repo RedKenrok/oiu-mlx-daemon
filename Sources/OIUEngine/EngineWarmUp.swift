@@ -89,6 +89,7 @@ extension EngineActor {
                         mainModel: context.model, drafter: drafter, mainCache: speculativeCache,
                         parameters: parameters, blockSize: mtpDrafts + 1)
                     while speculative.next() != nil {}
+                    try VerifyStepProbe.run(context: context, drafter: drafter, kvBits: kvBits)
                     if copyDrafts, let rewind = context.model as? any SpeculativeCacheRewindModel {
                         let widest = rewind.maximumNativeTargetCacheRewind + 1
                         let narrow = EngineActor.narrowVerifyWidths(widest: widest, mtpDrafts: mtpDrafts)
