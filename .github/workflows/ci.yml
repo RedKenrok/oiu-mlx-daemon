@@ -27,12 +27,13 @@ jobs:
     # A test that hangs would otherwise hold the runner for six hours.
     timeout-minutes: 90
     env:
-      # The image selects an older Xcode by default. This is the version that the local checks use.
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       VERSION: ${{ inputs.version || 'dev' }}
     steps:
       - name: Check out the source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The image selects an older Xcode by default, and this is the version that the local checks use. The DEVELOPER_DIR variable is not enough: the test process does not get it, and MLX calls the C++ compiler from there.
+      - name: Select Xcode 27.2
+        run: sudo xcode-select --switch /Applications/Xcode_27.2.app
       # Xcode ships the Metal compiler as a separate component, and xcodebuild needs it for MLX's shaders.
       - name: Install the Metal toolchain
         run: xcodebuild -downloadComponent MetalToolchain

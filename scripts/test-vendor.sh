@@ -55,6 +55,13 @@ MTPGenerateReadsPromptTests MTPPrefillReportingTests MTPKVCacheConfigurationTest
 skips="Qwen4ExpTests/testPooledBlocksMatchPoolingEveryStep
 Qwen4MoETests/testTokenIteratorDecodesProcessorPrompts"
 
+# The virtual GPU of a virtual machine, such as a GitHub runner, does not report an Apple GPU generation, so Qwen4ExpSparseAttention has no kernel for it. The model checks that first and uses MLX's own attention, but these two tests call the kernel directly and would crash.
+if [ "$(sysctl -n kern.hv_vmm_present 2>/dev/null || echo 0)" = 1 ]; then
+    skips="$skips
+Qwen4ExpPromptAttentionSimdgroupTests/blockAttentionMatchesGatheredReference(heads:rows:)
+Qwen4ExpPromptKernelTests/blockSparseAttentionMatchesReferenceOnPartialBlocksAndPaddedCache()"
+fi
+
 # The iterator tests are mostly top-level @Test functions, which xcodebuild selects by their full
 # name with argument labels, such as testStoppingEarly(stopAfter:). This reads those names from the
 # source, so a test added upstream runs without a change here.

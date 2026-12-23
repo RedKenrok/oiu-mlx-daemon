@@ -14,7 +14,7 @@
 | `make check-docs` | Checks every relative Markdown file link in `README.md`, `docs/`, and `patches/` (`scripts/check-docs-links.sh`). |
 | `make check` | Runs the full local verification suite: `lint`, `check-docs`, `verify-vendor`, `test`, `test-engine`, `test-vendor`, `build`, `smoke`, and 3-second parser fuzzing. |
 | `make test-scripts` | Runs `scripts/test-apply-vendor-patches.sh`, which checks the patch script on throwaway git fixtures. |
-| `make test-vendor` | Runs the tests of the patched mlx-swift-lm that guard oiu's patches (`scripts/test-vendor.sh --patched-mlx`), linked to the patched `vendor/mlx-swift`, the MLX that oiu ships. It fails when a selected test did not run. Without `--patched-mlx`, the script links upstream mlx-swift instead, to check that the patches still work there. |
+| `make test-vendor` | Runs the tests of the patched mlx-swift-lm that guard oiu's patches (`scripts/test-vendor.sh --patched-mlx`), linked to the patched `vendor/mlx-swift`, the MLX that oiu ships. It fails when a selected test did not run. In a virtual machine, such as a GitHub runner, it skips two Qwen4 tests that need a real Apple GPU. Without `--patched-mlx`, the script links upstream mlx-swift instead, to check that the patches still work there. |
 | `make vendor` | Checks out the submodules and applies the patches (see [dependencies](#dependencies)). |
 | `make verify-vendor` | Checks, without changing anything, that each submodule is at its pinned commit and holds exactly its commit plus its patches. |
 | `make lint` | Checks the Swift sources with `swift-format` and the rules in `.swift-format`. |
