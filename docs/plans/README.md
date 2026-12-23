@@ -22,7 +22,7 @@ All code and automated tests for these items are complete. Only checks that need
 
 ## Release
 
-- [Release acceptance](release-acceptance.md): the remaining steps to the first public release `v0.1.0`, from open work and GitHub setup to the Homebrew installation.
+- [Release acceptance](release-acceptance.md): the remaining steps to the first public release `v0.1.0`, from the release candidate to the Homebrew installation.
 
 ## Unimplemented feature plans
 

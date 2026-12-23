@@ -90,7 +90,7 @@ struct EmbeddingsEndpointTests {
         return (status: statusCode, body: body)
     }
 
-    /// Waits for `socketPath` to accept Unix socket connections. A small GitHub runner can block every task for more than 6 seconds while MLX starts, so the limit is generous. A test that passes never waits for it.
+    /// Waits for `socketPath` to accept Unix socket connections. A busy Mac can block every task for more than 6 seconds while MLX starts, so the limit is generous. A test that passes never waits for it.
     private static func waitForSocket(_ socketPath: String) async throws {
         let deadline = ContinuousClock.now.advanced(by: .seconds(60))
         while ContinuousClock.now < deadline {

@@ -4,10 +4,13 @@
 set -eu
 
 tag="${1:?pass the tag, such as v0.1.0}"
-case "$tag" in
-    *-*) previous=$(git describe --tags --abbrev=0 --match 'v*' "$tag^" 2>/dev/null || true) ;;
-    *) previous=$(git describe --tags --abbrev=0 --match 'v*' --exclude 'v*-*' "$tag^" 2>/dev/null || true) ;;
-esac
+set -- --match 'v*'
+case "$tag" in *-*) ;; *) set -- "$@" --exclude 'v*-*' ;; esac
+# A tag without a release, such as v0.1.0-rc.1, reached no user, so the notes must not start from it.
+while previous=$(git describe --tags --abbrev=0 "$@" "$tag^" 2>/dev/null); do
+    if gh release view "$previous" >/dev/null 2>&1; then break; fi
+    set -- "$@" --exclude "$previous"
+done
 
 if [ -z "$previous" ]; then
     case "$tag" in

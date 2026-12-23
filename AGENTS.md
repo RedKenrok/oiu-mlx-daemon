@@ -16,5 +16,5 @@ Rules:
 - Never log prompt or answer text, and never write it anywhere except the cache directory.
 - A change that can alter the model's output (prompt rendering, prefill, cache reuse, the SSD cache, the n-gram offload) must pass the checks in `docs/technical/correctness.md`.
 - New measurements go into `docs/technical/performance.md` with their setup (Mac, commits, versions). Name the machine by model and memory, such as "Mac mini (M6, 32 GB)" or "MacBook Air (M1, 8 GB)", never "the target Mac" or "this Mac". Raw output goes into `comparisons/out/`, which git ignores; the docs hold the numbers and the setup. Replace a number that is out of date instead of adding a section next to it.
-- After a change in `.github/workflows/`, run `go run github.com/rhysd/actionlint/cmd/actionlint@latest .github/workflows/*.yml`.
+- Releases are made on a Mac with `make publish`, as `docs/technical/development.md` describes. GitHub runs no checks.
 - After every code change, run `make lint` and `make test`. Also run `make test-engine` after a change to the engine, the caches or the patches, and `make test-vendor` after a change in `patches/` or `vendor/`. `make check` runs everything and is meant for releases. Fix what they report in code you touched before reporting the work as done, and state any remaining failures with their output. `make format` fixes most lint findings.

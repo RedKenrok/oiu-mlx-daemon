@@ -16,7 +16,7 @@ Install with Homebrew on macOS 26 (Tahoe) or later (Apple silicon only):
 brew install RedKenrok/tap/oiu
 ```
 
-If you download a release archive from GitHub by hand instead of using Homebrew, verify it with `shasum -a 256 -c --ignore-missing SHA256SUMS` (and optionally `gh attestation verify oiu-*.tar.gz --repo RedKenrok/oiu-mlx-daemon`), extract the archive into one folder so `oiu` stays next to its `*.bundle` folders, and run it from there. Release binaries are not signed with an Apple Developer ID. If macOS says it cannot check `oiu` for malicious software after a browser download, remove the quarantine mark and run it again:
+If you download a release archive from GitHub by hand instead of using Homebrew, verify it with `shasum -a 256 -c --ignore-missing SHA256SUMS`, extract the archive into one folder so `oiu` stays next to its `*.bundle` folders, and run it from there. Release binaries are not signed with an Apple Developer ID. If macOS says it cannot check `oiu` for malicious software after a browser download, remove the quarantine mark and run it again:
 
 ```sh
 xattr -d com.apple.quarantine /path/to/oiu
