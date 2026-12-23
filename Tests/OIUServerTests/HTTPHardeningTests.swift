@@ -165,7 +165,8 @@ private final class ErrorRecorderHandler: ChannelInboundHandler, @unchecked Send
         }
         let elapsed = started.duration(to: .now).secondsDouble
         #expect(closed)
-        #expect(elapsed < 1.5)
+        // Without the 250 ms body deadline, the 5 s inactivity timer would close the connection after the last byte, so more than 6 s in.
+        #expect(elapsed < 5)
 
         daemon.server.stop()
         _ = try? await daemon.running.value

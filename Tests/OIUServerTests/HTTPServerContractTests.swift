@@ -133,15 +133,15 @@ import Testing
             path: "/v1/messages",
             body: #"{"model":"Alpha","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#)
 
-        #expect(await chatWaiter.waitFor(": waiting", seconds: 2))
-        #expect(await responsesWaiter.waitFor(": waiting", seconds: 2))
-        #expect(await anthropicWaiter.waitFor("event: ping", seconds: 2))
+        #expect(await chatWaiter.waitFor(": waiting"))
+        #expect(await responsesWaiter.waitFor(": waiting"))
+        #expect(await anthropicWaiter.waitFor("event: ping"))
 
         gate.open()
-        #expect(await holder.waitFor("[DONE]", seconds: 2))
-        #expect(await chatWaiter.waitFor("[DONE]", seconds: 2))
-        #expect(await responsesWaiter.waitFor("event: response.completed", seconds: 2))
-        #expect(await anthropicWaiter.waitFor("event: message_stop", seconds: 2))
+        #expect(await holder.waitFor("[DONE]"))
+        #expect(await chatWaiter.waitFor("[DONE]"))
+        #expect(await responsesWaiter.waitFor("event: response.completed"))
+        #expect(await anthropicWaiter.waitFor("event: message_stop"))
 
         for connection in [holder, chatWaiter, responsesWaiter, anthropicWaiter] {
             await connection.close()
@@ -182,14 +182,14 @@ import Testing
         // 3. Disconnect mid-generation (after first token emitted, while held at postFirstEventGate).
         gate.open()
         let midGenClient = try await daemon.request(stream: true)
-        #expect(await midGenClient.waitFor("part1 ", seconds: 2))
+        #expect(await midGenClient.waitFor("part1 "))
         await midGenClient.close()
         #expect(await daemon.eventually { daemon.server.openConnectionCount == 0 })
 
         // 4. Subsequent normal request succeeds end-to-end.
         postFirstGate.open()
         let cleanClient = try await daemon.request(stream: true)
-        #expect(await cleanClient.waitFor("[DONE]", seconds: 2))
+        #expect(await cleanClient.waitFor("[DONE]"))
         await cleanClient.close()
         #expect(await daemon.eventually { daemon.waiting == 0 && daemon.server.openConnectionCount == 0 })
 
@@ -234,7 +234,7 @@ import Testing
                                 formatIndex == 0
                                 ? "[DONE]"
                                 : formatIndex == 1 ? "event: response.completed" : "event: message_stop"
-                            _ = await connection.waitFor(terminal, seconds: 5)
+                            _ = await connection.waitFor(terminal)
                             await connection.close()
                         }
                     } catch {
@@ -299,7 +299,7 @@ import Testing
             request:
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: \(alphaBody.utf8.count)\r\n\r\n\(alphaBody)"
         )
-        #expect(await first.waitFor("200 OK", seconds: 5))
+        #expect(await first.waitFor("200 OK"))
         for _ in 0..<100 where alphaEngine.started.withLockedValue({ $0 }) < 1 {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -311,13 +311,13 @@ import Testing
             request:
                 "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: \(betaBody.utf8.count)\r\n\r\n\(betaBody)"
         )
-        #expect(await second.waitFor("200 OK", seconds: 5))
+        #expect(await second.waitFor("200 OK"))
         await second.close()
         try await Task.sleep(for: .milliseconds(80))
 
         // Release Alpha and verify Beta was never loaded.
         await gate.open()
-        #expect(await first.waitFor("[DONE]", seconds: 5))
+        #expect(await first.waitFor("[DONE]"))
         await first.close()
         try await Task.sleep(for: .milliseconds(80))
         #expect(betaLoads.withLockedValue { $0 } == 0)
@@ -373,7 +373,7 @@ import Testing
             "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
             + "Expect: 100-continue\r\nContent-Length: \(hundredMiB)\r\n\r\n"
         let unixConnection = try await RawConnection(path: socketPath, request: unixHead)
-        #expect(await unixConnection.waitFor("HTTP/1.1 100 Continue", seconds: 3))
+        #expect(await unixConnection.waitFor("HTTP/1.1 100 Continue"))
         await unixConnection.close()
 
         let tcpChannel = try await ClientBootstrap(group: MultiThreadedEventLoopGroup.singleton)

@@ -5,7 +5,7 @@ This guide builds oiu, runs a model, and connects uio to it on the same Mac.
 ## Requirements
 
 - A Mac with Apple silicon only and macOS 26 (Tahoe) or later.
-- Xcode. Its `xcodebuild` compiles MLX's Metal shaders (the programs that run on the GPU). `swift build` does not compile them.
+- Xcode 27, to build from source. Its `xcodebuild` compiles MLX's Metal shaders (the programs that run on the GPU). `swift build` does not compile them.
 - A model in MLX format that mlx-swift-lm supports. See the [supported model families](README.md#supported-model-families). The examples in this guide use Qwen3.5-4B-OptiQ-4bit.
 
 ## Install or build
@@ -13,10 +13,14 @@ This guide builds oiu, runs a model, and connects uio to it on the same Mac.
 Install with Homebrew on macOS 26 (Tahoe) or later (Apple silicon only):
 
 ```sh
+brew tap RedKenrok/tap
+brew trust --formula RedKenrok/tap/oiu
 brew install RedKenrok/tap/oiu
 ```
 
-If you download a release archive from GitHub by hand instead of using Homebrew, verify it with `shasum -a 256 -c --ignore-missing SHA256SUMS` (and optionally `gh attestation verify oiu-*.tar.gz --repo RedKenrok/oiu-mlx-daemon`), extract the archive into one folder so `oiu` stays next to its `*.bundle` folders, and run it from there. Release binaries are not signed with an Apple Developer ID. If macOS says it cannot check `oiu` for malicious software after a browser download, remove the quarantine mark and run it again:
+Homebrew only loads formulae from a third-party tap (an extra repository of install recipes) after you trust them. `brew trust --formula` trusts only `oiu`, not the whole tap.
+
+If you download a release archive from GitHub by hand instead of using Homebrew, verify it with `shasum -a 256 -c --ignore-missing SHA256SUMS`, extract the archive into one folder so `oiu` stays next to its `*.bundle` folders, and run it from there. Release binaries are not signed with an Apple Developer ID. If macOS says it cannot check `oiu` for malicious software after a browser download, remove the quarantine mark and run it again:
 
 ```sh
 xattr -d com.apple.quarantine /path/to/oiu

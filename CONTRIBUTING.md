@@ -4,9 +4,9 @@ Thank you for contributing to oiu. Please read the rules below before opening a 
 
 ## Build and test
 
-oiu runs on Apple silicon Macs with macOS 26 (Tahoe) or later and Xcode 26. Always build and test with `make`, never with `swift build` alone, because `swift build` does not compile MLX's Metal shaders and the binary fails at run time.
+oiu runs on Apple silicon Macs with macOS 26 (Tahoe) or later and Xcode 27. The Swift compiler of Xcode 26 cannot compile the pinned mlx-swift-lm. Always build and test with `make`, never with `swift build` alone, because `swift build` does not compile MLX's Metal shaders and the binary fails at run time.
 
-CI runs only on `main`, so a pull request starts no checks. Run these checks before opening one:
+The project has no CI: every check runs on a Mac. Run `make hooks` once after cloning. Git then runs `make lint` and `make test` before each commit, or only `make check-docs` when the commit changes nothing but Markdown files. Run these checks before opening a pull request:
 
 ```sh
 make format
@@ -18,7 +18,6 @@ make smoke
 
 - Run `make docs` whenever you change CLI commands, help text or settings descriptors so the generated man page, shell completions and configuration reference stay in sync.
 - Run `FUZZ_SECONDS=3 make fuzz` when changing protocol parsers, SSE parsers or tool-call parsers.
-- Run `go run github.com/rhysd/actionlint/cmd/actionlint@latest .github/workflows/*.yml` after any change in `.github/workflows/`.
 - Keep `make verify-vendor` and `make test-vendor` passing when touching patches in `patches/`.
 
 ## Correctness checks

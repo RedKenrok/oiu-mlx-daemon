@@ -17,7 +17,7 @@ VERSION ?= 0.1.0-dev
 REVISION ?= $(shell git describe --always --dirty 2>/dev/null || echo unknown)
 OIU_BINARY ?= $(DERIVED_DATA)/Build/Products/Release/oiu
 
-.PHONY: build test test-engine test-vendor test-scripts fuzz smoke package docs check-docs lint format vendor verify-vendor metal-toolchain check
+.PHONY: build test test-engine test-vendor test-scripts fuzz smoke package docs check-docs lint format vendor verify-vendor metal-toolchain check hooks publish publish-tap
 
 # mlx-swift-lm and mlx-swift are submodules at pinned commits, with the changes the daemon needs
 # kept as patch files. Each pair below names a source tree and its patch folder: MLX itself is a
@@ -105,6 +105,18 @@ format:
 check-docs:
 	sh scripts/check-docs-links.sh
 
-# Exhaustive local verification gate (everything CI skips on routine PRs, plus doc links, fuzzing, and tiny-checkpoint engine checks).
+# Runs every check. `make publish` runs it before a release.
 check: lint check-docs verify-vendor test test-engine test-vendor build smoke
 	FUZZ_SECONDS=3 sh scripts/fuzz.sh
+
+# Turns on the Git hook that checks each commit.
+hooks:
+	git config core.hooksPath .githooks
+
+# Checks, builds and publishes a release from this Mac, such as `make publish VERSION=1.2.3`.
+publish:
+	@sh scripts/publish.sh '$(VERSION)'
+
+# Repeats only the tap update of a published final release.
+publish-tap:
+	@sh scripts/publish-tap.sh '$(VERSION)'

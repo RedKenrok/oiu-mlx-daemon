@@ -20,10 +20,6 @@ All code and automated tests for these items are complete. Only checks that need
 
 1. [Remaining checks](remaining-checks.md): holds the checks that need a Gemma checkpoint, a request-preparation timing at long context, and the checks of `tailscale serve` and of a change of Wi-Fi network.
 
-## Release
-
-- [Release acceptance](release-acceptance.md): the remaining steps to the first public release `v0.1.0`, from open work and GitHub setup to the Homebrew installation.
-
 ## Unimplemented feature plans
 
 1. [Parallel SSD cache reads and batched `fsync` writes](ssd-cache-parallel-io.md): concurrent multi-block pre-reads and parallel `fsync` barriers for faster 32k to 100k cold resume and flush.
