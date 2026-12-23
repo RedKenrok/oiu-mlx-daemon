@@ -5,7 +5,7 @@ This guide builds oiu, runs a model, and connects uio to it on the same Mac.
 ## Requirements
 
 - A Mac with Apple silicon only and macOS 26 (Tahoe) or later.
-- Xcode. Its `xcodebuild` compiles MLX's Metal shaders (the programs that run on the GPU). `swift build` does not compile them.
+- Xcode 27, to build from source. Its `xcodebuild` compiles MLX's Metal shaders (the programs that run on the GPU). `swift build` does not compile them.
 - A model in MLX format that mlx-swift-lm supports. See the [supported model families](README.md#supported-model-families). The examples in this guide use Qwen3.5-4B-OptiQ-4bit.
 
 ## Install or build

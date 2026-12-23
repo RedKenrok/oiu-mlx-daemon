@@ -22,9 +22,11 @@ jobs:
   # Everything runs in one job, because macOS runners are scarce and every job would build MLX again.
   native:
     name: Lint, test, build and package (Apple silicon)
-    # Package.swift needs Swift tools 6.2, which comes with Xcode 26.
-    runs-on: macos-26
+    # The Swift compiler of Xcode 26.6 rejects mlx-swift-lm's ChatSession.swift ("pattern that the region-based isolation checker does not understand"). Xcode 27 compiles it, and only this image has Xcode 27.
+    runs-on: xcode-27
     env:
+      # The image selects an older Xcode by default. This is the version that the local checks use.
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
       VERSION: ${{ inputs.version || 'dev' }}
     steps:
       - name: Check out the source
