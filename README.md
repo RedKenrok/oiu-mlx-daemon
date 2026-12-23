@@ -9,6 +9,8 @@ It is built on [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm) and in
 Install oiu with Homebrew on macOS 26 (Tahoe) or newer (Apple silicon only) and serve a local MLX checkpoint directory:
 
 ```sh
+brew tap RedKenrok/tap
+brew trust --formula RedKenrok/tap/oiu
 brew install RedKenrok/tap/oiu
 oiu serve --models-directory ~/Models
 ```

@@ -15,6 +15,9 @@
 | `make check` | Runs the full local verification suite: `lint`, `check-docs`, `verify-vendor`, `test`, `test-engine`, `test-vendor`, `build`, `smoke`, and 3-second parser fuzzing. |
 | `make test-scripts` | Runs `scripts/test-apply-vendor-patches.sh`, which checks the patch script on throwaway git fixtures. |
 | `make test-vendor` | Runs the tests of the patched mlx-swift-lm that guard oiu's patches (`scripts/test-vendor.sh --patched-mlx`), linked to the patched `vendor/mlx-swift`, the MLX that oiu ships. It fails when a selected test did not run. Without `--patched-mlx`, the script links upstream mlx-swift instead, to check that the patches still work there. |
+| `make hooks` | Turns on the Git hook in `.githooks/pre-commit`, which runs `make lint` and `make test` before each commit. A commit of only Markdown files gets `make check-docs` instead. |
+| `make publish` | Checks, builds and publishes a release (see [releases](#releases)). |
+| `make publish-tap` | Repeats only the Homebrew tap update of a published final release. |
 | `make vendor` | Checks out the submodules and applies the patches (see [dependencies](#dependencies)). |
 | `make verify-vendor` | Checks, without changing anything, that each submodule is at its pinned commit and holds exactly its commit plus its patches. |
 | `make lint` | Checks the Swift sources with `swift-format` and the rules in `.swift-format`. |
@@ -31,20 +34,34 @@ Since Xcode 26 the Metal compiler is a separate download. Install it once with `
 | Any code | `make lint` and `make test` |
 | The engine, the caches or the patches | `make test-engine` too |
 | `patches/` or `vendor/` | `make test-vendor` too |
-| A release | `make check`, which runs everything |
+| A release | Nothing by hand: `make publish` runs `make check` |
 
 - **The tests build MLX's C++ code with optimisation.** They are Debug builds, so MLX checks its memory bookkeeping on every operation (`CommandEncoder::verify_graph`). Without optimisation, those checks took most of the time. `GCC_OPTIMIZATION_LEVEL=2` keeps the checks and makes the model-backed tests 4 to 7 times faster. On the Mac mini (M6, 32 GB), the engine tests of tiny Qwen3.5 went from 103 to 16 seconds, and the vendor tests from 106 to 26 seconds.
 - **`make test` and `make test-engine` must use the same build settings.** They share `.build/xcode`. With different settings, Xcode compiles all of MLX again each time they take turns. So the tests also leave out the build metadata, which changes with every commit.
 - **A test that cannot run must show up as skipped.** Put the reason in an `.enabled(if:)` condition, as `PromptCacheCorrectnessTests` does with `TestCheckpoint`. A test that returns early counts as passed.
 - **Tests never write `Qwen4PromptKernels.enabled`.** It belongs to the whole process, and Swift Testing runs suites in parallel. Use `Qwen4PromptKernels.withEnabled`, which only changes the current task.
 
-## Continuous integration and releases
+## Releases
 
-`.github/workflows/ci.yml` runs only on pushes to `main` and by hand, to keep the number of macOS runs low. Every run does `make lint`, `make vendor`, `make verify-vendor`, `make test`, `make test-vendor`, `make build`, `make smoke` and `make package`, and keeps the archive as the artifact `oiu-release`. Everything is one job, because macOS runners are scarce and every job would build MLX again. A new push to `main` cancels the older run. Other branches and pull requests run nothing, so run the checks in [CONTRIBUTING](../../CONTRIBUTING.md#build-and-test) before merging them. Parser fuzzing (`make fuzz`) and tiny-checkpoint engine tests (`make test-engine`) stay local via `make check` so CI runners stay light. The runner has no model, so changes that alter the model's output still need the [correctness checks](correctness.md) on a Mac with a model.
+A release is made on a Mac, with one command on a clean and pushed `main`:
 
-`.github/workflows/release.yml` runs when a version tag (`vX.Y.Z` or `vX.Y.Z-prerelease`) on `main` is pushed. It calls `ci.yml` with the tag's version, so a release publishes the archive that passed the CI checks. Then it generates release notes with `scripts/release-notes.sh`, publishes the GitHub release with `SHA256SUMS`, build provenance attestation (on public repositories) and `oiu.rb`, audits and tests the Homebrew formula on macOS, and updates `RedKenrok/homebrew-tap` for final releases. Release binaries are not signed with an Apple Developer ID, matching `uio`. The Homebrew formula installs `oiu` and every `*.bundle` folder together in `libexec` and exposes `bin/oiu` via `bin.write_exec_script`, so MLX always locates `mlx-swift_Cmlx.bundle` next to the executed binary.
+```sh
+make publish VERSION=0.1.0
+```
 
-Nothing proposes dependency updates automatically. Check the pinned GitHub Actions and the Swift packages by hand before a release. mlx-swift and mlx-swift-lm move only through the [vendor routine](#routine-for-updating-a-vendor-submodule-or-patch).
+There is no CI, because the GPU and timing tests need a real Mac. `scripts/publish.sh` works in this order, so nothing reaches GitHub before every check has passed:
+
+1. It checks the version, the branch, the working tree, the tag and the write access to GitHub. The version is `X.Y.Z`, or `X.Y.Z-rc.N` for a prerelease.
+2. It runs `make check` and `make package` with the version and the full commit ID, so the archive holds the program that passed the checks.
+3. It runs `brew audit --strict` on the formula. It then installs and tests a copy of the formula that points to the local archive. The copy is called `oiu-release-check`, is not linked, and is removed again, so an installed oiu stays as it is.
+4. It writes the notes with `scripts/release-notes.sh`, and creates the tag and the GitHub release together. The release holds the archive, its manifest, `SHA256SUMS` and `oiu.rb`.
+5. For a final version, `scripts/publish-tap.sh` commits the formula to `RedKenrok/homebrew-tap`.
+
+After a failure in steps 1 to 4, fix the cause and run the same command again. If only step 5 failed, run `make publish-tap VERSION=X.Y.Z`. Never move or delete the tag of a published final release: publish a new patch version instead.
+
+The release needs Homebrew, `jq` and the GitHub CLI, signed in with write access to both repositories. Release binaries are not signed with an Apple Developer ID and have no build attestation (a proof from GitHub of where a file was built). The Homebrew formula installs `oiu` and every `*.bundle` folder together in `libexec` and exposes `bin/oiu` via `bin.write_exec_script`, so MLX always locates `mlx-swift_Cmlx.bundle` next to the executed binary.
+
+Nothing proposes dependency updates automatically. Check the Swift packages by hand before a release. mlx-swift and mlx-swift-lm move only through the [vendor routine](#routine-for-updating-a-vendor-submodule-or-patch).
 
 ## Source layout
 

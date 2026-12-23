@@ -43,17 +43,10 @@ FileBackedEmbeddingTests PagePrefetcherTests XMLFunctionParserLiteralCloseTests 
 Qwen35MTPMetalTests Qwen35MTPRegistrationTests Qwen35CheckpointLoadingTests
 MTPGenerateReadsPromptTests MTPPrefillReportingTests MTPKVCacheConfigurationTests MuseGlimmerPreprocessingTests"
 
-# Tests that also fail on the pinned upstream base without oiu's patches. Run both again at every
-# vendor update, and drop a skip as soon as its test passes.
-# - testPooledBlocksMatchPoolingEveryStep: the model outputs agree at every step, but after a trim
-#   the pooled indexer blocks differ from blocks pooled again from scratch (the final assertion).
-#   The skip can go when upstream recomputes the trimmed block, or the test compares outputs only.
-# - testTokenIteratorDecodesProcessorPrompts: with an image in the 25-token prompt, TokenIterator
-#   and the test's own prefill and decode agree on the first token and then differ. The text-only
-#   prompt agrees. The skip can go when upstream makes the two decode paths carry the same image
-#   position state.
-skips="Qwen4ExpTests/testPooledBlocksMatchPoolingEveryStep
-Qwen4MoETests/testTokenIteratorDecodesProcessorPrompts"
+# Tests to skip because they also fail on the pinned upstream base without oiu's patches, one per line
+# as Suite/test, with the reason in this comment. Run them again at every vendor update, and drop a
+# skip as soon as its test passes. There are none at the moment.
+skips=""
 
 # The iterator tests are mostly top-level @Test functions, which xcodebuild selects by their full
 # name with argument labels, such as testStoppingEarly(stopAfter:). This reads those names from the

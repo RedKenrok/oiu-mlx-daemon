@@ -20,10 +20,6 @@ All code and automated tests for these items are complete. Only checks that need
 
 1. [Remaining checks](remaining-checks.md): holds the checks that need a Gemma checkpoint, a request-preparation timing at long context, and the checks of `tailscale serve` and of a change of Wi-Fi network.
 
-## Release
-
-- [Release acceptance](release-acceptance.md): the remaining steps to the first public release `v0.1.0`, from open work and GitHub setup to the Homebrew installation.
-
 ## Unimplemented feature plans
 
 1. [Parallel SSD cache reads and batched `fsync` writes](ssd-cache-parallel-io.md): concurrent multi-block pre-reads and parallel `fsync` barriers for faster 32k to 100k cold resume and flush.
@@ -39,4 +35,4 @@ Completed work belongs in the [technical documentation](../technical/README.md),
 These end in measurements and a decision, not a feature. Each replaces itself with an implementation plan or is removed.
 
 - [Can oiu run models whose experts do not fit in memory?](expert-streaming-investigation.md): streams experts from the SSD with oMLX, first for Qwen4 as a test model and then for Mistral 5 Nano (95B), and decides whether oiu should do this itself.
-- [Speed and accuracy](speed-investigation.md): tracks the occasional slow 16,000-token prefill on Qwen3.5-4B and a Qwen4 verify step on an empty cache that changed later answers (the earlier 6.1% 0.8B decode gap is resolved).
+- [Speed and accuracy](speed-investigation.md): tracks the occasional slow 16,000-token prefill on Qwen3.5-4B and a Qwen4 verify step on an empty cache that changes later answers.

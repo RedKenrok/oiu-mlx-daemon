@@ -1,0 +1,22 @@
+#!/bin/sh
+# Checks a commit before Git makes it. `make hooks` turns this on. `git commit --no-verify` skips it.
+set -eu
+
+changed=$(git diff --cached --name-only)
+# Git points these variables at this commit. The tests make their own repositories, which must not write into this one.
+unset $(git rev-parse --local-env-vars)
+
+# A commit of only documentation cannot break the program, so it does not wait for a build.
+if [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qv '\.md$'; then
+    make --no-print-directory check-docs
+    exit
+fi
+
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+# xcodebuild prints thousands of lines, so they show only when something fails.
+echo "pre-commit: make lint test"
+make lint test >"$log" 2>&1 || {
+    grep -E 'error: |recorded an issue|: warning: \[|^make: ' "$log" >&2 || tail -n 40 "$log" >&2
+    exit 1
+}

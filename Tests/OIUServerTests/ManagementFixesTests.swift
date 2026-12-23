@@ -36,9 +36,9 @@ struct ManagementFixesTests {
         return (status: statusCode, body: body)
     }
 
-    /// Waits for `socketPath` to accept connections.
+    /// Waits for `socketPath` to accept connections. A busy Mac can block every task for more than 6 seconds while MLX starts, so the limit is generous. A test that passes never waits for it.
     private static func waitForSocket(_ socketPath: String) async throws {
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(60))
         while ContinuousClock.now < deadline {
             if Server.socketAnswers(socketPath) { return }
             try await Task.sleep(for: .milliseconds(20))
@@ -105,7 +105,7 @@ struct ManagementFixesTests {
             loadCounts.withLockedValue { $0[modelConfig.resolvedModelID, default: 0] += 1 }
             return FakeHostedEngine(script: [.content("ok")])
         })
-        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
         let runTask = Task { try await server.run() }
         defer {
             server.stop()
@@ -236,7 +236,7 @@ struct ManagementFixesTests {
 
         // Start a real Server with Unix + HTTPS + HTTP listeners and probe all three with `doctor --live`.
         let host = ModelHost(engineLoader: { _, _, _ in FakeHostedEngine() })
-        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(5), host: host)
+        let server = try Server(configuration: configuration, sockets: nil, readTimeout: .seconds(60), host: host)
         let runTask = Task { try await server.run() }
         defer {
             server.stop()
@@ -244,15 +244,17 @@ struct ManagementFixesTests {
         }
         try await Self.waitForSocket(configuration.socket)
 
-        let diagnostics = try Commands.diagnose(
-            configuration,
-            catalog: catalog,
-            live: true,
-            localAddresses: { ["127.0.0.1", "::1"] },
-            propertyListExists: { false },
-            checkMetalToolchain: { (false, "metal compiler missing") },
-            availableDiskBytes: { _ in 1_000_000_000 },
-            wiredLimitMB: { 8_192 })
+        let diagnostics = try await runBlockingCommand { [configuration] in
+            try Commands.diagnose(
+                configuration,
+                catalog: catalog,
+                live: true,
+                localAddresses: { ["127.0.0.1", "::1"] },
+                propertyListExists: { false },
+                checkMetalToolchain: { (false, "metal compiler missing") },
+                availableDiskBytes: { _ in 1_000_000_000 },
+                wiredLimitMB: { 8_192 })
+        }
 
         let warnings = try #require(diagnostics["warnings"] as? String)
         #expect(warnings.contains("Metal toolchain"))
