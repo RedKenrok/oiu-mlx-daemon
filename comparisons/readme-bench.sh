@@ -128,11 +128,12 @@ prepare_decode_body() {
     fi
 }
 
+# Asks for 16 tokens, because some models open an answer with control tokens that carry no text, and the time to the first token needs a chunk with text.
 prepare_session_body() {
     src=$1
     dst=$2
     jq --arg model "$model" \
-        '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = 1' \
+        '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = 16' \
         "$src" > "$dst"
 }
 
@@ -220,7 +221,7 @@ while [ "$run" -le "$runs" ]; do
     echo "=== $model / $program run $run/$runs ==="
     # Use a distinct source-text offset on every run so long prefill never hits a prefix cache.
     prefill_offset=$(( 2600000 + (run - 1) * 150000 ))
-    prepare_source_body "$prefill_offset" "$prefill_chars" 1 "$work/prefill-$run.json"
+    prepare_source_body "$prefill_offset" "$prefill_chars" 16 "$work/prefill-$run.json"
 
     if [ "$program" = "omlx" ]; then
         omlx serve --model-dir "$work/models" --port "$omlx_port" --memory-guard aggressive \
