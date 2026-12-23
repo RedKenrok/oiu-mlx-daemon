@@ -172,3 +172,18 @@ struct TestDaemon {
         try? FileManager.default.removeItem(at: root)
     }
 }
+
+/// Carries the result of blocking work back to the test. Only one side touches the value at a time.
+private struct BlockingOutcome<Value>: @unchecked Sendable {
+    let result: Result<Value, any Error>
+}
+
+/// Runs a command that blocks its thread until the daemon answers. In real use the command and the daemon are separate processes. Here they share Swift's few task threads, so a command that blocks one of them can leave the daemon without a thread to answer on. A dispatch thread of its own prevents that deadlock.
+func runBlockingCommand<Value>(_ command: @escaping @Sendable () throws -> Value) async throws -> Value {
+    let outcome = await withCheckedContinuation { (continuation: CheckedContinuation<BlockingOutcome<Value>, Never>) in
+        DispatchQueue.global().async {
+            continuation.resume(returning: BlockingOutcome(result: Result { try command() }))
+        }
+    }
+    return try outcome.result.get()
+}

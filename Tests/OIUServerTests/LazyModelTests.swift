@@ -652,11 +652,14 @@ struct LazyModelTests {
         #expect((unloadHTTPResponse as? HTTPURLResponse)?.statusCode == 404)
 
         // 5. CLI wrappers `Commands.loadModel` and `Commands.unloadWeights` talk to the Unix socket end to end.
-        let cliLoaded = try Commands.loadModel(configuration: configuration, model: "Alpha")
+        let cliLoaded = try await runBlockingCommand { [configuration] in
+            try Commands.loadModel(configuration: configuration, model: "Alpha")
+        }
         #expect(cliLoaded["status"] as? String == "loaded")
         #expect(cliLoaded["model"] as? String == "Alpha")
-        let cliUnloaded = try Commands.unloadWeights(
-            configuration: configuration, ifIdle: true, hasExplicitConfig: true)
+        let cliUnloaded = try await runBlockingCommand { [configuration] in
+            try Commands.unloadWeights(configuration: configuration, ifIdle: true, hasExplicitConfig: true)
+        }
         #expect(cliUnloaded["status"] as? String == "unloaded")
         #expect(cliUnloaded["model"] as? String == "Alpha")
 
@@ -744,10 +747,12 @@ struct LazyModelTests {
             Task { _ = try? await running.value }
         }
 
-        let report = try Commands.bench(
-            configuration: configuration,
-            options: Commands.BenchOptions(model: "Alpha", promptTokens: 128, outputTokens: 16, runs: 2),
-            nonce: "test0001")
+        let report = try await runBlockingCommand { [configuration] in
+            try Commands.bench(
+                configuration: configuration,
+                options: Commands.BenchOptions(model: "Alpha", promptTokens: 128, outputTokens: 16, runs: 2),
+                nonce: "test0001")
+        }
         #expect(report["model"] as? String == "Alpha")
         #expect(report["runs"] as? Int == 2)
         #expect((report["prompt_tokens"] as? Int ?? 0) > 0)

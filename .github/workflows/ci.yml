@@ -24,6 +24,8 @@ jobs:
     name: Lint, test, build and package (Apple silicon)
     # The Swift compiler of Xcode 26.6 rejects mlx-swift-lm's ChatSession.swift ("pattern that the region-based isolation checker does not understand"). Xcode 27 compiles it, and only this image has Xcode 27.
     runs-on: xcode-27
+    # A test that hangs would otherwise hold the runner for six hours.
+    timeout-minutes: 90
     env:
       # The image selects an older Xcode by default. This is the version that the local checks use.
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer

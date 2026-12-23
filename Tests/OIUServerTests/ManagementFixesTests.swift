@@ -244,15 +244,17 @@ struct ManagementFixesTests {
         }
         try await Self.waitForSocket(configuration.socket)
 
-        let diagnostics = try Commands.diagnose(
-            configuration,
-            catalog: catalog,
-            live: true,
-            localAddresses: { ["127.0.0.1", "::1"] },
-            propertyListExists: { false },
-            checkMetalToolchain: { (false, "metal compiler missing") },
-            availableDiskBytes: { _ in 1_000_000_000 },
-            wiredLimitMB: { 8_192 })
+        let diagnostics = try await runBlockingCommand { [configuration] in
+            try Commands.diagnose(
+                configuration,
+                catalog: catalog,
+                live: true,
+                localAddresses: { ["127.0.0.1", "::1"] },
+                propertyListExists: { false },
+                checkMetalToolchain: { (false, "metal compiler missing") },
+                availableDiskBytes: { _ in 1_000_000_000 },
+                wiredLimitMB: { 8_192 })
+        }
 
         let warnings = try #require(diagnostics["warnings"] as? String)
         #expect(warnings.contains("Metal toolchain"))
