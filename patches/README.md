@@ -15,8 +15,8 @@ There is one folder per patched source tree. `mlx-swift-lm/` splits its patches 
 
 | Folder | Source tree | Purpose |
 |---|---|---|
-| `mlx-swift-lm/required/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `4ad9076`) | Features and bug fixes oiu needs to compile, fit, and serve accurately (`PATCH_SET=required`). Generic library patches come first, followed by model-specific patches. |
-| `mlx-swift-lm/speed/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `4ad9076`) | Optional speed patches: multi-model MTP wide verify and context copy first, then Qwen4 decode, lookahead, and per-file prompt kernels (`PATCH_SET=all`, the default). |
+| `mlx-swift-lm/required/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Features and bug fixes oiu needs to compile, fit, and serve accurately (`PATCH_SET=required`). Generic library patches come first, followed by model-specific patches. |
+| `mlx-swift-lm/speed/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Optional speed patches: multi-model MTP wide verify and context copy first, then Qwen4 decode, lookahead, and per-file prompt kernels (`PATCH_SET=all`, the default). |
 | `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety. |
 
 A patch may depend on earlier patches in the same series, so `scripts/apply-vendor-patches.sh` applies `required/` in order and then `speed/` in order. When the series changes, `make` resets the tree and applies every patch again. [Development](../docs/technical/development.md#dependencies) explains how to update and rebase patches.
