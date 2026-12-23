@@ -345,6 +345,91 @@ func logits(_ arguments: Arguments) async throws {
         to: arguments.string("out"))
 }
 
+/// Reads random blocks of "block-kb" from the file "file" on 1 to 12 threads, past the file cache,
+/// and prints the speed and the time per block. It shows what a missed expert costs.
+func ssdRead(_ arguments: Arguments) throws {
+    let block = arguments.int("block-kb", default: 1770) << 10
+    let total = arguments.int("blocks", default: 1500)
+    let descriptor = open(arguments.string("file"), O_RDONLY)
+    guard descriptor >= 0 else { fatalError("cannot open \(arguments.string("file"))") }
+    defer { close(descriptor) }
+    // The file cache would answer a repeated block from memory.
+    guard fcntl(descriptor, F_NOCACHE, 1) == 0 else { fatalError("cannot turn off the file cache") }
+    let page = Int(getpagesize())
+    let length = (block + page - 1) / page * page
+    let slots = (Int(lseek(descriptor, 0, SEEK_END)) - length) / page
+    // More threads than cores would not run at once here.
+    for threads in [1, 2, 4, 8, 12] {
+        let offsets = (0 ..< total).map { _ in Int.random(in: 0 ..< slots) * page }
+        let perThread = total / threads
+        let times = LockedTimes()
+        let start = ContinuousClock.now
+        DispatchQueue.concurrentPerform(iterations: threads) { thread in
+            let buffer = UnsafeMutableRawPointer.allocate(byteCount: length, alignment: page)
+            defer { buffer.deallocate() }
+            for index in 0 ..< perThread {
+                let before = ContinuousClock.now
+                guard pread(descriptor, buffer, length, off_t(offsets[thread * perThread + index])) == length
+                else { fatalError("a read failed: errno \(errno)") }
+                times.append(milliseconds(before.duration(to: .now)))
+            }
+        }
+        let elapsed = milliseconds(start.duration(to: .now)) / 1000
+        let sorted = times.sorted()
+        print(
+            String(
+                format: "{\"block_kb\":%d,\"threads\":%d,\"gigabytes_per_second\":%.2f,\"median_ms\":%.3f,\"p99_ms\":%.3f}",
+                length >> 10, threads, Double(sorted.count * length) / 1e9 / elapsed, sorted[sorted.count / 2],
+                sorted[sorted.count * 99 / 100]))
+    }
+}
+
+/// Durations that several threads add to.
+final class LockedTimes: @unchecked Sendable {
+    private let lock = NSLock()
+    private var values: [Double] = []
+
+    func append(_ value: Double) { lock.withLock { values.append(value) } }
+    func sorted() -> [Double] { lock.withLock { values.sorted() } }
+}
+
+/// A duration in milliseconds.
+func milliseconds(_ duration: Duration) -> Double {
+    Double(duration.components.seconds) * 1000 + Double(duration.components.attoseconds) / 1e15
+}
+
+/// Runs chains of 28 and 40 GPU steps of about "step-size" squared, sent at once and with a wait and a
+/// read-back after each, and prints the extra time per step. It shows what it costs when the CPU has
+/// to know the picked experts of every layer.
+func gpuWait(_ arguments: Arguments) {
+    let size = arguments.int("step-size", default: 1024)
+    let weight = MLXRandom.normal([size, size]) / Float(size).squareRoot()
+    let start = MLXRandom.normal([64, size])
+    eval(weight, start)
+    for steps in [28, 40] {
+        /// The median time of one chain.
+        func time(waiting: Bool) -> Double {
+            var times: [Double] = []
+            for round in 0 ..< 40 {
+                let before = ContinuousClock.now
+                var x = start
+                for _ in 0 ..< steps {
+                    x = tanh(matmul(x, weight))
+                    if waiting { _ = x[0, 0].item(Float.self) }
+                }
+                eval(x)
+                if round >= 10 { times.append(milliseconds(before.duration(to: .now))) }
+            }
+            return times.sorted()[times.count / 2]
+        }
+        let (together, waiting) = (time(waiting: false), time(waiting: true))
+        print(
+            String(
+                format: "{\"steps\":%d,\"together_ms\":%.3f,\"waiting_ms\":%.3f,\"extra_ms_per_step\":%.4f}", steps,
+                together, waiting, (waiting - together) / Double(steps)))
+    }
+}
+
 // MARK: - Main
 
 let commandLine = CommandLine.arguments
@@ -353,5 +438,7 @@ switch commandLine.count > 1 ? commandLine[1] : "" {
 case "render": try await render(arguments)
 case "logits": try await logits(arguments)
 case "sequence": try await sequence(arguments)
-default: print("usage: oiu-compare render|logits|sequence --name value ...")
+case "ssd-read": try ssdRead(arguments)
+case "gpu-wait": gpuWait(arguments)
+default: print("usage: oiu-compare render|logits|sequence|ssd-read|gpu-wait --name value ...")
 }

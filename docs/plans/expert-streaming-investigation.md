@@ -57,7 +57,7 @@ Magnitude used a 4,096-token prompt and draft tokens. Its 2-bit file is about ha
 
 ### 1. Stream Qwen4 with oMLX
 
-Send the six requests of `Tests/Fixtures/qwen4-session/` in order with `comparisons/stream-time.sh`, and one cold prompt of about 21,000 tokens from `comparisons/source-prompt.sh`. `stream-time.sh` needs `OMLX_API_KEY` from `.env`, so the user runs it. Change these settings of the model in oMLX between runs:
+Send the six requests of `Tests/Fixtures/qwen4-session/` in order with `comparisons/stream-time.sh`, and one cold prompt of about 21,000 tokens from `comparisons/source-prompt.sh`. For decode, prefill, the second turn and the footprint, `OMLX_MODEL_SETTINGS='{"moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.35}' comparisons/readme-bench.sh Qwen4-35B-A3B-oQ4e-mtp omlx` does a whole run. Use these settings:
 
 | Run | `moe_expert_offload_enabled` | `moe_expert_offload_resident_fraction` |
 | --- | --- | --- |
@@ -103,9 +103,9 @@ Compare the simulated hit rate with step 1. If they differ much, find out why be
 
 ### 5. Measure the two basic costs
 
-Both are small `oiu-compare` commands that need no model:
+Both are small `oiu-compare` commands that need no model, `ssd-read --file FILE --block-kb 1770` and `gpu-wait`:
 
-- **SSD reads.** Read random blocks of 1.77 MB and 3.34 MB from a checkpoint into MLX buffers, with 1, 4, 12 and 32 reads at once and with the file cache off (`F_NOCACHE`). Report GB per second and the time per block.
+- **SSD reads.** Read random blocks of 1.77 MB and 3.34 MB from a checkpoint, with 1 to 12 reads at once and with the file cache off (`F_NOCACHE`). Report GB per second and the time per block.
 - **Waiting for the GPU.** Run 28 and 40 small GPU steps, with and without a read-back after each. Report the extra time per step. Also try a Metal shared event, which lets the GPU wait without ending the command buffer.
 
 With these numbers, estimate the decode time per token and compare it with steps 1 and 2:
