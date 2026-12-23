@@ -5,7 +5,7 @@ description: Publish or retry an oiu release from this Mac with `make publish`. 
 
 # Releasing oiu
 
-`make publish` does the work. `docs/technical/development.md` describes it under "Releases". The first release has more steps, in `docs/plans/release-acceptance.md`.
+`make publish` does the work. `docs/technical/development.md` describes it under "Releases".
 
 ## Before
 

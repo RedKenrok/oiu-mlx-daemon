@@ -15,7 +15,7 @@ done
 if [ -z "$previous" ]; then
     case "$tag" in
         *-*) installation='This is a prerelease. Download the macOS Apple silicon archive below.' ;;
-        *) installation='Download the archive below or run `brew install RedKenrok/tap/oiu` once the Homebrew tap updates.' ;;
+        *) installation='Download the archive below, or install with Homebrew: run `brew tap RedKenrok/tap`, then `brew trust --formula RedKenrok/tap/oiu`, then `brew install RedKenrok/tap/oiu`.' ;;
     esac
     cat <<EOF
 oiu is a local MLX model server for Apple silicon Macs (macOS 26 Tahoe or newer, Apple silicon only). It serves one MLX checkpoint or a directory of checkpoints through the OpenAI Chat Completions API, the OpenAI Responses API, and the Anthropic Messages API, over a local Unix socket or optional HTTPS.
