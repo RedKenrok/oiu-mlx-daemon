@@ -317,8 +317,19 @@ Each turn of the Qwen4 agent session started a new daemon on the Mac mini (M6, 3
 | Summary | 7,239 | 6,303 | 1.19 to 1.24 s | 1.05 to 1.07 s | 8.08 s |
 
 - **Writes are short.** A write at an idle exit took 0.0 to 0.1 s. During a uio task, nothing went to the SSD, and the three conversations took 0.4 s to write at the stop.
+- **Restoring reads at close to the speed of the SSD.** The table below gives the time of `DiskCache.load` with files outside the file cache. MLX already reads with four threads at once, at 5.2 to 5.9 GB/s, and the plain read of the same files stops at 7.1 GB/s. With the files in the file cache, the same restore takes 0.05 to 0.29 s.
+- **`fsync` is a small part of a write.** It takes 16 to 71 ms in total for 33 to 65 files, which is 7 to 15% of the write.
 - **Space.** A Qwen4 conversation of 27,000 tokens takes about 0.7 GB, plus 0.3 to 0.4 GB for the points it can resume from. About four of them fit in the default budget of 5 GB.
 - **A very long conversation resumes too.** After a restart, the next turn of a conversation of 111,810 tokens needed 5.6 s of preparation with the tokenizer load, the model load, and 0.8 s of prefill. The first read took 82.9 s.
+
+| Cache shape | Tokens | Files | Restore from the SSD | Write | Of which `fsync` |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B | 32,768 | 0.74 GB | 0.14 s | 0.12 to 0.14 s | 0.02 s |
+| Qwen4-35B-A3B | 65,536 | 1.41 GB | 0.26 to 0.27 s | 0.23 to 0.24 s | 0.03 s |
+| Qwen3.8-27B | 32,768 | 2.30 GB | 0.39 s | 0.31 to 0.33 s | 0.02 to 0.03 s |
+| Qwen3.8-27B | 65,536 | 4.45 GB | 0.75 to 0.76 s | 0.79 to 0.86 s | 0.07 s |
+
+Setup: Mac mini (M6, 32 GB), oiu `5d4a95f` in a Debug test build, three rounds. The caches hold random numbers in the attention shapes of the two models, plus one point file with recurrent states, without the Qwen4 indexer and the MTP head. `msync` with `MS_INVALIDATE` removed the files from the file cache before each restore, and `mincore` confirmed it.
 
 ### Memory or SSD
 
@@ -446,4 +457,5 @@ Prompts on Qwen4:
 Memory and loading:
 
 - **Reading the checkpoint past the file cache (`F_NOCACHE`).** The load takes 24 to 26 s instead of 9 to 10 s.
+- **Reading the SSD cache files ahead of MLX.** Reading them first with 4 or 8 threads, or asking the kernel with `F_RDADVISE`, makes a restore 6 to 35% slower, because the data then passes through memory twice. MLX's own four threads already keep the SSD busy.
 - **Turning off MLX's graph compilation.** Both Swift and Python are 5 to 6% slower without it.
