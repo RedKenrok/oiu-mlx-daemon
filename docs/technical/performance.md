@@ -1,6 +1,6 @@
 # Performance
 
-This page holds the current speed, memory and correctness results of `oiu`, compared with Python `mlx-lm` and oMLX. It also lists [what did not work](#what-did-not-work), so nobody has to try it again. [Correctness checks](correctness.md) describes the tools. Raw output stays local in the git-ignored `comparisons/out/`. The oiu commits from before the first release belong to a private history, so they cannot be looked up in this repository.
+This page holds the current speed, memory and correctness results of `oiu`, compared with Python `mlx-lm` and oMLX. It also lists the [slower alternatives](#slower-alternatives) that oiu avoids. [Correctness checks](correctness.md) describes the tools. Raw output stays local in the git-ignored `comparisons/out/`. An oiu commit that is not in this repository belongs to its private history.
 
 ## Current numbers at a glance
 
@@ -31,7 +31,7 @@ Most Qwen4, Qwen3.8 and Inkling 2 runs use three requests at temperature 0 (`com
 
 ## Qwen4 on the Mac mini (M6, 32 GB)
 
-Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. The oMLX numbers are from an earlier day, on the same requests and the same Mac.
+Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. The oMLX numbers use the same requests and the same Mac, on another day.
 
 | Request | oiu (tok/s) | oMLX (tok/s) |
 |---|---|---|
@@ -39,17 +39,17 @@ Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. 
 | Paragraph | 61.0 | 45.1 to 52.5 |
 | Edit | 129.8 | 118.8 to 119.0 |
 
-- **It fits.** The model loads in about 13 s, tokenizer included, and takes 20 GB. The peak is 23 to 24 GB with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file. Without the file-backed table, the footprint reached 31 GB within 5 seconds.
-- **Agent turns are level with oMLX on most turns.** With the same prompts, the session decoded at 48 to 99 tokens per second in oiu and at 57 to 105 in oMLX. oMLX was 13% faster on the change turn and 2 to 5% on the rewrite. Later patches made oiu's session about 5% faster.
+- **It fits.** The model loads in about 13 s, tokenizer included, and takes 20 GB. The peak is 23 to 24 GB with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file. Without the file-backed table, the footprint reaches 31 GB within 5 seconds.
+- **Agent turns are level with oMLX on most turns.** With the same prompts, the session decoded at 48 to 99 tokens per second in oiu and at 57 to 105 in oMLX. oMLX is 13% faster on the change turn and 2 to 5% on the rewrite.
 - **Memory bandwidth limits decode.** A step of one token reads about 2.9 GB of weights at about 113 GB/s, and a step of 8 tokens reads about 6.9 GB at the same rate. So a step gets cheaper only when it reads fewer bytes, which needs another checkpoint. A round with one draft takes about 31 ms, of which about 28.5 ms is the verify step. The GPU is busy for 92% of the time.
 - **The MTP head drafts as well as oMLX's head.** On the same 384 positions, oiu's first draft was right 331 times and oMLX's 329 times.
 - **Copies carry the edits.** A step can check up to 15 tokens copied from the conversation. The model accepted 985 of 991 copied tokens in the edit. A copy runs only when the head's guess is its first token, which removes most rejected copies.
 
-These changes gave the most speed:
+These parts give the most speed:
 
-| Change | Effect |
+| Part | Effect |
 |---|---|
-| Leaving the file-backed table out of MLX's memory limit | Decode from 24 to 43 tok/s. The GPU had waited for memory that was never used. |
+| Leaving the file-backed table out of MLX's memory limit | Decode at 43 instead of 24 tok/s, because the GPU does not wait for memory that is never used |
 | The MTP head with one draft | Decode about a third faster |
 | Copies from the conversation | Edits twice as fast |
 | Building MLX with `NDEBUG`, and keeping its pool of freed buffers | 8 to 11% faster decode |
@@ -81,11 +81,11 @@ Time to the first token of a cold prompt, 20 December 2026, with `iogpu.wired_li
 
 oMLX read almost the same prompts (21,001 and 31,618 tokens) in 12.70 to 12.86 s and 19.80 to 20.09 s without INT8 prefill, and in 11.41 s and 17.91 to 17.99 s with it. So oMLX is 2 to 5% faster without INT8 prefill and 14 to 17% faster with it. At 1,125 tokens, oiu took 0.83 s and oMLX 0.61 to 0.81 s.
 
-The prompt kernels closed most of a gap that was 1.4 to 1.6 times before. What each one gave, measured on 21,000 to 33,000 tokens:
+What each part saves on prompts of 21,000 to 33,000 tokens:
 
-| Change | Effect |
+| Part | Effect |
 |---|---|
-| Prompt steps of 2,048 tokens instead of 512 | From about 840 to about 1,120 tok/s |
+| Prompt steps of 2,048 tokens instead of 512 | About 1,120 instead of 840 tok/s |
 | Reading n-gram rows one step ahead (`speed/0008`) | The rows take 7 to 30 ms per step instead of 60 to 240 ms |
 | Kernels for the hyper-connections | About 1.1 s per 21,000 tokens |
 | Fused expert kernels (`speed/0011`) | About 1.5 s per 21,000 tokens |
@@ -93,9 +93,9 @@ The prompt kernels closed most of a gap that was 1.4 to 1.6 times before. What e
 | Attention and indexer kernels (`speed/0019`) | About 1.7 s per 21,000 tokens |
 | Feeding the MTP head in groups of prompt steps | About 1.5 s per 21,000 tokens |
 
-- **The block attention is limited by its memory reads.** Each call reads about 8.6 GB of gathered keys and values. Four other kernel layouts were slower ([what did not work](#what-did-not-work)).
-- **The first prompt after a load is no longer slower.** Wide MTP steps now compile only after the engine has been idle for 1 s. Four prompts of about 1,400 tokens took 0.82 to 0.88 s each. The first one took 1.38 to 1.49 s before.
-- **More prefetch threads do not help.** 1 to 32 threads for the n-gram rows gave the same times, even with a cold file cache.
+- **The block attention is limited by its memory reads.** Each call reads about 8.6 GB of gathered keys and values. Other kernel layouts are slower ([slower alternatives](#slower-alternatives)).
+- **The first prompt after a load is as fast as the next ones.** Wide MTP steps compile only after the engine has been idle for 1 s. Four prompts of about 1,400 tokens took 0.82 to 0.88 s each.
+- **More prefetch threads do not help.** 1 to 32 threads for the n-gram rows give the same times, even with a cold file cache.
 
 ### INT8 prefill ported from oMLX
 
@@ -136,13 +136,7 @@ Both stop at the GPU working set, not at the system memory. A prompt above the l
 
 ### Alternating Qwen4 conversations
 
-Two conversations of up to about 23,000 tokens took turns for five turns each, with the default prompt cache of 2 GB (22 December 2026). The daemon once counted the n-gram table as GPU memory, and then moved a conversation out of memory on every switch:
-
-| | Table counted | Table left out (now) |
-|---|---|---|
-| Prompts moved out of memory | 4 | 0 |
-| Turns continued from memory / from the SSD | 4 / 4 | 8 / 0 |
-| Written to the SSD between turns | 0.82 GB | 0 |
+Two conversations of up to about 23,000 tokens took turns for five turns each, with the default prompt cache of 2 GB (22 December 2026). The daemon does not count the n-gram table as GPU memory, so both conversations stay in memory: all 8 later turns continued from memory, and nothing went to the SSD between turns. With the table counted, every switch would move a conversation out.
 
 Four conversations of 32,000 to 38,000 tokens with `cache_memory_mb` 8192 also passed. The footprint reached 24 GB, and swap did not grow.
 
@@ -151,7 +145,7 @@ Four conversations of 32,000 to 38,000 tokens with `cache_memory_mb` 8192 also p
 - **Memory.** The model loads in 5.0 to 6.2 s and holds 17 GB. After a prompt of 21,066 tokens it holds 20 GB, or 21 to 22 GB with the MTP head.
 - **Prefill.** About 215 to 250 tokens per second. 21,066 tokens took 97 s.
 - **Decode without drafts.** 7.5 to 7.9 tokens per second, level with oMLX. Each token reads about 19 GB of weights, so memory bandwidth is the limit. oMLX cannot use the MTP head of this checkpoint, because it does not read `optiq/mtp.safetensors`.
-- **uio completes its task in the default working set.** At a context window of 59,392 tokens and with two parallel subagents, the task took 17 minutes and 26 seconds and 24 requests, and memory peaked at 24.3 GB. Earlier runs ran out of GPU memory: MLX's pool of freed buffers grew to 5.8 GB, and recurrent states that MLX had not computed yet held 2.1 GB that no array reported. [Architecture](architecture.md#memory-pressure) describes the fixes.
+- **uio completes its task in the default working set.** At a context window of 59,392 tokens and with two parallel subagents, the task took 17 minutes and 26 seconds and 24 requests, and memory peaked at 24.3 GB. [Architecture](architecture.md#memory-pressure) describes how the daemon limits MLX's pool of freed buffers and the memory of recurrent states.
 
 ### Choosing the number of drafts per step
 
@@ -179,36 +173,35 @@ Inkling-2-Mini-oQ4e-mtp loads in 2.3 to 4.6 s and holds 15.6 GB, plus 0.44 GB wi
 | up to 3, chosen per step | 32.0 (43%) | 32.3 (69%) | 35.1 (68%) | 32.7 (47%) |
 | 7 | 18.9 (14%) | 22.8 (28%) | 24.4 (29%) | 19.0 (15%) |
 
-- **Drafts do not pay off yet.** A step of 2 to 8 tokens takes twice as long as a step of 1, because only single tokens use the fused decode kernels. The head also always computes its whole block of 8. Decode kernels for 2 to 8 tokens would change this.
+- **Drafts do not pay off.** A step of 2 to 8 tokens takes twice as long as a step of 1, because only single tokens use the fused decode kernels. The head also always computes its whole block of 8. Decode kernels for 2 to 8 tokens would change this.
 - **The turn cache works, the SSD cache is off.** In a live conversation, the third turn reused 803 of 930 tokens. The SSD cache cannot store layers that combine attention keys with convolution states.
 
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
-Decode of 128 tokens after `speed/0005` and `speed/0015` to `speed/0018` (21 December 2026):
+Decode of 128 tokens (21 December 2026):
 
-| Model | Mode | First version of the patches (tok/s) | All patches (tok/s) |
-|---|---|---|---|
-| Qwen3.5-0.8B | MTP, temperature 0 | 66.1 to 66.8 | 81.0 to 81.3 |
-| Qwen3.5-0.8B | MTP, temperature 0.7 | 51.8 to 53.2 | 58.1 to 62.1 |
-| Qwen3.5-0.8B | 8-bit KV cache, no MTP | 73.7 to 74.1 | 76.5 to 76.6 |
-| Qwen3.5-4B | no MTP | 14.8 to 15.6 | 16.4 to 17.0 |
-| Qwen3.5-4B | MTP, temperature 0 | 20.8 to 21.1 | 21.9 to 22.6 |
-| Qwen3.5-4B | MTP, temperature 0.7 | 18.1 to 19.6 | 20.7 to 21.5 |
+| Model | Mode | Decode (tok/s) |
+|---|---|---|
+| Qwen3.5-0.8B | MTP, temperature 0 | 81.0 to 81.3 |
+| Qwen3.5-0.8B | MTP, temperature 0.7 | 58.1 to 62.1 |
+| Qwen3.5-0.8B | 8-bit KV cache, no MTP | 76.5 to 76.6 |
+| Qwen3.5-4B | no MTP | 16.4 to 17.0 |
+| Qwen3.5-4B | MTP, temperature 0 | 21.9 to 22.6 |
+| Qwen3.5-4B | MTP, temperature 0.7 | 20.7 to 21.5 |
 
 The 4B model reads prompts at about 143 tokens per second here, and the 0.8B model at about 800. On the Mac mini (M6, 32 GB), the 4B model reads 1,000 tokens at 1,887 tokens per second and decodes at 40 without drafts and 65 to 164 with them.
 
 ### Against mlx-lm
 
-- **The 0.8B model is level with mlx-lm.** oiu decoded at 70.0 to 72.3 tokens per second through its HTTP server, and mlx-lm at 71.4 to 73.6 in its own loop (20 December 2026, mlx-swift-lm `dd9d655b`). An earlier gap of 6.1% closed when MLX was built with `NDEBUG` and mlx-swift-lm was updated.
-- **The 4B model on the Mac mini (M6, 32 GB) is 1 to 4% behind in decode** and 3 to 4.5% in prefill, at an older commit. Peak memory was 65 to 155 MiB lower in Swift.
+- **The 0.8B model is level with mlx-lm.** oiu decoded at 70.0 to 72.3 tokens per second through its HTTP server, and mlx-lm at 71.4 to 73.6 in its own loop (20 December 2026, mlx-swift-lm `dd9d655b`).- **The 4B model on the Mac mini (M6, 32 GB) is 1 to 4% behind in decode** and 3 to 4.5% in prefill, at an older commit. Peak memory was 65 to 155 MiB lower in Swift.
 
 ### Long prompt repeatability
 
-On the MacBook Air (M1, 8 GB), one early run of the 4B model read 16,000 tokens at only 66 tokens per second, while macOS swapped heavily. Five later runs with the same settings gave 135.6 to 139.9 tokens per second at the same peak memory of 4,822 MiB, although macOS still compressed and swapped. The cause of the slow run is unknown.
+On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.9 tokens per second in five of six runs, with a peak memory of 4,822 MiB. The sixth run reached only 66 tokens per second, while macOS swapped heavily. Its cause is unknown ([investigation](../plans/speed-investigation.md)).
 
 ### Fused projections in the Qwen3.5 drafter
 
-Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `speed/0016` does for the target model, gave no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.
+Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `speed/0016` does for the target model, gives no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.
 
 ## What the speed patches gain
 
@@ -256,7 +249,7 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (
 | Inkling-2-Mini-oQ4e-mtp | off | 16 | 133,120 | 389 s |
 
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
-- **Two patches made the windows larger on the MacBook Air (M1, 8 GB).** `required/0013` raised the window with MTP from 8,192 to 26,624 tokens. `required/0007` raised the 8-bit window from 32,768 to 76,800.
+- **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `required/0013`, the window with MTP is 8,192 instead of 26,624 tokens. Without `required/0007`, the 8-bit window is 32,768 instead of 76,800.
 
 ## Start-up and memory
 
@@ -291,11 +284,11 @@ On 17 December 2026, a LaunchDaemon in launchd's system domain ran oiu as a norm
 
 ### The first request after a start
 
-The first request after a load once took 3.7 to 7.7 s for 4 new tokens on the Mac mini (M6, 32 GB), because macOS had compressed the weights during the load. oiu now sets MLX's wired limit before the load, because macOS does not compress wired pages. With that alone, a request sent 15 s after the load still took 0.62 to 7.6 s.
+oiu sets MLX's wired limit before a load, because macOS does not compress wired pages. Without the limit, macOS compresses the weights during the load, and the first request takes 3.7 to 7.7 s for 4 new tokens on the Mac mini (M6, 32 GB). The limit is not enough alone: a request 15 s after the load takes 0.62 to 7.6 s unless the [GPU stays awake](#keeping-the-gpu-awake).
 
 ### Keeping the GPU awake
 
-Apple silicon parks the GPU after about a second without work. macOS then unwires the model's buffers, about 23.6 GB for Qwen4, and may compress them. A kernel of one element every 0.5 s keeps the GPU awake for `keep_warm_seconds` after a load or a request. The first request then took 0.22 to 0.24 s in all 10 runs. Decode speed did not change, and the macOS default wired limit is enough.
+Apple silicon parks the GPU after about a second without work. macOS then unwires the model's buffers, about 23.6 GB for Qwen4, and may compress them. A kernel of one element every 0.5 s keeps the GPU awake for `keep_warm_seconds` after a load or a request. The first request then takes 0.22 to 0.24 s (10 runs). Decode speed is the same, and the macOS default wired limit is enough.
 
 ### A cold file cache
 
@@ -429,30 +422,28 @@ Three of the nine answers pass the strict check. The other six miss it at one or
 
 ## Decision
 
-oiu is built on mlx-swift-lm. The first comparison on the MacBook Air (M1, 8 GB) asked for a decode speed of 1.2 times oMLX, and mlx-swift-lm did not reach it: the engines were within about 10% of each other. The choice was made because templates and answers were correct, and because Swift used less memory. It read 16,000 tokens with the 4B model, where oMLX ran out of memory at 8,000.
+oiu is built on mlx-swift-lm because its templates and answers are correct and because it uses less memory. On the MacBook Air (M1, 8 GB), it reads 16,000 tokens with the 4B model, where oMLX runs out of memory at 8,000. Speed is not the reason: the decode speeds of the engines are within about 10% of each other.
 
-## What did not work
+## Slower alternatives
 
-Decode on Qwen4:
+oiu avoids these designs and settings, because they are slower or fail. Decode on Qwen4:
 
 - **More than one draft.** A second draft is accepted 58 to 60% of the time and a round then takes 39.5 instead of 31.9 ms, so it only breaks even.
 - **Drafting over the whole vocabulary.** It accepts the same drafts as the 65,536 most common tokens and is 3 to 9% slower.
-- **Shorter matches for copies without the head's agreement.** They gain 2.5% on the agent session, but lose 4 to 6% on prose.
-- **A GPU lookup in the file-backed n-gram table.** Metal makes every buffer it binds resident, so each step read whole 80 MB shards. The lookup stays on the CPU, and its read-back costs about 1.4 ms per round.
-- **Larger command buffers and a higher memory limit.** Both were level or slower.
+- **Shorter matches for copies without the head's agreement.** They gain 2.5% on the agent session and lose 4 to 6% on prose.
+- **A GPU lookup in the file-backed n-gram table.** Metal makes every buffer it binds resident, so each step reads whole 80 MB shards. The lookup runs on the CPU, and its read-back costs about 1.4 ms per round.
+- **Larger command buffers and a higher memory limit.** Both are level or slower.
 
 Prompts on Qwen4:
 
-- **Other layouts of the block attention.** Two queries per tile, fewer exchanges between simdgroups, and scoring all head dimensions in each simdgroup were slower. One large tensor operation does not compile.
-- **The portable attention kernels (`speed/0013`).** They were slower than MLX on the Mac mini (M6, 32 GB) and no faster on the MacBook Air (M1, 8 GB), so `speed/0014` and `speed/0019` take their place.
+- **Other layouts of the block attention.** Two queries per tile, fewer exchanges between simdgroups, and scoring all head dimensions in each simdgroup are slower. One large tensor operation does not compile.
+- **The portable attention kernels (`speed/0013`).** They are slower than MLX on the Mac mini (M6, 32 GB) and no faster on the MacBook Air (M1, 8 GB), so `speed/0014` and `speed/0019` take their place.
 - **Tensor-unit kernels on M1.** They fail the numerical checks there.
-- **Hyper-connection kernels on M1.** Prototypes were 4 to 6% slower than MLX, so these kernels run only on M5 and newer.
+- **Hyper-connection kernels on M1.** They are 4 to 6% slower than MLX, so these kernels run only on M5 and newer.
 - **`madvise` for the n-gram rows.** It is about 6% slower than the reading threads at 21,000 tokens.
-- **Prompt steps of 4,096 tokens.** The one run crashed the Mac, possibly because another server still held its memory.
+- **Prompt steps of 4,096 tokens.** The only run crashed the Mac, possibly because another server still held its memory.
 
 Memory and loading:
 
-- **Reading the checkpoint past the file cache (`F_NOCACHE`).** The load took 24 to 26 s instead of 9 to 10 s.
-- **Turning off MLX's graph compilation.** Both Swift and Python became 5 to 6% slower.
-
-Two causes are still open. The [speed and accuracy investigation](../plans/speed-investigation.md) tracks them.
+- **Reading the checkpoint past the file cache (`F_NOCACHE`).** The load takes 24 to 26 s instead of 9 to 10 s.
+- **Turning off MLX's graph compilation.** Both Swift and Python are 5 to 6% slower without it.

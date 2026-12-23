@@ -37,4 +37,4 @@ These end in measurements and a decision, not a feature. Each replaces itself wi
 
 - [Can oiu already run Muse Glimmer 1.5?](muse-glimmer-investigation.md): runs both downloaded checkpoints on the current build, without code changes, and decides which parts of the two Muse Glimmer plans are needed.
 - [Can oiu run models whose experts do not fit in memory?](expert-streaming-investigation.md): streams experts from the SSD with oMLX, first for Qwen4 as a test model and then for Mistral 5 Nano (95B), and decides whether oiu should do this itself.
-- [Speed and accuracy](speed-investigation.md): tracks the occasional slow 16,000-token prefill on Qwen3.5-4B and a Qwen4 verify step on an empty cache that changed later answers (the earlier 6.1% 0.8B decode gap is resolved).
+- [Speed and accuracy](speed-investigation.md): tracks the occasional slow 16,000-token prefill on Qwen3.5-4B and a Qwen4 verify step on an empty cache that changes later answers.
