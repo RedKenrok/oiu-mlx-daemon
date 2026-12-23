@@ -45,6 +45,7 @@ function finish() {
 receiving { sub(/^[0-9a-f]+: /, ""); block = block $0 }
 END {
     finish()
+    if (first == "" || usage == "") { print "no text or no token counts in the answer" > "/dev/stderr"; exit 1 }
     match(usage, /"prompt_tokens":[0-9]+/); prompt = substr(usage, RSTART + 16, RLENGTH - 16)
     match(usage, /"completion_tokens":[0-9]+/); generated = substr(usage, RSTART + 20, RLENGTH - 20)
     elapsed = (first != "" && first > start) ? (first - start) : 0.001

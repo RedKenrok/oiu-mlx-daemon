@@ -17,6 +17,12 @@ Deferred until upstream `mlx-swift-lm` adds native batching support. Checking `v
 
 One request at a time was fast enough for a uio task with two parallel subagents on Qwen4: a subagent waited at most 18 s ([performance](technical/performance.md#uio-with-qwen4-on-the-mac-mini-m6-32-gb)). Revisit this once `mlx-swift-lm` gains native batched KV caches and generation.
 
+### Drafts for Muse Glimmer 1.5
+
+The model decodes at 6.5 to 9.6 tokens per second, and drafts are the only way to make it clearly faster, because memory bandwidth limits single tokens. Meta publishes a drafter (`Muse-Glimmer-1.5-30B-assistant`, 2.8B parameters, DFlash-2), and oMLX supports it.
+
+Deferred until upstream `mlx-swift-lm` has a DFlash-2 drafter to use or build on. Open question: rejected drafts must be taken back from sliding-window layers of 2,048 tokens.
+
 ### Several models in memory
 
 oiu keeps one model in memory. On a Mac with 64 GB or more, two programs that use different models force a reload of 10 to 30 s on every switch. A memory-budgeted pool of engines (`max_loaded_models`, default 1) would keep more than one model when they fit, and drop the least recently used one when memory is needed. Open questions: how to count the memory of a second model before loading it, how the wired-memory ticket and MLX's process-wide limits work with two engines, and whether the scheduler should then prefer requests for a loaded model. The daemon already allows one small embedding model to stay loaded next to the active chat model (see [API reference](reference/api.md#post-v1embeddings)).

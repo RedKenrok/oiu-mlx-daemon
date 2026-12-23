@@ -6,6 +6,8 @@ public enum ImageScaleFilter: String, Sendable, Equatable {
     case bicubic
     /// Catmull-Rom cubic transform (`CIBicubicScaleTransform` with B = 0 and C = 0.5), matching uio's `mediafile.Fit`.
     case catmullRom
+    /// Lanczos transform (`CILanczosScaleTransform`), matching the Muse Glimmer processor.
+    case lanczos
 }
 
 /// Public description of a model family's image sizing contract, advertised under `/v1/models` `capabilities.image_size`.
@@ -298,6 +300,62 @@ public struct Inkling2ImageSizeRule: ImageSizeRule, Equatable, Sendable {
             throw APIError.invalidRequest("Could not prepare image input: The image is empty.")
         }
         return FallbackImageSizeRule.claudeHigh.size(width: width, height: height)
+    }
+}
+
+/// Image size rule for Muse Glimmer (`MuseGlimmerProcessor`), which picks the grid of merged patches closest to the image's shape.
+public struct MuseGlimmerImageSizeRule: ImageSizeRule, Equatable, Sendable {
+    public let patchSize: Int
+    public let mergeSize: Int
+    public let maxImageTokens: Int
+
+    /// Creates a Muse Glimmer image rule from the checkpoint's patch size, merge size and token limit.
+    public init(patchSize: Int = 14, mergeSize: Int = 2, maxImageTokens: Int = 4_096) {
+        self.patchSize = patchSize
+        self.mergeSize = mergeSize
+        self.maxImageTokens = maxImageTokens
+    }
+
+    public var ruleName: String { "muse_glimmer" }
+    public var scaleFilter: ImageScaleFilter { .lanczos }
+
+    /// The width and height in pixels of the area that one token covers.
+    private var blockSize: Int { patchSize * mergeSize }
+
+    public var capabilityDescriptor: ImageSizeDescriptor? {
+        ImageSizeDescriptor(
+            patchSize: patchSize, mergeSize: mergeSize, maxPixels: maxImageTokens * blockSize * blockSize)
+    }
+
+    /// Port of `museSmartResize` in `MLXVLM/Models/MuseGlimmer.swift`. It keeps `Float` and the order of the candidates, because a tie decided differently would change the token count.
+    public func targetSize(width: Int, height: Int) throws -> (width: Int, height: Int) {
+        guard width > 0, height > 0 else {
+            throw APIError.invalidRequest("Could not prepare image input: The image is empty.")
+        }
+        var idealRows = Float(height) / Float(blockSize)
+        var idealColumns = Float(width) / Float(blockSize)
+        let ratio = idealColumns / idealRows
+        if idealRows * idealColumns > Float(maxImageTokens) {
+            idealRows = (Float(maxImageTokens) / ratio).squareRoot()
+            idealColumns = idealRows * ratio
+        }
+
+        let rowOptions = Set([Int(idealRows.rounded(.down)), Int(idealRows.rounded(.up))]).sorted()
+        let columnOptions = Set([Int(idealColumns.rounded(.down)), Int(idealColumns.rounded(.up))]).sorted()
+        let candidates = rowOptions.flatMap { rows in columnOptions.map { (rows: rows, columns: $0) } }
+            .filter { $0.rows >= 1 && $0.columns >= 1 && $0.rows * $0.columns <= maxImageTokens }
+        let sourceRatio = Float(height) / Float(width)
+        /// How far the shape of a grid is from the shape of the image.
+        func distance(_ grid: (rows: Int, columns: Int)) -> Float {
+            abs(Float(grid.rows) / Float(grid.columns) - sourceRatio)
+        }
+        let best =
+            candidates.min { distance($0) < distance($1) }
+            ?? (
+                rows: max(1, Int(idealRows.rounded(.toNearestOrEven))),
+                columns: max(1, Int(idealColumns.rounded(.toNearestOrEven)))
+            )
+        return (width: best.columns * blockSize, height: best.rows * blockSize)
     }
 }
 

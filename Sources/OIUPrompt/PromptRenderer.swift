@@ -307,9 +307,15 @@ public struct PromptRenderer: Sendable {
             }
         }
 
-        let resumeLength = baseResumeLength.map { Self.expandedPosition(forBasePosition: $0, imageRanges: imageRanges) }
-        let lastQueryEnd = baseLastQueryEnd.map { Self.expandedPosition(forBasePosition: $0, imageRanges: imageRanges) }
-        let stableStart = baseStableStart.map { Self.expandedPosition(forBasePosition: $0, imageRanges: imageRanges) }
+        /// Maps a position before the image expansion to the same place after it.
+        func expandedPosition(_ basePosition: Int) -> Int {
+            Self.expandedPosition(
+                forBasePosition: basePosition, imageRanges: imageRanges,
+                markerTokensPerSide: imageGeometry.markerTokensPerSide)
+        }
+        let resumeLength = baseResumeLength.map(expandedPosition)
+        let lastQueryEnd = baseLastQueryEnd.map(expandedPosition)
+        let stableStart = baseStableStart.map(expandedPosition)
 
         // Never snapshot inside an image's patch token run so every image sits wholly in one segment.
         let safeSnapshots = [stableStart, lastQueryEnd, resumeLength].compactMap { $0 }.filter { point in
@@ -322,13 +328,16 @@ public struct PromptRenderer: Sendable {
     }
 
     /// Maps a token index in the pre-expansion `baseTokens` array to its corresponding index
-    /// in the post-expansion `tokens` array after image placeholders were expanded to `imageRanges`.
-    static func expandedPosition(forBasePosition basePosition: Int, imageRanges: [Range<Int>]) -> Int {
+    /// in the post-expansion `tokens` array after image placeholders were expanded to `imageRanges`, with
+    /// `markerTokensPerSide` more tokens before and after each range.
+    static func expandedPosition(
+        forBasePosition basePosition: Int, imageRanges: [Range<Int>], markerTokensPerSide: Int = 0
+    ) -> Int {
         var shift = 0
         for range in imageRanges {
-            let baseImageIndex = range.lowerBound - shift
+            let baseImageIndex = range.lowerBound - markerTokensPerSide - shift
             if baseImageIndex < basePosition {
-                shift += range.count - 1
+                shift += range.count - 1 + 2 * markerTokensPerSide
             } else {
                 break
             }

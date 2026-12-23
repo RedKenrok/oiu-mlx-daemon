@@ -40,6 +40,7 @@ A patch may depend on earlier patches in the same series, so `scripts/apply-vend
 | [0013](mlx-swift-lm/required/0013-mtp-prefill-memory-and-last-token-logits.md) | [MIT](LICENSE-MIT) | Evaluates Qwen3.5 VLM emitted hidden chunks during MTP prefill, keeps `lastTokenOnly` logits projection during prefill, and copies/frees full-prompt hidden buffers after drafter preparation. |
 | [0014](mlx-swift-lm/required/0014-inkling2-omlx-layout.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: loads Inkling 2 checkpoints that oMLX quantised, by splitting their stacked projections and message gates in `Inkling2FusedCheckpoint.swift`. |
 | [0015](mlx-swift-lm/required/0015-inkling2-dspark-resume.md) | [MIT](LICENSE-MIT) | Conforms the Inkling 2 DSpark draft to `ResumableMTPDrafterModel` for cross-turn drafting. |
+| [0016](mlx-swift-lm/required/0016-muse-glimmer-image-prompt.md) | [MIT](LICENSE-MIT) | Conforms `MuseGlimmerProcessor` to `ImagePromptPreparing` for direct image prompt preparation. |
 
 ## mlx-swift-lm/speed
 

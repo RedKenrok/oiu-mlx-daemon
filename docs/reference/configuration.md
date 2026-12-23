@@ -142,6 +142,8 @@ Measured drift against 16-bit KV caches (teacher forcing across agent, file-edit
 | Qwen3.5-4B-OptiQ-4bit | 32,768 -> 17,408 (-46.9%) | 0.0002 to 0.0084 | 0.0386 | 2 of 127 | not measured |
 | Qwen3.5-9B-OptiQ-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 32,768 -> 17,408 (-46.9%) | 0.0002 to 0.0110 | 0.0612 | 1 of 127 | 6 of 10 (16-bit: 7 of 10) |
 | Qwen3.8-27B-OptiQ-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 65,536 -> 34,816 (-46.9%) | 0.0007 to 0.0098 | 0.0611 | 0 of 127 | 8 of 10 (16-bit: 8 of 10) |
+| Muse-Glimmer-1.5-30B-MLX-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0007 to 0.0086 | 0.0488 | 0 of 125 | not measured |
+| Muse-Glimmer-1.5-30B-oQ4e (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0034 to 0.0118 | 0.1178 | 3 of 125 | not measured |
 | Inkling 2 | unchanged: no layer uses an 8-bit cache | | | | |
 | Gemma | not measured | not measured | not measured | not measured | not measured |
 

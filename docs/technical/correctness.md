@@ -39,7 +39,7 @@ TEST_RUNNER_OIU_TEST_MODEL=~/Code/_models/Qwen4-35B-A3B-oQ4e-mtp TEST_RUNNER_OIU
 
 ### Images
 
-`comparisons/compare_vlm.py score` compares oiu's answers to image requests with oMLX's engine. The request asks for temperature 0, `logprobs: true` and no reasoning. The script compares the number of prompt tokens, which shows that both expand the image to the same size, and then the log-probability of every answer token. It reads the sequence at once, and again with the answer token by token. The largest difference between these two reads is the noise. Inkling 2 reasons even at effort `none`, so the script puts oiu's reasoning before the answer. Stop oiu before the script starts, because it loads the model too:
+`comparisons/compare_vlm.py score` compares oiu's answers to image requests with oMLX's engine. The request asks for temperature 0, `logprobs: true` and no reasoning. The script compares the number of prompt tokens, which shows that both expand the image to the same size, and then the log-probability of every answer token. It reads the sequence at once, and again with the answer token by token. The largest difference between these two reads is the noise. Inkling 2 reasons even at effort `none`, and Muse Glimmer at its lowest effort `low`, so the script puts oiu's reasoning before the answer. Stop oiu before the script starts, because it loads the model too:
 
 ```sh
 /opt/homebrew/opt/omlx/libexec/bin/python3 -I comparisons/compare_vlm.py score MODEL_DIR CHAT_TEMPLATE request.json response.json
