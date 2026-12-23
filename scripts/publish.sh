@@ -19,11 +19,12 @@ fail() {
     exit 1
 }
 
-# cleanup removes the check formula, its tap, and a tag that was never published.
+# cleanup removes the check formula, its tap and their trust entries, and a tag that was never published.
 cleanup() {
     if [ -n "$temporary" ]; then
         rm -rf "$temporary"
         brew uninstall --formula "$check_formula" >/dev/null 2>&1 || true
+        brew untrust --formula "$check_tap/$program" "$check_formula" >/dev/null 2>&1 || true
         brew untap "$check_tap" >/dev/null 2>&1 || true
     fi
     if [ -n "$own_tag" ]; then git tag -d "$tag" >/dev/null; fi
