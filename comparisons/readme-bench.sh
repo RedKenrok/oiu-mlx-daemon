@@ -17,9 +17,11 @@
 #   PREFILL_CHARS       characters sliced from MLX C++ sources for long prefill (default 68000, ~21k tokens)
 #   DECODE_MAX_TOKENS   optional cap on max_tokens for decode prompts (unset uses each fixture's value)
 #   OMLX_PORT           TCP port for temporary oMLX server (default 8010)
+#   OMLX_MODEL_SETTINGS JSON object of oMLX model settings (default {"a8_prefill_enabled": false}, which
+#                       keeps INT8 activation prefill off)
 #
-# For omlx, OMLX_API_KEY is read from .env in the repository root, and a8_prefill_enabled is forced
-# to false so INT8 activation prefill stays off. The script backs up and restores ~/.omlx settings.
+# For omlx, the temporary server gets a random API key, so no stored key is needed. The script backs
+# up and restores ~/.omlx settings.
 set -eu
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
@@ -39,6 +41,8 @@ out_file=${OUT_FILE:-"comparisons/out/readme-bench/${model}-${program}.jsonl"}
 prefill_chars=${PREFILL_CHARS:-68000}
 decode_max_tokens=${DECODE_MAX_TOKENS:-}
 omlx_port=${OMLX_PORT:-8010}
+omlx_default_settings='{"a8_prefill_enabled": false}'
+omlx_model_settings=${OMLX_MODEL_SETTINGS:-$omlx_default_settings}
 
 case "$program" in
 oiu)
@@ -153,18 +157,17 @@ prepare_session_body "$root/Tests/Fixtures/qwen4-session/1-change.json" "$work/s
 prepare_session_body "$root/Tests/Fixtures/qwen4-session/2-test.json" "$work/session-2.json"
 
 if [ "$program" = "omlx" ]; then
-    set -a
-    # shellcheck source=/dev/null
-    . "$root/.env"
-    set +a
+    # The key only protects this temporary server, so it never needs the user's own oMLX key.
+    OMLX_API_KEY=$(uuidgen)
+    export OMLX_API_KEY
     mkdir -p "$omlx_backup" "$work/models"
     cp "$HOME/.omlx/settings.json" "$HOME/.omlx/model_settings.json" "$omlx_backup/"
     touch "$HOME/.omlx/oiu-run.lock"
     omlx_backed_up=1
     ln -s "$model_path" "$work/models/$model"
-    # Force INT8 activation prefill off so comparison uses exact prompt math.
-    jq --arg model "$model" \
-        '.models[$model] = ((.models[$model] // {}) + {a8_prefill_enabled: false})' \
+    # INT8 activation prefill is off by default, so the comparison uses exact prompt math.
+    jq --arg model "$model" --argjson settings "$omlx_model_settings" \
+        '.models[$model] = ((.models[$model] // {}) + $settings)' \
         "$omlx_backup/model_settings.json" > "$HOME/.omlx/model_settings.json"
     program_version=$(omlx --version 2>&1 | tail -1)
 else
@@ -224,6 +227,7 @@ while [ "$run" -le "$runs" ]; do
 
     if [ "$program" = "omlx" ]; then
         omlx serve --model-dir "$work/models" --port "$omlx_port" --memory-guard aggressive \
+            --api-key "$OMLX_API_KEY" \
             > "$work/server-$run.log" 2>&1 < /dev/null &
         until lsof -ti "tcp:$omlx_port" >/dev/null 2>&1; do sleep 0.5; done
         server_pid=$(lsof -ti "tcp:$omlx_port" | head -1)

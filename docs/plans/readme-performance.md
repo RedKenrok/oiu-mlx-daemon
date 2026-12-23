@@ -27,7 +27,7 @@ The `Makefile` already supports `make PATCH_SET=required build` (building into `
 
 ### 2. One script for all three programs (done)
 
-`comparisons/readme-bench.sh MODEL PROGRAM [RUNS]` runs `oiu`, `oiu-baseline` (`PATCH_SET=required`), or `omlx` on any checkpoint folder, forces `a8_prefill_enabled: false` for oMLX (backing up and restoring `~/.omlx/` settings), restarts the server between runs, waits for exit before starting the next run, and writes JSON lines for decode (`story`, `paragraph`, `edit`), agent turn 2 TTFT (`1-change` -> `2-test`), cold ~21,000-token prefill, and `phys_footprint` to `comparisons/out/readme-bench/<MODEL>-<PROGRAM>.jsonl`. The user runs the `omlx` program because it reads `OMLX_API_KEY` from `.env`.
+`comparisons/readme-bench.sh MODEL PROGRAM [RUNS]` runs `oiu`, `oiu-baseline` (`PATCH_SET=required`), or `omlx` on any checkpoint folder, sets `a8_prefill_enabled: false` for oMLX unless `OMLX_MODEL_SETTINGS` says otherwise (backing up and restoring `~/.omlx/` settings), restarts the server between runs, waits for exit before starting the next run, and writes JSON lines for decode (`story`, `paragraph`, `edit`), agent turn 2 TTFT (`1-change` -> `2-test`), cold ~21,000-token prefill, and `phys_footprint` to `comparisons/out/readme-bench/<MODEL>-<PROGRAM>.jsonl`. The temporary oMLX server gets a random API key, so the script needs no stored key.
 
 ### 3. Measure and write the table
 
