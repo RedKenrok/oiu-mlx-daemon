@@ -22,12 +22,11 @@ All code and automated tests for these items are complete. Only checks that need
 
 ## Unimplemented feature plans
 
-1. [Parallel SSD cache reads and batched `fsync` writes](ssd-cache-parallel-io.md): concurrent multi-block pre-reads and parallel `fsync` barriers for faster 32k to 100k cold resume and flush.
-2. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): sparse attention and indexer kernel support for `kv_bits = 8` on Qwen4.
-3. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts at least 10% faster and can become the default on M5 and newer GPUs.
-4. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
-5. [Muse Glimmer 1.5 for text, tools and reasoning](muse-glimmer-family.md): a model family for tool-call arguments, reasoning effort, forced tool calls and structured output. Starts after the investigation below.
-6. [Images for Muse Glimmer 1.5](muse-glimmer-images.md): the image size rule, the placeholder markers and the pixel preparation patch. Follows the family plan.
+1. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): sparse attention and indexer kernel support for `kv_bits = 8` on Qwen4.
+2. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts at least 10% faster and can become the default on M5 and newer GPUs.
+3. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
+4. [Muse Glimmer 1.5 for text, tools and reasoning](muse-glimmer-family.md): a model family for tool-call arguments, reasoning effort, forced tool calls and structured output. Starts after the investigation below.
+5. [Images for Muse Glimmer 1.5](muse-glimmer-images.md): the image size rule, the placeholder markers and the pixel preparation patch. Follows the family plan.
 
 Completed work belongs in the [technical documentation](../technical/README.md), with measurements in [performance](../technical/performance.md). Remove completed items from each plan, and remove a finished plan and its references.
 
