@@ -66,6 +66,7 @@ A patch may depend on earlier patches in the same series, so `scripts/apply-vend
 | [0019](mlx-swift-lm/speed/0019-qwen4-prompt-attention-nax.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: tensor-unit indexer scores, top-k, and block attention in `Qwen4ExpPromptAttentionNAX.swift`, used on M5 and newer. |
 | [0020](mlx-swift-lm/speed/0020-qwen4-int8-prefill-experts.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: opt-in 8-bit activations for the routed expert products of long Qwen4 prompt steps in `Qwen4ExpPromptInt8.swift`, on M5 and newer (`Qwen4PromptKernels.int8Experts`). |
 | [0021](mlx-swift-lm/speed/0021-qwen4-decode-hot-path.md) | [MIT](LICENSE-MIT) | Reads Qwen4 n-gram rows of decode and verify steps directly from the file-backed shards on the CPU, and prepares the Qwen4 MTP head's fused projections through the `MTPDrafterPreparing` hook. |
+| [0022](mlx-swift-lm/speed/0022-qwen4-8-bit-key-value-cache.md) | [Apache-2.0](LICENSE-APACHE) | Lets the Qwen4 prompt and decode attention kernels read 8-bit keys and values from a `QuantizedKVCache`, and adds `quantizeQwen4KeyValueCaches` to give the attention layers such a cache (`kv_bits = 8`). |
 
 ## mlx
 

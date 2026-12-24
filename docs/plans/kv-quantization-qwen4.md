@@ -1,22 +1,22 @@
 # An 8-bit KV cache for Qwen4
 
-This follows the general 8-bit KV cache (`kv_bits = 8`, [reference](../reference/configuration.md#8-bit-kv-cache-kv_bits--8)). On Qwen3.8 it raised the calibrated window by 45%, but long prompts took 11% longer ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). Start only when Qwen4 needs a longer window than its calibrated 122,880 tokens.
+`kv_bits = 8` works on Qwen4 ([reference](../reference/configuration.md#8-bit-kv-cache-kv_bits--8)). The kernels read the 8-bit keys and values directly (`speed/0022`, [note](../../patches/mlx-swift-lm/speed/0022-qwen4-8-bit-key-value-cache.md)). Tests on small generated models pass. No real checkpoint has run with it, so this plan holds the measurements that decide whether to recommend it, for work that needs a longer window than the calibrated 122,880 tokens.
 
-## Why Qwen4 is separate
+## Expected gains
 
-Qwen4's attention is sparse: an indexer scores blocks of earlier tokens, and attention reads only the picked blocks. The prompt kernels of `speed/0013`, `speed/0014`, and `speed/0019` (attention, the indexer's scores and top-k, and the q and k norms with the rotary) and the decode path read the 16-bit keys and values directly. The indexer also keeps its own key cache, which `TokenSegmentableKVCache` covers through `CacheList`. None of this reads a quantized cache.
+- **41.4% less KV memory per token.** The cache goes from 23,200 to 13,600 bytes per token, of which 2,720 bytes are the 16-bit indexer keys. The 16-bit window of 122,880 tokens takes 2.85 GB. The same memory holds about 209,000 tokens in 8 bits, but buffers that grow with the prompt also take their part, so calibration must show the real window.
+- **Less memory traffic in attention.** Each attention call of 2,048 rows reads about 8.6 GB of keys and values in 16 bits, and memory bandwidth limits it ([performance](../technical/performance.md#tensor-unit-attention-based-on-omlx)). In 8 bits it reads about 4.6 GB. Long prompts should not get slower, unlike on Qwen3.8, where they take 11% longer.
 
-## Expected memory and speed gains
+## Checks on the Mac mini (M6, 32 GB)
 
-- **41.4% less KV memory per token.** In 16-bit, Qwen4 stores `23,200 B/tok` (`20,480 B` of attention keys and values plus `2,720 B` of indexer keys). Quantizing attention keys and values to 8-bit affine (`group_size = 64`, `1.0625 B` per value including scales and biases) shrinks attention K/V by 46.9% to `10,880 B/tok`, bringing total KV storage down to `13,600 B/tok` while leaving the indexer cache in 16-bit. On a 32 GB Mac (25.0 GiB GPU working set with ~20 GB model footprint), this expands the usable context window from ~100,000 tokens toward ~160,000 tokens and cuts SSD turn-cache read and write volume by ~41%.
-- **Lower memory bandwidth in block-sparse attention (when dequantized in-kernel).** As measured in [performance](../technical/performance.md#tensor-unit-attention-based-on-omlx), each 2,048-row block-sparse attention call reads about `8.6 GB` of gathered 16-bit keys and values (`~430 GB/s` on M6) and is strictly memory-bandwidth bound, not compute bound. Reading 8-bit keys and values directly inside the attention kernel and dequantizing them in registers or threadgroup memory cuts DRAM reads nearly in half (`~4.6 GB` per call instead of `~8.6 GB`), which is expected to make long-context sparse prefill and decode faster than 16-bit once in-kernel dequantization is in place.
-- **Why keeping the indexer cache 16-bit protects quality at minimal cost.** The indexer keys are only `11.7%` of total KV bytes (`2,720 B/tok`), yet their dot products select which 512 blocks enter attention. Quantizing indexer keys risks flipping block choices (dropping an entire 4-token block causes far larger logit drift than 8-bit attention rounding) while saving almost no memory.
+1. **Kernels.** Teacher forcing with `oiu-compare logits --kv-bits 8`, once with `--prompt-kernels all` and once with `none`. The difference between the two must stay within the noise, because both read the same 8-bit numbers.
+2. **Drift.** Teacher forcing at 8 against 16 bits on 4,000 and 24,000 prompt tokens, with answer steps of one and two tokens. Report the mean and largest difference and the changed top tokens, and compare them with the drift of the other models in the reference. If the drift is clearly larger, count how often the indexer picks other blocks than with the 16-bit cache. A changed block changes the answer more than rounding does.
+3. **Speed.** Prefill and decode of prompts from about 1,000 to 100,000 tokens at both widths, on the same build.
+4. **Context window.** `oiu calibrate --dry-run` at both widths, with the MTP head on.
+5. **Task.** The uio acceptance task at both widths.
 
-## Steps
+## Decision
 
-1. **Choose the path (measure pre-dequantization vs in-kernel dequantization).**
-   - **Prototype A (pre-dequantize picked blocks):** Gather and dequantize only the picked blocks into temporary 16-bit buffers before calling the existing attention kernels. This is quick to validate drift and context capacity, but it adds an extra 16-bit write and read (`~17 GB` extra traffic at 2,048 rows), so it is expected to slow down attention.
-   - **Production path (in-kernel 8-bit reads):** Teach the block-sparse attention kernels (`speed/0014` on M1 to M4 and `speed/0019` on M5 and newer) and Qwen4 decode attention to load packed `uint8` keys and values with their per-64-element scales and biases and dequantize inside the tile loader. Because gathered attention is bandwidth-bound on K/V loads, halving the bytes fetched per block is expected to speed up long-context attention while keeping the 41.4% memory reduction. Keep new kernels in their own file behind a `Qwen4PromptKernels` switch (see [development](../technical/development.md#dependencies)).
-2. **Keep the indexer cache 16-bit.** Leave the indexer key cache unquantized (`2,720 B/tok`) unless Mac mini (M6, 32 GB) profiling shows a reason to compress it, because preserving exact block selection keeps output drift low.
-3. **Turn cache and SSD cache.** `CacheList` with quantized children must trim, branch, and segment like today's. The layout hash keeps 8-bit and 16-bit chains apart, and SSD restore benefits automatically from ~41% smaller block files.
-4. **Measure** the drift, the indexer's block choices against the 16-bit cache (a changed block choice changes the answer more than rounding does), the context window from calibration, decode and prefill speed, and the uio task evaluation suite, as in the first plan.
+Recommend `kv_bits = 8` for Qwen4 in the reference when the window grows by at least 25%, the task still passes, and long prompts and decoding are at most 5% slower. Keep 16 bits as the default. Move the numbers to [performance](../technical/performance.md) and the drift table to the reference, and remove this plan.
+
+The `simdgroup_matrix` kernel for M1 to M4 has the same 8-bit version and passes its tests on an M6, but its speed is not measured on those GPUs. That needs an older Mac with enough memory for the checkpoint.
