@@ -9,7 +9,7 @@ This investigation ends in measurements and a decision. It does not add the feat
 
 ## What is known
 
-oMLX 0.8.8, which is installed on the Mac mini (M6, 32 GB), already streams experts for both models (`omlx/patches/moe_expert_offload.py`, Apache 2.0). So the first two steps need no code in oiu.
+oMLX 0.8.9, which is installed on the Mac mini (M6, 32 GB), already streams experts for both models (`omlx/patches/moe_expert_offload.py`, Apache 2.0). So the first two steps need no code in oiu.
 
 ### The checkpoints
 
@@ -26,7 +26,7 @@ The sizes come from the tensor headers of the oQ4e checkpoints. "All missed" is 
 | Expert format | 4-bit affine, groups of 64 | MXFP4, groups of 32 |
 | Support in mlx-swift-lm | Yes | Open pull request [#944](https://github.com/ml-explore/mlx-swift-lm/pull/944) |
 
-The GPU working set of the Mac mini (M6, 32 GB) is 26.8 GB. With about 4 GB kept free for the caches and the prompt, about 17 GB is left for Mistral's experts. That is about 35% of them. This is a calculation, not a measurement.
+The GPU working set of the Mac mini (M6, 32 GB) is 26.8 GB. oMLX plans with 97% of it and keeps 4.3 GB free for prompts, so about 13.6 GB is left for Mistral's experts. That is about 28% of them, without the MTP head and the image encoder. This is a calculation from oMLX's rules on a Mac that runs nothing else. Every open program lowers it.
 
 ### Speeds reported by others
 
@@ -65,13 +65,19 @@ Send the six requests of `Tests/Fixtures/qwen4-session/` in order with `comparis
 | Cost of the mechanism alone | true | 1.0 |
 | Streaming | true | 0.5, 0.35, 0.25, 0.125 |
 
-Do all runs without the MTP head first, then repeat the baseline and the fractions 0.5 and 0.35 with it. Record decode, prefill, time to first token per turn, footprint and SSD reads. oMLX counts hits and misses per layer, so record the hit rate too if it can be read without changing oMLX.
+Do all runs without the MTP head first, then repeat the baseline and the fractions 0.5 and 0.35 with it. Record decode, prefill, time to first token per turn, footprint and SSD reads. oMLX writes the hit rate and the bytes read of every request to its log, and `SERVER_LOG_FILE` keeps those lines.
 
-**This shows** how speed falls as memory shrinks, with everything else equal. The fraction 0.35 is the closest to Mistral's situation.
+**This shows** how speed falls as memory shrinks, with everything else equal. The fraction 0.25 is the closest to Mistral's situation.
 
 ### 2. Stream Mistral 5 Nano with oMLX
 
-The checkpoint is a 58.4 GB download, and the Mac mini (M6, 32 GB) had about 100 GB free. Ask the user before downloading. Use the largest fraction that oMLX says will fit, without the MTP head and without images. Measure the same session and the same cold prompt as in step 1.
+The checkpoint (58.4 GB) is in `~/Code/_models/`. Run `comparisons/readme-bench.sh NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp omlx 1` with these `OMLX_MODEL_SETTINGS`, for the fractions 0.28, 0.20, 0.12 and at last 0.35, which leaves the least room for prompts:
+
+```json
+{"mtp_enabled": false, "skip_vision_encoder": true, "moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.28}
+```
+
+Set both `mtp_enabled` and `skip_vision_encoder`. oMLX turns the MTP head on by default for this model, and then refuses to stream. The image encoder takes 3.3 GB.
 
 Then give Mistral and Qwen4 the same real uio tasks, and compare the results. A slower model is only useful if it solves tasks that Qwen4 does not. Magnitude with its 2-bit file (30 GB) is an optional second run. It shows whether fewer bits are a better trade than more streaming.
 
