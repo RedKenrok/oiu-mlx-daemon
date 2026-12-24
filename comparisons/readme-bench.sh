@@ -19,6 +19,7 @@
 #   OMLX_PORT           TCP port for temporary oMLX server (default 8010)
 #   OMLX_MODEL_SETTINGS JSON object of oMLX model settings (default {"a8_prefill_enabled": false}, which
 #                       keeps INT8 activation prefill off)
+#   SERVER_LOG_FILE     when set, the oMLX log lines about memory, expert offload and errors are added to this file
 #
 # For omlx, the temporary server gets a random API key, so no stored key is needed. The script backs
 # up and restores ~/.omlx settings.
@@ -87,11 +88,19 @@ fi
 
 mkdir -p "$(dirname "$out_file")"
 work=$(mktemp -d)
+run=1
 server_pid=
 omlx_backed_up=0
 omlx_backup="$HOME/.omlx/oiu-bench-backup"
 
+# Keeps the lines that explain a run. The whole server log goes away with the temporary folder.
+save_server_log() {
+    [ -n "${SERVER_LOG_FILE:-}" ] && [ -f "$work/server-$run.log" ] || return 0
+    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "expert offload|MoE offload|memory guard|forced to SSD|error" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
+}
+
 stop_server() {
+    save_server_log
     if [ "$program" = "omlx" ]; then
         pid=$(lsof -ti "tcp:$omlx_port" 2>/dev/null | head -1 || true)
         if [ -n "$pid" ]; then
@@ -227,10 +236,19 @@ while [ "$run" -le "$runs" ]; do
     prepare_source_body "$prefill_offset" "$prefill_chars" 16 "$work/prefill-$run.json"
 
     if [ "$program" = "omlx" ]; then
+        # oMLX keeps its prompt cache on disk between servers, and its key ignores most model settings. With the user's own cache folder, a prompt that an earlier run has read would not be cold.
         omlx serve --model-dir "$work/models" --port "$omlx_port" --memory-guard aggressive \
+            --paged-ssd-cache-dir "$work/omlx-cache-$run" \
             --api-key "$OMLX_API_KEY" \
             > "$work/server-$run.log" 2>&1 < /dev/null &
-        until lsof -ti "tcp:$omlx_port" >/dev/null 2>&1; do sleep 0.5; done
+        launcher_pid=$!
+        until lsof -ti "tcp:$omlx_port" >/dev/null 2>&1; do
+            if ! kill -0 "$launcher_pid" 2>/dev/null; then
+                tail -20 "$work/server-$run.log" >&2
+                exit 1
+            fi
+            sleep 0.5
+        done
         server_pid=$(lsof -ti "tcp:$omlx_port" | head -1)
         target="http://127.0.0.1:$omlx_port"
     else
