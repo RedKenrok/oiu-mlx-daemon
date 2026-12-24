@@ -54,9 +54,11 @@ metal-toolchain:
 
 # The program ends up in .build/xcode/Build/Products/Release, next to the shaders it loads. MLX's
 # C++ code runs extra checks on every operation unless NDEBUG is set, and SwiftPM does not set it
-# for a Release build. These checks took about 5% of a Qwen4 decode step.
+# for a Release build. These checks took about 5% of a Qwen4 decode step. The generated package
+# scheme also turns code coverage on, which adds a counter to most branches, so it is turned off here.
 build: vendor metal-toolchain
 	$(XCODEBUILD) -scheme oiu-Package -configuration Release build \
+		CLANG_COVERAGE_MAPPING=NO CLANG_ENABLE_CODE_COVERAGE=NO ENABLE_CODE_COVERAGE=NO \
 		"GCC_PREPROCESSOR_DEFINITIONS=\$$(inherited) NDEBUG=1 $(BUILD_METADATA_DEFS)" \
 		"OTHER_SWIFT_FLAGS=\$$(inherited) $(EXTRA_SWIFT_FLAGS)"
 
