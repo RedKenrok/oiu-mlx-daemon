@@ -83,17 +83,13 @@ Then give Mistral and Qwen4 the same real uio tasks, and compare the results. A 
 
 ### 3. First decision
 
-Stop here if Mistral misses any of these limits with oMLX, unless steps 1 and 2 show a clear cause that oiu can avoid:
+Report these results of Mistral with oMLX for every fraction, next to those of Qwen4. The user then decides whether to go on with step 4:
 
-| Measure | Limit |
-| --- | --- |
-| Decode | At least 15 tokens per second |
-| First token of a cold 21,000-token prompt | At most 120 s |
-| First token of a later turn in the session | At most 10 s |
-| Answers | Better than Qwen4 on at least some of the uio tasks |
-| Swap | Does not grow |
-
-The limits are fixed before step 1, so that the results do not shape them.
+- Decode, in tokens per second.
+- The time to the first token of a cold 21,000-token prompt, and of a later turn in the session.
+- The results of the uio tasks.
+- Whether swap grew.
+- Causes of slow results that oiu could avoid, if steps 1 and 2 show any.
 
 ### 4. Record which experts Qwen4 picks
 
@@ -124,11 +120,7 @@ The formula ignores reads that overlap with GPU work, so it gives the slow end.
 
 ### 6. Final decision
 
-| Result | Next step |
-| --- | --- |
-| oMLX meets the limits, and the estimate for oiu is not clearly faster | Do not build it. Tell users to run such models with oMLX. |
-| The estimate for oiu is at least 25% faster than oMLX, or oiu's turn cache makes a clear difference in sessions | Write an implementation plan. |
-| Prefill alone misses the limit | Do not build it for agents. Record the reason. |
+Report the estimated speed of oiu next to the measured speed of oMLX, and what oiu's turn cache would save in a session. The user then chooses: write an implementation plan, or do not build it and tell users to run such models with oMLX.
 
 An implementation plan would first add slots to Qwen4, where a resident run can prove that the output is the same. The expert layer must match bit for bit at the same kernel and chunk size, and the full model must pass the checks in [correctness](../technical/correctness.md). Mistral 5 Nano follows after that. It also needs #944 or its successor, a model family for its template and tool calls, and turn cache support for its recurrent layers.
 
