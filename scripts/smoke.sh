@@ -19,6 +19,10 @@ if [ ! -x "$daemon_binary" ]; then
     echo "smoke: sibling daemon binary not found or not executable: $daemon_binary" >&2
     exit 1
 fi
+if otool -l "$daemon_binary" | grep __llvm_prf >/dev/null; then
+    echo "smoke: the program contains code-coverage counters, which slow all CPU work: $daemon_binary" >&2
+    exit 1
+fi
 if otool -L "$binary" | grep -E 'Metal\.framework|Accelerate\.framework|MLX' >/dev/null 2>&1; then
     echo "smoke: lightweight oiu CLI unexpectedly links Metal.framework, Accelerate.framework, or MLX:" >&2
     otool -L "$binary" | grep -E 'Metal\.framework|Accelerate\.framework|MLX' >&2
