@@ -1,6 +1,6 @@
 # More INT8 prefill for Qwen4
 
-`int8_prefill` (`speed/0020`, based on oMLX) rounds only the routed expert activations of Qwen4 to 8-bit integers. It reads long prompts 3 to 6% faster, against 10 to 15% for oMLX's INT8 prefill ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)). This plan rounds more of the prompt step, so that the setting can reach 10% and become the default on M5 and newer GPUs.
+`int8_prefill` (`speed/0020`, based on oMLX) rounds only the routed expert activations of Qwen4 to 8-bit integers. It reads long prompts 3 to 6% faster, against 10 to 15% for oMLX's INT8 prefill ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)). This plan rounds more of the prompt step, to find out how much faster prompts get. The user then decides whether the setting becomes the default on M5 and newer GPUs.
 
 A patch may be heavily based on oMLX when that makes oiu faster. Such a patch uses the Apache License 2.0 and says so in the Licence section of its note ([patches](../../patches/README.md)).
 
@@ -16,11 +16,11 @@ On Apple M5 and newer GPUs (Metal 4 tensor units), long prompt steps (`rows = 1,
 
 MLX has an INT8 path for dense products (`MLX_ENABLE_INT8_QMM=1`, off by default): [#4802](https://github.com/ml-explore/mlx/pull/4802), with fixes in [#5115](https://github.com/ml-explore/mlx/pull/5115). It takes 4-, 6- and 8-bit affine weights in groups of 64 or more, for prompt steps of at least 32 rows. The MLX that oiu pins (`cfc675e9`) does not have it yet, but the changes apply to it without conflicts. So no new kernels are needed for the dense projections. In `Qwen4-35B-A3B-oQ4e` they all have 8-bit weights.
 
-## Acceptance
+## What to report
 
-- A prompt of about 21,000 tokens and one of about 31,600 tokens (`comparisons/source-prompt.sh` with 68,000 and 108,000 characters, timed with `comparisons/stream-time.sh`) read at least 10% faster than with 16-bit prefill on the Mac mini (M6, 32 GB).
-- Teacher forcing over 4,000 prompt and 128 answer tokens stays within the limits of [correctness](../technical/correctness.md), with no top-token changes.
-- uio's evaluation suite (`tools/eval` in `../uio-coding-agent`) scores no worse with the setting on than with it off.
+- The prefill time with and without INT8 for a prompt of about 21,000 tokens and one of about 31,600 tokens (`comparisons/source-prompt.sh` with 68,000 and 108,000 characters, timed with `comparisons/stream-time.sh`) on the Mac mini (M6, 32 GB).
+- The drift in teacher forcing over 4,000 prompt and 128 answer tokens, next to the limits of [correctness](../technical/correctness.md), and the changed top tokens.
+- The score of uio's evaluation suite (`tools/eval` in `../uio-coding-agent`) with the setting on and off.
 
 ## Steps
 
@@ -29,4 +29,4 @@ MLX has an INT8 path for dense products (`MLX_ENABLE_INT8_QMM=1`, off by default
 3. **Choose the projections.** The setting of MLX is one switch for the whole process. When only some products gain (large outputs, groups of 64), or some cause too much drift, give the choice to the caller instead.
 4. **Package it.** Take the MLX changes as a patch in `patches/mlx/`. mlx-swift keeps a generated copy of the kernel text (`mlx-generated/quantized_nax.cpp`), so either the patch scripts learn to patch that tree too, or oiu waits until mlx-swift moves to an MLX with this path. Let `int8_prefill` turn it on.
 5. **Fused dense `gate + up + SiLU` prefill kernel for Qwen3.8-27B.** `speed/0016` fuses `gate_proj + up_proj` into one product followed by a separate `split` and `swiGLU`. That writes and reads a `[512, 34,816]` tensor again (about 35 MB per layer). A fused kernel computes `silu(gate) * up` in registers before it writes `[512, 17,408]`. Start only when step 1 shows that the INT8 path alone is not enough for this model.
-6. **Decide the default.** Run uio's evaluation suite. If the acceptance holds, turn `int8_prefill` on by default on GPUs with tensor units. Otherwise keep it opt-in and record why.
+6. **Decide the default.** Run uio's evaluation suite. Give the user the results above. The user decides whether `int8_prefill` is on by default on GPUs with tensor units.
