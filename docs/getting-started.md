@@ -20,6 +20,17 @@ brew install RedKenrok/tap/oiu
 
 Homebrew only loads formulae from a third-party tap (an extra repository of install recipes) after you trust them. `brew trust --formula` trusts only `oiu`, not the whole tap.
 
+Homebrew can also install release candidates (test versions that come before a release). They have their own formula, `oiu-rc`, so `oiu` never installs one. Both formulae install the same program, so remove `oiu` first:
+
+```sh
+brew uninstall oiu
+brew tap RedKenrok/tap
+brew trust --formula RedKenrok/tap/oiu-rc
+brew install RedKenrok/tap/oiu-rc
+```
+
+`brew upgrade oiu-rc` installs the next candidate, or the final release when that is newer. If you use the LaunchAgent from `oiu install`, run `oiu install` again after you change formula. To go back, run `brew uninstall oiu-rc` and install `oiu` again.
+
 If you download a release archive from GitHub by hand instead of using Homebrew, verify it with `shasum -a 256 -c --ignore-missing SHA256SUMS`, extract the archive into one folder so `oiu` stays next to its `*.bundle` folders, and run it from there. Release binaries are not signed with an Apple Developer ID. If macOS says it cannot check `oiu` for malicious software after a browser download, remove the quarantine mark and run it again:
 
 ```sh

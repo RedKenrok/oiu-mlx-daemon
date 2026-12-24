@@ -17,7 +17,7 @@
 | `make test-vendor` | Runs the tests of the patched mlx-swift-lm that guard oiu's patches (`scripts/test-vendor.sh --patched-mlx`), linked to the patched `vendor/mlx-swift`, the MLX that oiu ships. It fails when a selected test did not run. Without `--patched-mlx`, the script links upstream mlx-swift instead, to check that the patches still work there. |
 | `make hooks` | Turns on the Git hook in `.githooks/pre-commit`, which runs `make lint` and `make test` before each commit. A commit of only Markdown files gets `make check-docs` instead. |
 | `make publish` | Checks, builds and publishes a release (see [releases](#releases)). |
-| `make publish-tap` | Repeats only the Homebrew tap update of a published final release. |
+| `make publish-tap` | Repeats only the Homebrew tap update of a published release. |
 | `make vendor` | Checks out the submodules and applies the patches (see [dependencies](#dependencies)). |
 | `make verify-vendor` | Checks, without changing anything, that each submodule is at its pinned commit and holds exactly its commit plus its patches. |
 | `make lint` | Checks the Swift sources with `swift-format` and the rules in `.swift-format`. |
@@ -55,7 +55,7 @@ There is no CI, because the GPU and timing tests need a real Mac. `scripts/publi
 2. It runs `make check` and `make package` with the version and the full commit ID, so the archive holds the program that passed the checks.
 3. It runs `brew audit --strict` on the formula. It then installs and tests a copy of the formula that points to the local archive. The copy is called `oiu-release-check`, is not linked, and is removed again, so an installed oiu stays as it is.
 4. It writes the notes with `scripts/release-notes.sh`, and creates the tag and the GitHub release together. The release holds the archive, its manifest, `SHA256SUMS` and `oiu.rb`.
-5. For a final version, `scripts/publish-tap.sh` commits the formula to `RedKenrok/homebrew-tap`.
+5. `scripts/publish-tap.sh` commits the formula to `RedKenrok/homebrew-tap`. A final version updates `oiu` and `oiu-rc`. A prerelease updates only `oiu-rc`, which people install by choice. `oiu-rc` never moves to an older version, so a patch release leaves testers of a later candidate alone.
 
 After a failure in steps 1 to 4, fix the cause and run the same command again. If only step 5 failed, run `make publish-tap VERSION=X.Y.Z`. Never move or delete the tag of a published final release: publish a new patch version instead.
 
