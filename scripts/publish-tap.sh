@@ -13,6 +13,15 @@ newest() {
     printf '%s\n' "$1" "$2" | sed '/-/!s/$/-zz/' | sort -V | tail -n 1 | sed 's/-zz$//'
 }
 
+# formula prints the downloaded formula with another class name and a conflict with the formula $2. Both formulae of the project install the same program, so Homebrew must refuse to install them side by side, in either order.
+formula() {
+    awk -v class="$1" -v other="$2" -v program="$program" '
+        /^class / { print "class " class " < Formula"; next }
+        { print }
+        /^  depends_on macos/ { print "\n  conflicts_with \"redkenrok/tap/" other "\", because: \"both install the `" program "` program\"" }
+    ' "$temporary/$program.rb"
+}
+
 temporary=$(mktemp -d)
 trap 'rm -rf "$temporary"' EXIT
 gh repo clone RedKenrok/homebrew-tap "$temporary/tap" -- --quiet --depth 1
@@ -24,7 +33,7 @@ case "$version" in
     *-*) ;;
     *)
         name=$program
-        cp "$temporary/$program.rb" "$formulas/$program.rb"
+        formula "$class" "$program-rc" > "$formulas/$program.rb"
         ;;
 esac
 
@@ -34,12 +43,7 @@ if [ -e "$formulas/$program-rc.rb" ]; then
     candidate=$(sed -n 's|^  url ".*/releases/download/v\([^/]*\)/.*|\1|p' "$formulas/$program-rc.rb")
 fi
 if [ -z "$candidate" ] || [ "$(newest "$candidate" "$version")" = "$version" ]; then
-    # Both formulae install the same program, so Homebrew must refuse to install them side by side.
-    awk -v class="$class" -v program="$program" '
-        /^class / { print "class " class "Rc < Formula"; next }
-        { print }
-        /^  depends_on macos/ { print "\n  conflicts_with \"redkenrok/tap/" program "\", because: \"both install the `" program "` program\"" }
-    ' "$temporary/$program.rb" > "$formulas/$program-rc.rb"
+    formula "${class}Rc" "$program" > "$formulas/$program-rc.rb"
 fi
 
 cd "$temporary/tap"
