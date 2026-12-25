@@ -232,6 +232,34 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (
 - **The 8-bit cache helps to fit a longer prompt, not to answer faster.** Prompts take 11 to 22% longer, and decoding is 9 to 19% slower.
 - **The answers stay close.** Over 127 answer positions, 4 top tokens changed on the 0.8B model and 2 on the 4B model. [Configuration](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) has the drift per model.
 
+### Qwen4 with an 8-bit cache
+
+Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`speed/0022`), so it does not follow the pattern above. One build at both widths, with the MTP head, on the Mac mini (M6, 32 GB) (25 December 2026). Each row is one prompt of source code:
+
+| Prompt tokens | Time to the first token, 16 / 8 bits | Decode, 16 / 8 bits (tok/s) | Footprint after, 16 / 8 bits |
+|---|---|---|---|
+| 1,211 | 1.00 / 0.95 s | 53.3 / 59.8 | 21 / 20 GB |
+| 1,410 | 1.14 / 1.06 s | 52.0 / 54.3 | 20 / 20 GB |
+| 4,143 | 3.24 / 2.91 s | 53.1 / 57.4 | 21 / 21 GB |
+| 4,801 | 3.08 / 2.98 s | 56.6 / 55.1 | 21 / 21 GB |
+| 21,135 | 13.35 / 12.60 s | 55.2 / 55.8 | 22 / 21 GB |
+| 21,804 | 13.61 / 12.91 s | 56.1 / 57.3 | 21 / 21 GB |
+| 61,993 | 44.20 / 39.61 s | 53.4 / 56.8 | 23 / 22 GB |
+| 65,284 | 45.93 / 41.71 s | 52.6 / 53.3 | 24 / 23 GB |
+
+- **Long prompts are faster in 8 bits.** Prompts of about 21,000 tokens take 5 to 6% less time, and prompts of 62,000 to 65,000 tokens 9 to 10% less. Attention on long prompts waits for memory, and the 8-bit rows are about half as large.
+- **Decode is about level.** Seven of the eight prompts decoded faster in 8 bits. The answers differ in text and in accepted drafts, so small differences say little.
+
+Teacher forcing over 128 answer tokens. The limit is twice the difference between prompt chunks of 512 and 2,048 tokens. No top token with a clear lead changed in any row. One to four near ties flipped per row, with a lead of at most 0.5, and another prompt chunk size alone flips five at 4,000 tokens and one at 24,000:
+
+| Comparison | Prompt tokens | Mean difference of the answer tokens (limit) | Largest difference of the answer tokens (limit) | Largest difference of any top token (limit) |
+|---|---|---|---|---|
+| 8 against 16 bits | 4,000 | 0.024 (0.064) | 0.37 (1.12) | 1.94 (2.50) |
+| 8 against 16 bits, steps of two tokens | 4,000 | 0.020 (0.064) | 0.33 (1.12) | 1.86 (2.50) |
+| 8 against 16 bits | 24,000 | 0.007 (0.016) | 0.23 (0.41) | 2.56 (5.12) |
+| 8 against 16 bits, steps of two tokens | 24,000 | 0.009 (0.016) | 0.18 (0.41) | 3.00 (5.12) |
+| 8 bits, kernels against plain MLX | 4,000 | 0.020 (0.046) | 0.17 (0.69) | 3.25 (4.00) |
+
 ## Calibration
 
 `oiu calibrate --dry-run` on Qwen3.5-4B on the MacBook Air (M1, 8 GB), and on the other models on the Mac mini (M6, 32 GB) with a working set of 26.8 GB:
