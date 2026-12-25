@@ -23,7 +23,7 @@ All code and automated tests for these items are complete. Only checks that need
 ## Unimplemented feature plans
 
 1. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): sparse attention and indexer kernel support for `kv_bits = 8` on Qwen4.
-2. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts faster. The user decides from the results whether it becomes the default on M5 and newer GPUs.
+2. [More INT8 prefill for Qwen4](int8-prefill-more.md): use MLX's INT8 path for the large dense products of Qwen4 and Qwen3.8-27B, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts faster. The user decides from the results whether it becomes the default on M5 and newer GPUs.
 3. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
 4. [Muse Glimmer 1.5 for text, tools and reasoning](muse-glimmer-family.md): a model family for tool-call arguments, reasoning effort, forced tool calls and structured output. Starts after the investigation below.
 5. [Images for Muse Glimmer 1.5](muse-glimmer-images.md): the image size rule, the placeholder markers and the pixel preparation patch. Follows the family plan.

@@ -16,17 +16,19 @@ On Apple M5 and newer GPUs (Metal 4 tensor units), long prompt steps (`rows = 1,
 
 MLX has an INT8 path for dense products (`MLX_ENABLE_INT8_QMM=1`, off by default): [#4802](https://github.com/ml-explore/mlx/pull/4802), with fixes in [#5115](https://github.com/ml-explore/mlx/pull/5115). It takes 4-, 6- and 8-bit affine weights in groups of 64 or more, for prompt steps of at least 32 rows. The MLX that oiu pins (`cfc675e9`) does not have it yet, but the changes apply to it without conflicts. So no new kernels are needed for the dense projections. In `Qwen4-35B-A3B-oQ4e` they all have 8-bit weights.
 
+An experimental build with this path reads prompts of 21,000 to 34,000 tokens 5 to 6% faster, and 10 to 12% faster together with the 8-bit experts. It speeds up the large products and slows down the small ones ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)).
+
 ## What to report
 
-- The prefill time with and without INT8 for a prompt of about 21,000 tokens and one of about 31,600 tokens (`comparisons/source-prompt.sh` with 68,000 and 108,000 characters, timed with `comparisons/stream-time.sh`) on the Mac mini (M6, 32 GB).
+- The prefill time of prompts of about 21,000 and 31,600 tokens (`comparisons/source-prompt.sh` with 68,000 and 108,000 characters, timed with `comparisons/stream-time.sh`) with INT8 for the chosen products only.
 - The drift in teacher forcing over 4,000 prompt and 128 answer tokens, next to the limits of [correctness](../technical/correctness.md), and the changed top tokens.
 - The score of uio's evaluation suite (`tools/eval` in `../uio-coding-agent`) with the setting on and off.
 
 ## Steps
 
-1. **Measure where the gain is.** `oiu-compare products` times every dense product of a layer, with and without the INT8 path, for prompt steps of 128 to 2,048 rows. Then time prompts of about 21,000 and 31,600 tokens in four builds: 16-bit, 8-bit experts, 8-bit dense products, and both. Also time oMLX with `a8_prefill_enabled` on and off on the same prompts.
-2. **Check the drift.** Teacher forcing over 4,000 prompt and 128 answer tokens for each of the four builds. The path also rounds the input of the indexer, which picks the blocks that attention reads, so look at that projection first when the drift is too large.
-3. **Choose the projections.** The setting of MLX is one switch for the whole process. When only some products gain (large outputs, groups of 64), or some cause too much drift, give the choice to the caller instead.
+1. **Time oMLX on the same day.** Run it with `a8_prefill_enabled` on and off on the same prompts.
+2. **Choose the products.** MLX has one switch for the whole process, so give the choice to the caller instead. On Qwen4, use the path for `q_proj`, `o_proj`, `in_proj_qkv`, `in_proj_z` and `out_proj`. Leave out `k_proj`, `v_proj`, the indexer, the shared expert and the hyper-connections, because they get slower. On Qwen3.8-27B, use it for all large products, and time whole prompts.
+3. **Check the drift again.** The largest difference of any top token is above the limit, for the 8-bit experts too, but only at tokens with a probability below one in a million. With the chosen products the indexer reads its input in 16 bits, which may lower the drift.
 4. **Package it.** Take the MLX changes as a patch in `patches/mlx/`. mlx-swift keeps a generated copy of the kernel text (`mlx-generated/quantized_nax.cpp`), so either the patch scripts learn to patch that tree too, or oiu waits until mlx-swift moves to an MLX with this path. Let `int8_prefill` turn it on.
-5. **Fused dense `gate + up + SiLU` prefill kernel for Qwen3.8-27B.** `speed/0016` fuses `gate_proj + up_proj` into one product followed by a separate `split` and `swiGLU`. That writes and reads a `[512, 34,816]` tensor again (about 35 MB per layer). A fused kernel computes `silu(gate) * up` in registers before it writes `[512, 17,408]`. Start only when step 1 shows that the INT8 path alone is not enough for this model.
+5. **Fused dense `gate + up + SiLU` prefill kernel for Qwen3.8-27B.** `speed/0016` fuses `gate_proj + up_proj` into one product followed by a separate `split` and `swiGLU`. That writes and reads a `[512, 34,816]` tensor again (about 35 MB per layer). A fused kernel computes `silu(gate) * up` in registers before it writes `[512, 17,408]`. Start only when step 2 shows that the INT8 path alone is not enough for this model.
 6. **Decide the default.** Run uio's evaluation suite. Give the user the results above. The user decides whether `int8_prefill` is on by default on GPUs with tensor units.

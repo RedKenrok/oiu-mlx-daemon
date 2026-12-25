@@ -108,6 +108,43 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 
 The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default, and a [plan](../plans/int8-prefill-more.md) holds ways to gain more. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
 
+MLX has its own INT8 path for dense products (`MLX_ENABLE_INT8_QMM`), which the pinned MLX does not include. An experimental build with that path, on the same Mac (25 December 2026). Each cell is one prompt:
+
+| Build | 21,109 tokens | 21,435 tokens | 32,278 tokens | 33,798 tokens |
+|---|---|---|---|---|
+| 16-bit prefill | 13.46 s | 13.46 s | 21.22 s | 21.98 s |
+| 8-bit experts (`int8_prefill`) | 12.76 s | 12.81 s | 19.87 s | 20.85 s |
+| 8-bit dense products | 12.70 s | 12.74 s | 19.92 s | 20.79 s |
+| Both | 12.11 s | 12.17 s | 18.78 s | 19.76 s |
+
+Each part alone saves 5 to 6%, and both together save 10 to 12%.
+
+The path helps large products and slows down small ones. This is the median time of one product for 2,048 rows, over three runs:
+
+| Product | 16-bit | INT8 | Change |
+|---|---|---|---|
+| Qwen4 `q_proj`, `in_proj_qkv` (2,048 to 8,192) | 3.61 ms | 2.67 ms | -26% |
+| Qwen4 `in_proj_z` (2,048 to 4,096) | 1.92 ms | 1.51 ms | -21% |
+| Qwen4 `o_proj`, `out_proj` (4,096 to 2,048) | 1.94 ms | 1.63 ms | -16% |
+| Qwen4 `k_proj`, `v_proj` (2,048 to 512) | 0.34 ms | 0.40 to 0.42 ms | +16 to 22% |
+| Qwen4 indexer `index_qk_proj` (2,048 to 640) | 0.40 ms | 0.46 ms | +14% |
+| Qwen4 shared expert `gate`, `up`, `down` | 0.34 to 0.36 ms | 0.36 to 0.43 ms | +7 to 22% |
+| Qwen4 hyper-connection `input_mix_weight_down` (8,192 to 256) | 0.73 to 0.76 ms | 1.06 to 1.07 ms | +40 to 47% |
+| Qwen3.8-27B `down_proj` (17,408 to 5,120) | 41.4 ms | 19.9 to 20.1 ms | -51 to -52% |
+| Qwen3.8-27B `gate_proj`, `up_proj` (5,120 to 17,408) | 19.4 to 21.1 ms | 14.5 to 15.2 ms | -25 to -28% |
+
+On the two measured Qwen4 layers, the products that get slower take back 0.90 of 1.66 ms and 1.14 of 1.24 ms. On Qwen3.8-27B nearly every product gains, and the dense products of a layer take 37 to 41% less time together. A whole prompt of Qwen3.8-27B is not measured with this path.
+
+Teacher forcing over 4,000 prompt and 128 answer tokens, against 16-bit prefill. No top token with a clear lead changed. Two or three near ties flipped per build, with a lead of at most 0.5, and another prompt chunk size alone flips five:
+
+| Build | Mean difference of the answer tokens (limit 0.064) | Largest difference of the answer tokens (limit 1.12) | Largest difference of any top token (limit 2.50) |
+|---|---|---|---|
+| 8-bit experts | 0.023 | 0.19 | 4.88 |
+| 8-bit dense products | 0.022 | 0.47 | 2.69 |
+| Both | 0.030 | 0.38 | 4.00 |
+
+The answer tokens stay within their limits. All three builds miss the limit for the largest difference of any top token, so none of them passes the full check in [correctness](correctness.md). Every difference above that limit belongs to a token with a log-probability of -14 or lower, which is less than one in a million.
+
 ### Qwen4 prompt attention on Apple M1 to M4
 
 These GPUs have no tensor units, so `speed/0014` uses `simdgroup_matrix` kernels. Milliseconds per call at Qwen4's shapes on the MacBook Air (M1, 8 GB), with 2,048 rows and 20,000 cached tokens (21 December 2026):
