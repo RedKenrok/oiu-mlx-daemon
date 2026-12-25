@@ -13,7 +13,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
 | Inkling 2 decode | Inkling-2-Mini-oQ4e-mtp, Mac mini (M6, 32 GB) | 33.0 to 36.4 tok/s, without drafts | [Inkling 2](#inkling-2-on-the-mac-mini-m6-32-gb) |
-| Muse Glimmer decode | Muse-Glimmer-1.5-30B, Mac mini (M6, 32 GB) | 6.5 to 9.6 tok/s | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
+| Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.9 to 11.1 tok/s, level with oMLX. Long prompts take about 20% longer | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
 | Idle memory under launchd | Any model | About 0 MB, against about 415 MB for oMLX in headless mode | [Start on demand](#start-on-demand) |
@@ -193,6 +193,21 @@ A dense 30B model, so every token reads all the weights. Requests through the da
 - **Both follow a tool task.** Each listed a folder, read a file and answered in three requests. Both described the three images in `comparisons/images/` correctly.
 - **A large image and a long text fit together.** A prompt of 32,852 tokens, of which 4,096 are one image of 1,792 by 1,792 pixels, peaked at 24 GB with oQ4e, within the default working set of 26.8 GB.
 - **oiu needs less memory than oMLX for long text.** oiu loads the vision encoder only for images, so a text prompt of 19,101 tokens peaks at 19 GB with oQ4e. oMLX 0.8.9 holds 20 GB before the prompt, and its memory guard stopped the same prompt at 17,440 tokens while other programs were open.
+
+oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server starts each (25 December 2026). oMLX ran without its image encoder (`skip_vision_encoder`) and without INT8 prefill:
+
+| Request | oiu | oMLX |
+|---|---|---|
+| Story | 9.1 to 9.2 tok/s | 9.2 tok/s |
+| Paragraph | 9.0 tok/s | 9.0 tok/s |
+| Edit | 8.9 tok/s | 8.9 tok/s |
+| Time to the first token, prompt of 4,169 tokens | 19.0 to 19.2 s | 17.1 s |
+| Time to the first token, prompt of 19,101 tokens | 84.9 to 87.3 s | 71.5 to 72.2 s |
+| Time to the first token, second turn of the agent session | 5.3 s | 4.3 s |
+| Footprint after the long prompt | 17 GB | 17 to 18 GB |
+
+- **Decode is level.** Memory bandwidth limits both programs.
+- **Long prompts are slower in oiu.** The prompt of 19,101 tokens takes about 20% longer, and the second turn about 22%. The [plan](../plans/muse-glimmer.md) lists the prompt kernels that oMLX has for this model and oiu does not.
 
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
