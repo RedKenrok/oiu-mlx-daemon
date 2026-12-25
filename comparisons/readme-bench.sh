@@ -90,6 +90,7 @@ mkdir -p "$(dirname "$out_file")"
 work=$(mktemp -d)
 run=1
 server_pid=
+launcher_pid=
 omlx_backed_up=0
 omlx_backup="$HOME/.omlx/oiu-bench-backup"
 
@@ -103,6 +104,8 @@ stop_server() {
     save_server_log
     if [ "$program" = "omlx" ]; then
         pid=$(lsof -ti "tcp:$omlx_port" 2>/dev/null | head -1 || true)
+        # A server that is still starting does not listen yet, and would otherwise outlive this script.
+        pid=${pid:-$launcher_pid}
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
             while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
@@ -116,6 +119,8 @@ stop_server() {
 }
 
 cleanup() {
+    # A second Ctrl-C must not stop the cleanup before it has stopped the server and restored the oMLX settings.
+    trap '' INT TERM
     stop_server
     if [ "$omlx_backed_up" = "1" ]; then
         cp "$omlx_backup/settings.json" "$omlx_backup/model_settings.json" "$HOME/.omlx/" 2>/dev/null || true
@@ -228,6 +233,23 @@ emit_record() {
         >> "$out_file"
 }
 
+# Times one request. oMLX holds back an unfinished tool call, so an answer cut off inside one carries no text to time. oMLX's own log then has the time to the first token.
+time_request() {
+    if comparisons/stream-time.sh "$1" "$target" 2>"$work/timing-error"; then return 0; fi
+    if [ "$program" = "omlx" ] && grep -q "no text or no token counts" "$work/timing-error"; then
+        # The log line can arrive just after the answer.
+        sleep 1
+        line=$(grep "Chat completion: model=" "$work/server-$run.log" | tail -1)
+        timing=$(printf '%s\n' "$line" | sed -nE 's/.* ([0-9]+) tokens in .*prompt: ([0-9]+),.*stream_model_ttft=([0-9.]+)s.*/\2 \1 \3/p')
+        if [ -n "$timing" ]; then
+            printf '%s\n' "$timing" | awk '{ printf "{\"prompt_tokens\":%s,\"completion_tokens\":%s,\"prefill_seconds\":%.3f,\"prefill_tps\":%.1f,\"decode_tps\":0,\"source\":\"server log\"}\n", $1, $2, $3, ($3 > 0 ? $1 / $3 : 0) }'
+            return 0
+        fi
+    fi
+    cat "$work/timing-error" >&2
+    return 1
+}
+
 run=1
 while [ "$run" -le "$runs" ]; do
     echo "=== $model / $program run $run/$runs ==="
@@ -278,9 +300,9 @@ while [ "$run" -le "$runs" ]; do
     done
 
     # 2. Agent turn 2 TTFT after turn 1 populates the turn cache.
-    t1=$(comparisons/stream-time.sh "$work/session-1.json" "$target")
+    t1=$(time_request "$work/session-1.json")
     emit_record "agent_turn_warmup" "1-change" "$run" "$t1"
-    t2=$(comparisons/stream-time.sh "$work/session-2.json" "$target")
+    t2=$(time_request "$work/session-2.json")
     emit_record "agent_turn" "2-test" "$run" "$t2"
     echo "  agent_turn/2-test: $t2"
 
