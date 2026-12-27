@@ -192,10 +192,9 @@ extension EngineActor {
                     request.structuredOutput != .none
                     || request.toolChoice == .required
                     || (request.toolChoice != .auto && request.toolChoice != .none)
-                // Skip speculative decoding when per-token log-probabilities or output constraints are active
-                // so every token comes directly from single-token constrained target logits.
+                // Log-probabilities come from steps of one token, because wider steps round differently.
                 let speculative =
-                    (request.logprobs || hasOutputConstraint)
+                    request.logprobs
                     ? nil
                     : try localDrafter.flatMap { drafter in
                         try Engine.speculativeIterator(
@@ -206,6 +205,10 @@ extension EngineActor {
                             reasoningConfig: localContext.configuration.reasoningConfig,
                             tokenizer: localContext.tokenizer,
                             thinkingBudgetTokens: request.thinkingBudgetTokens,
+                            constraintRequest: hasOutputConstraint ? request : nil,
+                            constraintPrompt: hasOutputConstraint ? prompt : nil,
+                            constraintFamily: hasOutputConstraint ? family : nil,
+                            vocabularyTable: hasOutputConstraint ? vocabularyTable : nil,
                             handoff: handoff)
                     }
                 #if !OIU_REQUIRED_PATCHES_ONLY
@@ -861,7 +864,8 @@ extension Engine {
         model: any LanguageModel, drafter: any ResumableMTPDrafterModel, drafts: Int,
         copyDrafts: Bool, promptTokens: [Int], copyContext: [Int], parameters: GenerateParameters,
         reasoningConfig: ReasoningConfig?, tokenizer: any Tokenizer, thinkingBudgetTokens: Int?,
-        handoff: DrafterHandoff
+        constraintRequest: ChatRequest?, constraintPrompt: RenderedPrompt?, constraintFamily: (any ModelFamily)?,
+        vocabularyTable: VocabularyTokenTable?, handoff: DrafterHandoff
     ) throws -> MTPSpeculativeTokenIterator? {
         var continuation: MTPDrafterContinuation?
         if position > 0 {
@@ -877,7 +881,11 @@ extension Engine {
             reasoningConfig: reasoningConfig,
             tokenizer: tokenizer,
             thinkingBudgetTokens: thinkingBudgetTokens,
-            wholePromptTokens: promptTokens)
+            wholePromptTokens: promptTokens,
+            constraintRequest: constraintRequest,
+            constraintPrompt: constraintPrompt,
+            constraintFamily: constraintFamily,
+            vocabularyTable: vocabularyTable)
         // The model checks the drafts together with the token before them. More than one draft pays off
         // only in text the head predicts well, so each step then picks its own number from measured times.
         var iterator = try MTPSpeculativeTokenIterator(

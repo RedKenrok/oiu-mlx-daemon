@@ -43,3 +43,9 @@ Each item below is real, but its expected gain is low. The reviewers estimate ea
 **Problem.** The chunked prompt path always passes position numbers (`vendor/mlx-swift-lm/Libraries/MLXVLM/Models/Qwen35.swift:2495`). The fast path of `qwen35/vlm-verify-rope-and-kv8` needs them to be absent (line 608). A guess is 1% or less of the prompt time.
 
 **Solutions.** Pass a single offset when the rest of the prompt has no image or video. The test `vlmFast1DRopeMatches3DMRopeOnEqualAxes` already compares the two paths.
+
+## Log probabilities turn drafts off
+
+**Problem.** A request with `logprobs` runs without drafts (`Sources/OIUEngine/EngineSession.swift`), so it decodes at about half the speed. The iterator with drafts can record log probabilities, but wider steps round differently, so the values would change slightly.
+
+**Solutions.** Compare the values of both paths first. Allow drafts when the differences are as small as those between two prompt chunk sizes.

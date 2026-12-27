@@ -36,7 +36,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | --- | --- | --- |
 | [A thinking budget makes MTP check its drafts one by one](thinking-budget-disables-batched-verification.md) | Low with a thinking budget, none otherwise | Small to medium |
 | [Default sampling sorts the whole vocabulary twice per row](sampling-sorts-the-vocabulary-twice.md) | Medium to high for sampled requests | Medium |
-| [Forced tool calls, JSON output and log probabilities turn drafts off](constrained-requests-lose-drafts.md) | High per affected request, low to medium overall | Small to large, per solution |
 | [Copying from the conversation works only with an MTP head](copies-need-a-draft-head.md) | Not measured for edits on models without a head, none for prose | Medium |
 | [JSON constraints do much CPU work per token](json-constraint-cost-per-token.md) | Low to medium | Medium |
 | [The pinned MLX has a known slowdown per operation](mlx-overhead-per-operation.md) | Low to medium for decode | Medium |

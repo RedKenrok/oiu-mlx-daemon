@@ -211,7 +211,11 @@ struct StructuredOutputTests {
         let forced = ForcedPrefixLogitProcessor(
             prefixTokens: [1], tokenizer: CutOffToolCallHandlerTests.ScalarTokenizer(),
             delimiters: nil, primedInsideReasoning: false)
-        #expect(!WholePromptProcessor(inner: forced, wholePrompt: prompt).supportsDraftReplay)
+        var wrapped = WholePromptProcessor(inner: forced, wholePrompt: prompt)
+        #expect(!wrapped.supportsDraftReplay)
+        // Nothing is left to force after the prefix.
+        wrapped.didSample(token: MLXArray(Int32(1)))
+        #expect(wrapped.supportsDraftReplay)
     }
 
     /// Verifies `QwenXMLToolArgumentsProcessor` enforces parameter tags, required keys, raw string
@@ -369,11 +373,19 @@ struct StructuredOutputTests {
     }
 
     /// Runs real-model constrained generation on `OIU_TEST_MODEL` verifying valid `json_object`,
-    /// strict `json_schema` conformance, and guaranteed named `tool_choice` invocation.
+    /// strict `json_schema` conformance, and guaranteed named `tool_choice` invocation. The answers must be the same with and without drafts.
     @Test func realModelStructuredOutputsAndForcedToolChoice() async throws {
         guard let modelPath = ProcessInfo.processInfo.environment["OIU_TEST_MODEL"], !modelPath.isEmpty else {
             return
         }
+        let drafted = try await constrainedAnswers(modelPath: modelPath, mtp: true)
+        let plain = try await constrainedAnswers(modelPath: modelPath, mtp: false)
+        #expect(drafted.json == plain.json)
+        #expect(drafted.arguments == plain.arguments)
+    }
+
+    /// Checks one answer with a JSON schema and one forced tool call, and returns the text of both.
+    private func constrainedAnswers(modelPath: String, mtp: Bool) async throws -> (json: String, arguments: String) {
         let cacheDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-struct-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: cacheDirectory) }
@@ -384,6 +396,7 @@ struct StructuredOutputTests {
         configuration.ssdCacheGB = 0
         configuration.contextWindow = 4096
         configuration.memoryGuard = .off
+        configuration.mtp = mtp
 
         let engine = try await Engine.load(configuration)
         let renderer = engine.renderer
@@ -483,5 +496,6 @@ struct StructuredOutputTests {
         let parsedArgs = try OrderedJSON.parse(captured.arguments)
         #expect(parsedArgs["city"]?.string == "Amsterdam" || parsedArgs["city"]?.string == "Rotterdam")
         #expect(parsedArgs["days"]?.int != nil)
+        return (collectedSchemaText.withLockedValue { $0 }, captured.arguments)
     }
 }
