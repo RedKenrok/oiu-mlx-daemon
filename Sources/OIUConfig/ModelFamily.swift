@@ -48,7 +48,7 @@ public enum Int8PrefillPath: String, Equatable, Sendable {
 /// Selected once from the checkpoint's `config.json` (`model_type` and `architectures`) and logged
 /// at model load (`model family: ...`).
 public protocol ModelFamily: Sendable {
-    /// Short stable identifier logged at load (for example `"qwen35"`, `"qwen4"`, `"inkling2"`, `"muse_glimmer"`, `"gemma"`, `"generic"`).
+    /// Short stable identifier logged at load (for example `"qwen35"`, `"qwen4"`, `"muse_glimmer"`, `"gemma"`, `"generic"`).
     var identifier: String { get }
     /// Human-readable family name used in user-facing descriptions.
     var displayName: String { get }
@@ -58,9 +58,6 @@ public protocol ModelFamily: Sendable {
     var preferredToolCallFormat: String { get }
     /// Auxiliary relative MTP weight paths checked inside a checkpoint folder when `mtp_file` is absent.
     var auxiliaryMTPFiles: [String] { get }
-    /// Whether the checkpoint's own MTP head drafts when no setting says so. A family turns this off
-    /// when its head makes decoding slower.
-    var draftsByDefault: Bool { get }
     /// Whether speculative verify warm-up should run after a short 16-token prompt instead of an empty cache.
     var warmUpNeedsPrimedCache: Bool { get }
     /// The products that `int8_prefill` runs with 8-bit activations, or nil to keep 16-bit prefill.
@@ -122,9 +119,6 @@ extension ModelFamily {
 
     /// Default auxiliary MTP paths list is empty.
     public var auxiliaryMTPFiles: [String] { [] }
-
-    /// Most heads make decoding faster.
-    public var draftsByDefault: Bool { true }
 
     /// Default warm-up does not require a primed prefix before verify steps.
     public var warmUpNeedsPrimedCache: Bool { false }
@@ -205,11 +199,6 @@ public enum ModelFamilyRegistry {
             || normalizedArchitectures.contains(where: { $0.contains("qwen") })
         {
             return Qwen35Family()
-        }
-        if normalizedType.hasPrefix("inkling2")
-            || normalizedArchitectures.contains(where: { $0.contains("inkling2") })
-        {
-            return Inkling2Family()
         }
         // Not `muse` alone: other Muse models do not share these conventions.
         if normalizedType.hasPrefix("muse_glimmer")

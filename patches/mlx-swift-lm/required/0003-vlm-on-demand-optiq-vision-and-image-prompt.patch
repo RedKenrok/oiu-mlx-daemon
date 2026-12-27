@@ -58,52 +58,6 @@ index bd639d6..3ae434a 100644
  internal enum UserInputError: LocalizedError {
      case notImplemented
      case unableToLoad(URL)
-diff --git a/Libraries/MLXVLM/Models/Inkling2Vision.swift b/Libraries/MLXVLM/Models/Inkling2Vision.swift
-index 318b12e..2fa23e6 100644
---- a/Libraries/MLXVLM/Models/Inkling2Vision.swift
-+++ b/Libraries/MLXVLM/Models/Inkling2Vision.swift
-@@ -443,3 +443,41 @@ public struct Inkling2Processor: UserInputProcessor {
-                 pixels: concatenated(processed.map(\.0)), frames: processed.map(\.1)))
-     }
- }
-+
-+extension Inkling2Processor: ImagePromptPreparing {
-+    public func prepareImages(
-+        _ images: [CIImage], in tokens: [Int], processing: UserInput.Processing?
-+    ) throws -> PreparedImagePrompt {
-+        let processed = try images.map {
-+            try preprocess(image: $0, processing: processing)
-+        }
-+        let merge = config.mergeSize * config.mergeSize
-+        var expanded = [Int]()
-+        var ranges = [Range<Int>]()
-+        var imageIndex = 0
-+        for token in tokens {
-+            guard token == config.imageTokenId else {
-+                expanded.append(token)
-+                continue
-+            }
-+            guard imageIndex < processed.count else {
-+                throw VLMError.processing("The prompt has more image tokens than images")
-+            }
-+            let start = expanded.count
-+            let count = processed[imageIndex].1.product / merge
-+            expanded += Array(repeating: config.imageTokenId, count: count)
-+            ranges.append(start ..< expanded.count)
-+            imageIndex += 1
-+        }
-+        guard imageIndex == processed.count else {
-+            throw VLMError.processing(
-+                "The prompt has \(imageIndex) image tokens for \(processed.count) images")
-+        }
-+        return PreparedImagePrompt(
-+            tokens: expanded,
-+            imageRanges: ranges,
-+            processedImage: .init(
-+                pixels: concatenated(processed.map(\.0)), frames: processed.map(\.1)),
-+            pixelRowCounts: processed.map { $0.0.dim(0) })
-+    }
-+}
 diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
 index 92bff2b..2fe8d48 100644
 --- a/Libraries/MLXVLM/Models/Qwen35.swift

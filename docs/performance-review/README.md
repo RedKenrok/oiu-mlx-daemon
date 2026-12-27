@@ -1,6 +1,6 @@
 # Performance review
 
-These reports describe 26 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
+These reports describe 24 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
 
 **The evidence comes from reading code, not from running models.** Each number says whether it is measured (from [performance](../technical/performance.md), a patch note or an upstream pull request), calculated, or a guess. Measure a problem before you build a solution for it. Line numbers refer to commit `ac1c064` with all patches applied.
 
@@ -34,7 +34,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | --- | --- | --- |
 | [A branch copies the whole conversation instead of the shared start](branch-copies-whole-conversation.md) | High for memory | Small |
 | [The longest possible answer is reserved, which pushes other conversations out](answer-reservation-evicts-conversations.md) | High with a calibrated limit and on Qwen3.8, low on Qwen4 without calibration | Medium |
-| [Inkling 2 loses every conversation that leaves memory](inkling2-has-no-ssd-cache.md) | High for Inkling 2 | Large |
 | [The SSD cache deletes the stable start after a resume](ssd-cache-drops-stable-start.md) | Medium, low for uio | Small |
 | [A conversation that waits for its SSD write cannot be found](evicted-entries-cannot-be-found.md) | Rare, but high when it happens | Small |
 | [An embedding batch runs as one padded pass without a limit](embedding-batch-without-limit.md) | High for embedding batches, none for chat | Small to medium |
@@ -46,7 +45,7 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | [A penalty makes MTP check its drafts one by one](penalty-disables-batched-verification.md) | Medium to high on Qwen3.5 | Small |
 | [Default sampling sorts the whole vocabulary twice per row](sampling-sorts-the-vocabulary-twice.md) | Medium to high for sampled requests | Medium |
 | [Forced tool calls, JSON output and log probabilities turn drafts off](constrained-requests-lose-drafts.md) | High per affected request, low to medium overall | Small to large, per solution |
-| [Copying from the conversation works only with an MTP head](copies-need-a-draft-head.md) | High for edits on Inkling 2, none for prose | Medium |
+| [Copying from the conversation works only with an MTP head](copies-need-a-draft-head.md) | Not measured for edits on models without a head, none for prose | Medium |
 | [JSON constraints do much CPU work per token](json-constraint-cost-per-token.md) | Low to medium | Medium |
 | [The pinned MLX has a known slowdown per operation](mlx-overhead-per-operation.md) | Low to medium for decode | Medium |
 
@@ -60,7 +59,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | [A faster Gated DeltaNet kernel exists upstream](gated-delta-kernel-is-outdated.md) | Low, about 1 to 2% of prefill | Medium |
 | [MLX frees all pooled buffers after every prompt chunk](buffer-pool-cleared-per-chunk.md) | Low, at most about 2% of prefill | Small |
 | [The vision encoder pads each block, and MLX pads again](vision-encoder-pads-twice.md) | Low to medium for requests with new images | Small |
-| [Inkling 2 writes a large position table for every layer of a prompt chunk](inkling2-writes-position-bias.md) | Low to medium, at most about 5% of prefill | Medium |
 
 ## Left out
 
@@ -68,7 +66,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 - Rounding the dense projections and the shared expert to 8-bit, and a fused `gate + up + SiLU` kernel for Qwen3.8.
 - Loading the tokenizer and the model at the same time, or keeping the tokenizer after an unload ([feature request](../feature_request.md#loading-the-tokenizer-and-the-model-at-the-same-time)).
-- Decode kernels for several tokens on Inkling 2 ([feature request](../feature_request.md#decode-kernels-for-several-tokens-on-inkling-2)).
 
 **Already possible:** a smaller Qwen4 cache, with `kv_bits = 8` ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)).
 

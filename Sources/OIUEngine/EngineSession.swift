@@ -757,7 +757,7 @@ extension Engine {
 
     /// The entries that belong to `text`, without the markers before it.
     ///
-    /// The tokens between the reasoning and the answer, such as `</think>` or Inkling 2's message
+    /// The tokens between the reasoning and the answer, such as `</think>` or a message
     /// frame, produce no event, so their entries still wait when the answer's first text arrives.
     /// A token can also hold only a part of a character, or end in text that a stop string holds back.
     static func answerEntries(_ entries: [TokenLogProbability], of text: String) -> [TokenLogProbability] {

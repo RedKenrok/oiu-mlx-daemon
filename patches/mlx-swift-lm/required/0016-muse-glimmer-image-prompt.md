@@ -1,6 +1,6 @@
 # Muse Glimmer: direct image prompt preparation
 
-Applies after `required/0015`.
+Applies after `required/0013`.
 
 ## Why
 

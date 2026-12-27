@@ -20,8 +20,8 @@ import OIUProtocol
 /// chosen positions while the prompt is read. The cache can then resume at a
 /// snapshot, and only there. A model with attention layers only needs no
 /// snapshots and can resume at any length. One layer can also combine both kinds,
-/// such as the attention keys and convolution states of Inkling 2. Its snapshot then
-/// copies only the part that cannot be cut back.
+/// such as attention keys and convolution states. Its snapshot then copies only the
+/// part that cannot be cut back.
 ///
 /// Only one request runs at a time, and the cache lives inside `EngineActor` on the MLX serial
 /// executor, so the compiler enforces single-owner access without a lock.

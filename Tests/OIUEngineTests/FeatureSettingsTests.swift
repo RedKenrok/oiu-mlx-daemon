@@ -227,27 +227,6 @@ struct FeatureSettingsTests {
         #expect(kept(["\u{FFFD}", "\u{FFFD}"], of: "é") == ["\u{FFFD}", "\u{FFFD}"])
     }
 
-    /// Inkling 2 drafts only when a setting asks for it, because its head makes decoding slower.
-    @Test func inkling2DraftsOnlyWhenASettingAsks() throws {
-        let root = try Self.makeDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        try Data("{\"model_type\":\"inkling2\"}".utf8).write(
-            to: root.appendingPathComponent("SmallModel/config.json"))
-
-        /// The configuration of `SmallModel` with `settings` in the file.
-        func model(_ settings: String) throws -> Configuration {
-            let configFile = root.appendingPathComponent("config.toml")
-            try Data("models_directory = \"\(root.path)\"\n\(settings)".utf8).write(to: configFile)
-            let catalog = try ModelCatalog(try Configuration.load(arguments: ["--config", configFile.path]))
-            return try #require(catalog.model(named: "SmallModel"))
-        }
-        #expect(try model("").mtp == false)
-        #expect(try model("").sources["mtp"] == "family")
-        #expect(try model("mtp = true").mtp)
-        #expect(try model("[models.\"SmallModel\"]\nmtp = true").mtp)
-        #expect(try model("[models.\"SmallModel\"]\ndraft_model = \"/drafter\"").mtp)
-    }
-
     @Test func resolvesAndReportsDrafterSources() throws {
         let root = try Self.makeDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -273,14 +252,6 @@ struct FeatureSettingsTests {
             Engine.resolveDrafterSource(for: large, configuredDraftModel: nil, mtpEnabled: true)
                 == .embedded(directory: large))
         #expect(Engine.hasMTPHead(large))
-
-        // A DSpark drafter beside the weights resolves to embedded, because it loads from the same folder.
-        let dspark = root.appendingPathComponent("DSparkModel")
-        try Self.writeMinimalSafetensors(
-            names: ["markov_head.markov_w1.weight"], to: dspark.appendingPathComponent("mtp.safetensors"))
-        #expect(
-            Engine.resolveDrafterSource(for: dspark, configuredDraftModel: nil, mtpEnabled: true)
-                == .embedded(directory: dspark))
 
         // OptiQ auxiliary file resolves to auxiliaryFile.
         try Self.writeMinimalSafetensors(

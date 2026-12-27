@@ -115,7 +115,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `prefill_step_size` | `--prefill-step-size` | 512, or 2048 on a Mac with 32 GB or more | live | Prompt tokens processed per forward pass during prefill. |
 | `cache_memory_mb` | `--cache-memory-mb` | 512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+) | live | Memory in MiB for older prompt caches besides the most recent conversation. |
 | `snapshot_interval` | `--snapshot-interval` | 16384 | live | Tokens between extra snapshots during long prefills; zero disables them. |
-| `mtp` | `--mtp` | true, false for Inkling 2 | restart | Draft tokens with the checkpoint's MTP head when one is present. |
+| `mtp` | `--mtp` | true | restart | Draft tokens with the checkpoint's MTP head when one is present. |
 | `mtp_drafts` | `--mtp-drafts` | 1 | live | Maximum tokens the MTP head drafts per model step, from 1 to 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
 | `copy_drafts` | `--copy-drafts` | true | live | Draft tokens by copying repeated spans of the conversation when MTP is active. |
 | `kv_bits` | `--kv-bits` | 16 | restart | Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift). |
@@ -130,7 +130,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 
 ## 8-bit KV cache (`kv_bits = 8`)
 
-Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), MTP drafter caches, and the attention layers of Inkling 2 stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. That takes the cache from 23,200 to 13,600 bytes per token (-41.4%). A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. On Qwen4, 8 bits changed no top token with a clear lead over 128 answer tokens, and long prompts were read 5 to 13% faster ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)). On the Mac mini (M6, 32 GB), its calibrated context window is 210,944 tokens at 8 bits and 122,880 at 16 bits. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
+Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. That takes the cache from 23,200 to 13,600 bytes per token (-41.4%). A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. On Qwen4, 8 bits changed no top token with a clear lead over 128 answer tokens, and long prompts were read 5 to 13% faster ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)). On the Mac mini (M6, 32 GB), its calibrated context window is 210,944 tokens at 8 bits and 122,880 at 16 bits. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
 
 **Recommended for Qwen4.** On an M5 or newer Mac, set 8 bits for Qwen4 and calibrate again. The default stays 16 bits, because one setting covers all models and others get slower. The speed on M1 to M4 is not measured.
 
@@ -151,7 +151,6 @@ Measured drift against 16-bit KV caches (teacher forcing across agent, file-edit
 | Qwen3.8-27B-OptiQ-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 65,536 -> 34,816 (-46.9%) | 0.0007 to 0.0098 | 0.0611 | 0 of 127 | 8 of 10 (16-bit: 8 of 10) |
 | Muse-Glimmer-1.5-30B-MLX-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0007 to 0.0086 | 0.0488 | 0 of 125 | not measured |
 | Muse-Glimmer-1.5-30B-oQ4e (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0034 to 0.0118 | 0.1178 | 3 of 125 | not measured |
-| Inkling 2 | unchanged: no layer uses an 8-bit cache | | | | |
 | Gemma | not measured | not measured | not measured | not measured | not measured |
 
 The pass rates come from one attempt per task, so a difference of one task says little ([performance](../technical/performance.md#uios-evaluation-tasks)). At long context an 8-bit cache is slower on Qwen3.5 and Qwen3.8: prompts take 11 to 22% longer and decoding is 9 to 19% slower ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). So use it there when the prompt does not fit otherwise, not for speed.

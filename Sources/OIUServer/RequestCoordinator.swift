@@ -716,6 +716,11 @@ final class RequestCoordinator: Sendable {
                 $0.modelState = loaded == nil ? .configured : .loaded
                 $0.lastLoadError = loadError
             }
+            // Without this, the client would only learn that something went wrong inside the server.
+            if let loadError, !(error is APIError) {
+                log("could not load \(identifier): \(loadError)")
+                throw APIError.modelLoadFailed(identifier)
+            }
             throw error
         }
         if needsLoad {

@@ -4,15 +4,14 @@ import Testing
 @testable import OIUConfig
 @testable import OIUProtocol
 
-/// Unit tests covering `ModelFamilyRegistry` detection and all six model families (`Qwen35Family`,
-/// `Qwen4Family`, `Inkling2Family`, `MuseGlimmerFamily`, `GemmaFamily`, and `GenericFamily`).
+/// Unit tests covering `ModelFamilyRegistry` detection and all five model families (`Qwen35Family`,
+/// `Qwen4Family`, `MuseGlimmerFamily`, `GemmaFamily`, and `GenericFamily`).
 struct ModelFamilyTests {
     /// Verifies that `ModelFamilyRegistry.detect` selects the expected family from `model_type` and `architectures`.
     @Test func detectsFamiliesFromModelTypeAndArchitectures() {
         #expect(ModelFamilyRegistry.detect(modelType: "qwen3_5").identifier == "qwen35")
         #expect(ModelFamilyRegistry.detect(modelType: "qwen3_8").identifier == "qwen35")
         #expect(ModelFamilyRegistry.detect(modelType: "qwen4_moe").identifier == "qwen4")
-        #expect(ModelFamilyRegistry.detect(modelType: "inkling2").identifier == "inkling2")
         #expect(ModelFamilyRegistry.detect(modelType: "muse_glimmer").identifier == "muse_glimmer")
         #expect(ModelFamilyRegistry.detect(modelType: "muse_spark").identifier == "generic")
         #expect(ModelFamilyRegistry.detect(modelType: "gemma3").identifier == "gemma")
@@ -66,26 +65,6 @@ struct ModelFamilyTests {
                 == .string("xhigh"))
         #expect(qwen4.validateTemplate(qwen4Template, modelName: "Q4").isEmpty)
         #expect(!qwen4.validateTemplate("{% if enable_thinking %}{% endif %}", modelName: "Q4").isEmpty)
-
-        // Inkling 2 keeps later system messages, parses arguments, and maps the effort to its template's levels.
-        let inkling = Inkling2Family()
-        let inklingAdapted = inkling.adapt(request)
-        #expect(inklingAdapted.messages.map { $0["role"]?.string } == ["system", "user", "system", "assistant"])
-        #expect(
-            inklingAdapted.messages[3]["tool_calls"]?.array?.first?["function"]?["arguments"]?["path"]?.string == ".")
-        let inklingTemplate = "{% set effort = reasoning_effort %}"
-        #expect(
-            inkling.templateArguments(for: request, templateSource: inklingTemplate).arguments["reasoning_effort"]
-                == .string("xhigh"))
-        #expect(Inkling2Family.templateEffort("off") == "none")
-        #expect(Inkling2Family.templateEffort("unknown") == nil)
-        #expect(
-            inkling.reasoningDelimiters
-                == ReasoningDelimiters(start: "<|content_thinking|>", end: "<|end_message|>"))
-        #expect(inkling.preferredToolCallFormat == "inkling")
-        let inklingThinking = inkling.templateArguments(for: request, templateSource: "{{ messages }}")
-        #expect(inklingThinking.arguments.isEmpty)
-        #expect(inklingThinking.warning != nil)
 
         // Muse Glimmer keeps every role, parses arguments, and has no level without reasoning.
         let muse = MuseGlimmerFamily()

@@ -39,14 +39,10 @@ Each cell holds two runs on the Mac mini (M6, 32 GB) at temperature 0. Higher is
 | Qwen3.8-27B-OptiQ-4bit | oiu | 12.7 / 12.7 | 13.9 / 14.1 | 18.2 / 18.3 | 248 / 249 | 4.58 / 4.38 | 21 GB |
 | | oiu without speed patches | 12.0 / 12.0 | 12.2 / 12.2 | 12.9 / 12.9 | 245 / 246 | 4.64 / 4.61 | 21 to 22 GB |
 | | oMLX | 8.1 / 8.1 | 8.0 / 8.0 | 8.0 / 8.0 | 283 / 278 | 4.15 / 4.15 | 22 GB |
-| Inkling-2-Mini-oQ4e-mtp | oiu | 36.4 / 36.5 | 34.2 / 33.7 | 34.5 / 34.1 | 777 / 774 | 1.85 / 1.80 | 18 GB |
-| | oiu without speed patches | 36.5 / 36.5 | 34.2 / 34.0 | 34.5 / 34.2 | 771 / 770 | 1.83 / 1.81 | 18 GB |
-| | oMLX | 33.8 / 33.8 | 35.6 / 34.8 | 54.5 / 54.8 | 1,033 / 1,048 | 1.63 / 1.59 | 18 GB |
 
 - **Where oiu is ahead.** File edits on Qwen4 are twice as fast as in oMLX, and Qwen3.8 decodes 1.6 to 2.3 times as fast. oMLX does not load the draft head of this Qwen3.8 checkpoint.
-- **Where oMLX is ahead.** It reads long prompts and agent turns faster on all three models, and it edits files faster on Inkling 2.
-- **Settings.** Both programs use their default model settings, except that INT8 prefill is off in oMLX. oiu does not draft on Inkling 2 by default.
-
+- **Where oMLX is ahead.** It reads long prompts and agent turns faster on both models.
+- **Settings.** Both programs use their default model settings, except that INT8 prefill is off in oMLX.
 [Performance](docs/technical/performance.md#comparison-table-for-the-readme) has the setup and more measurements.
 
 ## Learn more

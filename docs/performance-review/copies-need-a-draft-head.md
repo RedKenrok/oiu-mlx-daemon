@@ -2,10 +2,10 @@
 
 | | |
 | --- | --- |
-| Expected impact | High for edits on Inkling 2, none for prose |
+| Expected impact | Not measured for edits, none for prose |
 | Confidence | High that copies are off, medium on the gain |
 | Size of the change | Medium |
-| Affects | Inkling 2 by default, `mtp = false`, and checkpoints without a head |
+| Affects | Muse Glimmer and other checkpoints without a head, and `mtp = false` |
 
 ## Problem
 
@@ -14,12 +14,11 @@ When an agent rewrites a file, most of the new tokens already exist in the conve
 ## Where
 
 - `Sources/OIUEngine/EngineSession.swift:824-840`: the `ContextCopyProposer` is attached only in `speculativeIterator`.
-- `docs/reference/configuration.md:118, 120`: `mtp` is off by default for Inkling 2.
 - `vendor/mlx-swift-lm/Libraries/MLXLMCommon/PromptLookupDecoding.swift`: upstream has an iterator that copies without a head. oiu does not use it.
 
 ## Expected impact
 
-Edits on Inkling 2 run at 33.2 to 34.0 tokens per second (measured). A step of 2 to 8 tokens costs about twice a step of one token (measured). Eight accepted tokens for the price of two steps give up to 4 times the speed inside a copy (calculated). A whole edit gains less. On Qwen4, the model accepted 985 of 991 copied tokens.
+Edits on Muse Glimmer run at 8.9 tokens per second, the same as its other text (measured). The gain depends on what a step of several tokens costs next to a step of one, and that is not measured for this model. On Qwen4, the model accepted 985 of 991 copied tokens.
 
 ## Possible solutions
 
@@ -28,12 +27,12 @@ Edits on Inkling 2 run at 33.2 to 34.0 tokens per second (measured). A step of 2
 
 In both cases, no head confirms the first token. A longer match, such as 12 tokens instead of 6, makes up for this.
 
-**Risk.** The model checks every token, but wider steps round differently. Check Inkling 2 at widths of 2 to 8, and check its convolution states after a rejected copy.
+**Risk.** The model checks every token, but wider steps round differently. Check Muse Glimmer at widths of 2 to 8, and check its sliding-window layers after a rejected copy.
 
 ## How to measure
 
-The edit, story and agent session requests on Inkling 2, with copies on and off.
+The edit, story and agent session requests on Muse Glimmer, with copies on and off.
 
 ## Related work
 
-The feature request [Decode kernels for several tokens on Inkling 2](../feature_request.md#decode-kernels-for-several-tokens-on-inkling-2) would increase the gain, but it does not turn copies on. The rejected "shorter matches without the agreement of the head" was measured on Qwen4, where the head is the alternative.
+The rejected "shorter matches without the agreement of the head" was measured on Qwen4, where the head is the alternative.

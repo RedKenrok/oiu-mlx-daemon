@@ -98,6 +98,11 @@ public struct APIError: Error, Equatable, CustomStringConvertible {
         )
     }
 
+    /// The checkpoint could not be loaded, for example because its layout is not supported.
+    public static func modelLoadFailed(_ model: String) -> APIError {
+        server("Could not load the model \"\(model)\". The log and `oiu status` show the reason.")
+    }
+
     public static func server(_ message: String) -> APIError {
         APIError(status: 500, type: "server_error", code: "server_error", message: message)
     }

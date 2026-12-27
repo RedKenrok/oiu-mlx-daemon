@@ -167,6 +167,9 @@ public actor ModelHost {
     public static func safeLoadErrorMessage(_ error: Error) -> String {
         if let configError = error as? ConfigurationError { return configError.message }
         if let apiError = error as? APIError { return apiError.message }
+        if let factoryError = error as? ModelFactoryError, let reason = factoryError.errorDescription {
+            return "model load failed: \(reason)"
+        }
         return "model load failed (\(type(of: error)))"
     }
 

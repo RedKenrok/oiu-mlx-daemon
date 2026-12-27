@@ -149,7 +149,7 @@ uio reads the `max_model_len` of `/v1/models` as both the context window and the
 uio settings set limits.max_output_tokens 2048 tools.output_tokens 2048
 ```
 
-For vision-capable checkpoints (such as Qwen3.5, Qwen3.8, Qwen4 or Inkling 2), the vision encoder loads on demand on the first image request, so text-only sessions keep their usual memory footprint. To let uio send attached images and screenshots printed with `cat`, enable `image_input` on the model record in uio:
+For vision-capable checkpoints (such as Qwen3.5, Qwen3.8, Qwen4 or Muse Glimmer), the vision encoder loads on demand on the first image request, so text-only sessions keep their usual memory footprint. To let uio send attached images and screenshots printed with `cat`, enable `image_input` on the model record in uio:
 
 ```sh
 uio settings set 'models."local/Qwen3.5-4B-OptiQ-4bit".context_window' 32768 'models."local/Qwen3.5-4B-OptiQ-4bit".max_output_tokens' 32768 'models."local/Qwen3.5-4B-OptiQ-4bit".image_input' supported

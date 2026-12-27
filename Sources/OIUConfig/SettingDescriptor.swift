@@ -319,7 +319,7 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .immediate,
             purpose: "Tokens between extra snapshots during long prefills; zero disables them."),
         SettingDescriptor(
-            key: "mtp", flag: "mtp", valueType: .bool, defaultDisplay: "true, false for Inkling 2",
+            key: "mtp", flag: "mtp", valueType: .bool, defaultDisplay: "true",
             defaultValue: { Configuration().mtp }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose: "Draft tokens with the checkpoint's MTP head when one is present."),
