@@ -12,7 +12,7 @@ Qwen3.5 and Qwen3.8 have a 248,320-token vocabulary. On every Multi-Token Predic
   - Threads `vocabularySize`, `specialTokenStart`, and `draftHeadCache` through `prepareDrafterState`, `resumeDrafterState`, `draftBlock`, and `commitDrafterState`.
 - `Libraries/MLXLLM/Models/Qwen35MTP.swift` and `Libraries/MLXVLM/Models/Qwen35MTP.swift`:
   - Stores a `DraftHeadCache` on `Qwen35MTPDraftModel` and `Qwen35VLMNextNDraftModel` and passes `configuration.vocabularySize` and `draftHeadCache` into all four `Qwen35MTPShared` entry points.
-- `Tests/MLXLMTests/Qwen35SpeedPatchTests.swift`:
+- `Tests/MLXLMTests/Qwen35DraftHeadTests.swift`:
   - Adds `draftHeadCacheMatchesQuantizedHeadOnCommonAndSpecialRanges`, verifying both untied `QuantizedLinear` and tied `QuantizedEmbedding` heads on common and special token rows.
 
 ## Licence

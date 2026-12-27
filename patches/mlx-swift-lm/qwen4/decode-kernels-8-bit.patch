@@ -509,10 +509,10 @@ index 6f0bc45..fe5108b 100644
          threadGroup: (32 * (k + 1), 1, 1),
          outputShapes: [[hyper.size]],
 diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
-index c3ab7f8..c6836d8 100644
+index 3999ed5..db6d08b 100644
 --- a/Tests/MLXLMTests/Qwen4MoETests.swift
 +++ b/Tests/MLXLMTests/Qwen4MoETests.swift
-@@ -633,22 +633,25 @@ final class Qwen4MoETests: XCTestCase {
+@@ -599,25 +599,28 @@ final class Qwen4MoETests: XCTestCase {
      }
  
      /// The hyper-connection kernels against the mlx operations they replace, bit for bit, each
@@ -543,8 +543,12 @@ index c3ab7f8..c6836d8 100644
 +                let quantizedUp = QuantizedLinear(up, groupSize: groupSize, bits: bits)
                  let normWeight = (MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d])).asType(
                      dtype)
-                 for (rows, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1), (8, 2), (16, 1)] {
-@@ -677,7 +680,9 @@ final class Qwen4MoETests: XCTestCase {
+-                for (rows, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1), (8, 2)] {
++                for (rows, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1), (8, 2), (16, 1)] {
+                     let hyper = (MLXRandom.normal([1, rows, streams * d]) * scale).asType(dtype)
+                     XCTAssertTrue(
+                         qwen4ExpSupportsHyperConnection(
+@@ -643,7 +646,9 @@ final class Qwen4MoETests: XCTestCase {
                      }
                      let expectedDown = concatenated(expected.map(\.0), axis: 1)
                      let expectedMixed = concatenated(expected.map(\.1), axis: 1)
@@ -555,7 +559,7 @@ index c3ab7f8..c6836d8 100644
                      XCTAssertTrue(
                          arrayEqual(projected.reshaped(-1), expectedDown.reshaped(-1)).item(
                              Bool.self), label)
-@@ -873,17 +878,19 @@ final class Qwen4MoETests: XCTestCase {
+@@ -839,17 +844,19 @@ final class Qwen4MoETests: XCTestCase {
              (hyper: MLXArray, x: MLXArray, inject: MLXArray) in
              hyper + x * (2 * sigmoid(inject / Float(4)))
          }
@@ -580,7 +584,7 @@ index c3ab7f8..c6836d8 100644
              let normWeight = MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d]).asType(dtype)
              for (tokens, scale): (Int, Float) in [(1, 0.05), (1, 1), (1, 40), (3, 1)] {
                  let hyper = (MLXRandom.normal([1, tokens, streams * d]) * scale).asType(dtype)
-@@ -956,17 +963,23 @@ final class Qwen4MoETests: XCTestCase {
+@@ -922,16 +929,23 @@ final class Qwen4MoETests: XCTestCase {
      }
  
      /// The MoE decode kernels against the expert gathers, the shared expert and the combine
@@ -595,7 +599,6 @@ index c3ab7f8..c6836d8 100644
          let (hidden, intermediate, experts, streams) = (512, 512, 16, 4)
 -        for (dtype, k, tokens) in [
 -            (DType.bfloat16, 8, 1), (.float16, 8, 1), (.bfloat16, 4, 1), (.bfloat16, 8, 3),
--            (.bfloat16, 8, 16),
 +        let plain = [(4, 64), (4, 64), (4, 64)]
 +        let mixed = [(4, 64), (8, 128), (8, 64)]
 +        let eight = [(8, 64), (8, 32), (8, 64)]
@@ -609,7 +612,7 @@ index c3ab7f8..c6836d8 100644
              let switchGLU = SwitchGLU(
                  inputDims: hidden, hiddenDims: intermediate, numExperts: experts)
              let sharedGate = Linear(hidden, intermediate, bias: false)
-@@ -978,10 +991,12 @@ final class Qwen4MoETests: XCTestCase {
+@@ -943,10 +957,12 @@ final class Qwen4MoETests: XCTestCase {
              {
                  module.update(parameters: module.mapParameters { $0.asType(dtype) * 0.5 })
              }
@@ -626,7 +629,7 @@ index c3ab7f8..c6836d8 100644
              let weights = try XCTUnwrap(
                  Qwen4ExpMoEDecodeWeights(
                      gate: switchGLU.gateProj, up: switchGLU.upProj, down: switchGLU.downProj,
-@@ -1020,7 +1035,8 @@ final class Qwen4MoETests: XCTestCase {
+@@ -985,7 +1001,8 @@ final class Qwen4MoETests: XCTestCase {
                          ))
                  }, axis: 1)
              XCTAssertTrue(

@@ -809,7 +809,7 @@ index 26e8c1c..a390586 100644
          return norm(hiddenStates)
 diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
 new file mode 100644
-index 0000000..145a9a3
+index 0000000..e2ac091
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
 @@ -0,0 +1,195 @@
@@ -828,7 +828,7 @@ index 0000000..145a9a3
 +/// projections, and VLM compiled verification.
 +@Suite(.serialized) struct Qwen35SpeedPatchTests {
 +
-+    private func assertBitIdentical(_ actual: MLXArray, _ expected: MLXArray) {
++    func assertBitIdentical(_ actual: MLXArray, _ expected: MLXArray) {
 +        #expect(actual.dtype == expected.dtype)
 +        #expect(actual.shape == expected.shape)
 +        let actualValues = actual.asType(.float32).asArray(Float.self)

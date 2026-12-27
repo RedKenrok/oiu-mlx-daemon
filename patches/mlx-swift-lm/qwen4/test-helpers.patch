@@ -1,0 +1,80 @@
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index b4a01eb..711416f 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -15,7 +15,7 @@ final class Qwen4MoETests: XCTestCase {
+ 
+     private var configurationData: Data { Data(Qwen4MoEReferenceValues.configuration.utf8) }
+ 
+-    private func configuration() throws -> Qwen4MoEConfiguration {
++    func configuration() throws -> Qwen4MoEConfiguration {
+         let configuration = try JSONDecoder.json5().decode(
+             Qwen4MoEConfiguration.self, from: configurationData)
+         try configuration.validateModelConfiguration()
+@@ -54,18 +54,18 @@ final class Qwen4MoETests: XCTestCase {
+         eval(model)
+     }
+ 
+-    private func referenceModel() throws -> Qwen4MoE {
++    func referenceModel() throws -> Qwen4MoE {
+         let model = Qwen4MoE(try configuration())
+         try load(model, try model.sanitize(weights: referenceCheckpoint()))
+         return model
+     }
+ 
+-    private var tokens: MLXArray {
++    var tokens: MLXArray {
+         MLXArray(Qwen4MoEReferenceValues.tokens).reshaped(1, -1)
+     }
+ 
+     /// The reference image as the processor's patch rows, and its grid.
+-    private var image: LMInput.ProcessedImage {
++    var image: LMInput.ProcessedImage {
+         let shape = Qwen4MoEReferenceValues.imageShape
+         let indices = MLXArray(Int32(0) ..< Int32(shape.reduce(1, *)))
+         let pixels = (((indices * 13) % 101 - 50).asType(.float32) / 64).reshaped(shape)
+@@ -495,7 +495,7 @@ final class Qwen4MoETests: XCTestCase {
+     }
+ 
+     /// The quantized model in bfloat16, as published checkpoints are.
+-    private func quantizedBFloat16Model() throws -> Qwen4MoE {
++    func quantizedBFloat16Model() throws -> Qwen4MoE {
+         let model = try quantizedModel()
+         model.update(
+             parameters: model.mapParameters { $0.dtype == .float32 ? $0.asType(.bfloat16) : $0 })
+@@ -503,7 +503,7 @@ final class Qwen4MoETests: XCTestCase {
+         return model
+     }
+ 
+-    private func quantizeProjections(_ model: Module) {
++    func quantizeProjections(_ model: Module) {
+         quantize(model: model, groupSize: 32, bits: 4) { path, module in
+             guard module is Quantizable, !path.hasPrefix("vision_tower"),
+                 let weight = module.parameters().flattened().first(where: { $0.0 == "weight" })
+@@ -1170,7 +1170,7 @@ final class Qwen4MoETests: XCTestCase {
+ 
+     // MARK: - MTP
+ 
+-    private func textModel() throws -> Qwen4ExpModel {
++    func textModel() throws -> Qwen4ExpModel {
+         let model = Qwen4ExpModel(try configuration().text)
+         try load(model, try model.sanitize(weights: referenceCheckpoint()))
+         return model
+@@ -1424,7 +1424,7 @@ final class Qwen4MoETests: XCTestCase {
+     }
+ 
+     /// Logits of a prefill, then of decoding the rest of `tokens` one at a time.
+-    private func prefillThenDecode(_ model: Qwen4MoE, prefill: Int) throws -> [MLXArray] {
++    func prefillThenDecode(_ model: Qwen4MoE, prefill: Int) throws -> [MLXArray] {
+         let cache = try model.newCache(parameters: nil)
+         var logits = [model(tokens[0..., ..<prefill], cache: cache)]
+         for i in prefill ..< tokens.dim(1) {
+@@ -1433,7 +1433,7 @@ final class Qwen4MoETests: XCTestCase {
+         return logits
+     }
+ 
+-    private func assertBitIdentical(
++    func assertBitIdentical(
+         _ actual: [MLXArray], _ expected: [MLXArray], _ label: String,
+         file: StaticString = #filePath, line: UInt = #line
+     ) {

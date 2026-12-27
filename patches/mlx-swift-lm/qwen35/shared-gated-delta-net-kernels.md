@@ -15,7 +15,7 @@ Qwen3.5 and Qwen3.8 use the same Gated DeltaNet architecture as Qwen4, except th
 - `Libraries/MLXLLM/Models/Qwen35.swift` and `Libraries/MLXVLM/Models/Qwen35.swift`:
   - Routes unmasked single-sequence decode and wide MTP verify (`S <= 16`) through `qwen4ExpGatedDeltaNet(..., sigmoidGate: false)`, keeping recurrent state in GPU registers and writing stacked verify checkpoints in one pass.
   - Routes unmasked prompt prefill (`S > 16`, `checkpointAfter == nil`) through the shared `qwen4ExpGatedDeltaNetPrework` and `qwen4ExpGatedDeltaNetNormGate(..., sigmoidGate: false)` kernels from `qwen4/prompt-gated-delta-net-kernels`.
-- `Tests/MLXLMTests/Qwen35SpeedPatchTests.swift`:
+- `Tests/MLXLMTests/Qwen35GatedDeltaNetKernelTests.swift`:
   - Adds `gatedDeltaNetPromptKernelsMatchUnfusedQwen35` and `fusedSiLUGatedDeltaNetDecodeAndVerifyMatchesUnfused` (checking `S = 1`, `S = 4`, and `S = 8` with stacked checkpoints).
 
 ## Licence

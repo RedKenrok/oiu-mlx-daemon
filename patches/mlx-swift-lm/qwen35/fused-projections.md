@@ -18,7 +18,7 @@ Each separate call repeats activation loads and kernel launch overhead.
   - Exposes `fusedProjectionTraceState` and `prepareFusedProjection()` on `Qwen35SparseMoeBlock`, `Qwen35DecoderLayer`, and `Qwen35TextModel.prepare()`, and registers all fused projections in compiled trace state.
 - `Libraries/MLXVLM/Models/Qwen35.swift`:
   - Adds `FusedQuantizedLinearProjectionCache` (`q_proj + k_proj + v_proj` and `gate_proj + up_proj`) with `CompiledTraceInvalidating` trace registration to `Qwen35Language.Attention`, `Qwen35Language.MLP`, `Qwen35Language.SparseMoeBlock`, `Qwen35Language.DecoderLayer`, and `Qwen35Language.LanguageModel.prepare()`.
-- `Tests/MLXLMTests/Qwen35SpeedPatchTests.swift`:
+- `Tests/MLXLMTests/Qwen35FusedProjectionTests.swift`:
   - Adds `fusedMLPAndAttentionProjectionsAreBitIdenticalAndInvalidate`, checking bit-identical outputs, preserved parameter keys, and cache invalidation on weight updates.
 
 ## What it leaves out

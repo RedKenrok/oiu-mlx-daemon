@@ -12,7 +12,7 @@ Upstream Qwen4 verified one draft per round and capped fused decode kernels at 8
 
 ## Checks
 
-`Qwen4MoETests` (`testVerifyCheckpointsRewindToEveryToken`, `testWideVerifyStepsLeaveTheModelUnchanged`, `testDeepDraftsWriteTheGreedyTokens`) passes.
+`Qwen4MoETests` (`testVerifyCheckpointsRewindToEveryToken`, `testWideVerifyStepsLeaveTheModelUnchanged`, `testDeepDraftsWriteTheGreedyTokens`) passes. The tests of `qwen4/decode-kernels-8-bit` also run the hyper-connection and expert kernels with 16 rows.
 
 ## Licence
 

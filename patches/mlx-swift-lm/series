@@ -9,6 +9,7 @@ required common/rejected-tool-call-preview-limit.patch
 required common/copy-conv-state-out-of-prompt-chunk.patch
 required common/tiled-quantized-prefill-attention.patch
 required qwen4/ngram-shards-file-backed.patch
+required qwen4/test-helpers.patch
 required qwen4/mtp-resume.patch
 required qwen4/ngram-hash-check-on-cpu.patch
 required qwen4/multimodal-mtp-prefill.patch

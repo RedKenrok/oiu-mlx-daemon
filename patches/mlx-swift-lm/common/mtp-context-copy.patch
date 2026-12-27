@@ -209,10 +209,10 @@ index 0000000..2f579a3
 +    }
 +}
 diff --git a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
-index 32c98e3..ca53e79 100644
+index fc5fb7e..99315bc 100644
 --- a/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
 +++ b/Libraries/MLXLMCommon/MTPSpeculativeTokenIterator.swift
-@@ -201,6 +201,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -206,6 +206,17 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
      /// Receives the drafter state at the end of the generation, or nil when there is none to keep.
      private var continuationHandler: ((MTPDrafterContinuation?) -> Void)?
  
@@ -230,7 +230,7 @@ index 32c98e3..ca53e79 100644
      // Reason recorded the first time sticky-passthrough engaged, or nil if
      // the iterator stayed speculative for the full stream. Surfaced through
      // ``MTPStatsCollecting`` so `generateLoopTask` can include it on the
-@@ -637,10 +648,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -668,10 +679,12 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          // A speculative round can emit up to `numDraft + 1` tokens: the
          // accepted draft prefix plus the verifier's correction/bonus token.
          // Keep the whole pending buffer within the remaining output budget.
@@ -244,7 +244,7 @@ index 32c98e3..ca53e79 100644
              numDraft = Swift.min(remaining - 1, drafts)
          } else {
              numDraft = drafts
-@@ -676,6 +689,27 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -707,6 +720,27 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          let nativeRewindDepth =
              (mainModel as? any SpeculativeCacheRewindModel)?
              .maximumNativeTargetCacheRewind ?? 0
@@ -272,7 +272,7 @@ index 32c98e3..ca53e79 100644
          // The full verify write must remain rewindable, including the committed bonus.
          let nativeHybridRewind =
              nativeRewindDepth >= numDraft
-@@ -727,7 +761,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -758,7 +792,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
  
          let bonusToken = y.tokens
          let draftTokens: MLXArray
@@ -283,7 +283,7 @@ index 32c98e3..ca53e79 100644
              var currentDrafterState = drafterState
          {
              draftTokens = statefulDrafter.draftBlock(
-@@ -759,7 +795,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -790,7 +826,8 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
  
          // A drafter draws every draft through the sampler, or none: then it drafts without
          // drawing, and each proposal is the draft itself.
@@ -293,7 +293,7 @@ index 32c98e3..ca53e79 100644
          guard proposal.map({ $0.dim(0) == numDraft }) ?? true else {
              if let round { mainCacheStorage.rollback(round) }
              switchToPassthrough(
-@@ -873,8 +910,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -906,8 +943,11 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
              drafted: numDraft,
              accepted: accepted,
              targetVerified: numDraft + 1,
@@ -306,7 +306,7 @@ index 32c98e3..ca53e79 100644
  
          if let statefulDrafter = drafter as? any StatefulMTPDrafterModel,
              var currentDrafterState = drafterState
-@@ -931,8 +971,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -964,8 +1004,10 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
          // at which point the target's emit-hook cannot provide full_attention
          // shared K/V and the next round transitions to passthrough.
          kvCachePlan.apply(to: mainCacheStorage)
@@ -319,7 +319,7 @@ index 32c98e3..ca53e79 100644
  
          y = .init(tokens: emittedFinalToken)
      }
-@@ -1163,7 +1205,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
+@@ -1199,7 +1241,9 @@ public struct MTPSpeculativeTokenIterator: TokenIteratorProtocol {
              return emitPassthroughStep()
          }
  
@@ -330,38 +330,41 @@ index 32c98e3..ca53e79 100644
          pendingTokens.removeAll(keepingCapacity: true)
          pendingLogProbabilities.removeAll(keepingCapacity: true)
          pendingIndex = 0
-diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
-index 8b038bd..c3ab7f8 100644
---- a/Tests/MLXLMTests/Qwen4MoETests.swift
-+++ b/Tests/MLXLMTests/Qwen4MoETests.swift
-@@ -1353,8 +1353,9 @@ final class Qwen4MoETests: XCTestCase {
-         }
-     }
- 
--    /// Greedy decoding writes the plain tokens with chained drafts of three tokens a round.
--    func testDeepDraftsWriteTheGreedyTokens() throws {
-+    /// Greedy decoding writes the plain tokens with chained drafts of three tokens a round, and
-+    /// with drafts copied from a repetitive prompt, which verify up to seven tokens a round.
-+    func testDeepAndCopiedDraftsWriteTheGreedyTokens() throws {
-         let model = try textModel()
-         let parameters = GenerateParameters(maxTokens: 24, temperature: 0)
-         let pattern = (0 ..< 13).map { 200 + $0 * 31 }
-@@ -1366,17 +1367,74 @@ final class Qwen4MoETests: XCTestCase {
-         var expected = [Int]()
-         while let token = plain.next() { expected.append(token) }
- 
--        MLXRandom.seed(9)
--        let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
--        eval(drafter)
--        var speculative = try MTPSpeculativeTokenIterator(
--            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), mainModel: model,
--            drafter: drafter, parameters: parameters, blockSize: 4)
--        var tokens = [Int]()
--        while let token = speculative.next() { tokens.append(token) }
-+        for (blockSize, copies, agreement) in [
-+            (4, false, false), (2, true, false), (4, true, false), (2, true, true),
-+        ] {
-+            let label = "block \(blockSize), copies \(copies), agreement \(agreement)"
+diff --git a/Tests/MLXLMTests/Qwen4ContextCopyTests.swift b/Tests/MLXLMTests/Qwen4ContextCopyTests.swift
+new file mode 100644
+index 0000000..7709b07
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ContextCopyTests.swift
+@@ -0,0 +1,95 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// Tests for drafts copied from the context, with Qwen4 as the target.
++extension Qwen4MoETests {
++    /// Greedy decoding writes the plain tokens with drafts copied from a repetitive prompt, which
++    /// verify up to seven tokens a round.
++    func testCopiedDraftsWriteTheGreedyTokens() throws {
++        let model = try textModel()
++        let parameters = GenerateParameters(maxTokens: 24, temperature: 0)
++        let pattern = (0 ..< 13).map { 200 + $0 * 31 }
++        let prompt = Array((0 ..< 6).map { _ in pattern }.joined())
++
++        var plain = try TokenIterator(
++            input: LMInput(tokens: MLXArray(prompt.map(Int32.init))), model: model,
++            parameters: parameters)
++        var expected = [Int]()
++        while let token = plain.next() { expected.append(token) }
++
++        for (blockSize, agreement) in [(2, false), (4, false), (2, true)] {
++            let label = "block \(blockSize), agreement \(agreement)"
 +            MLXRandom.seed(9)
 +            let drafter = Qwen4ExpMTPDraftModel(try configuration().text)
 +            eval(drafter)
@@ -374,17 +377,15 @@ index 8b038bd..c3ab7f8 100644
 +            answer[10] += 1
 +            let planted = Array(prompt.suffix(3)) + answer + [0]
 +            let proposer = ContextCopyProposer(context: planted + prompt, minimumMatch: 3)
-+            if copies { speculative.copyProposer = proposer }
++            speculative.copyProposer = proposer
 +            speculative.copiesNeedDrafterAgreement = agreement
 +            var tokens = [Int]()
 +            while let token = speculative.next() { tokens.append(token) }
- 
--        XCTAssertEqual(tokens, expected)
--        XCTAssertNil(speculative.passthroughReason)
++
 +            XCTAssertEqual(tokens, expected, label)
 +            XCTAssertNil(speculative.passthroughReason, label)
 +            // The random test head rarely agrees with a copy, so only free copies must run.
-+            if copies, !agreement {
++            if !agreement {
 +                XCTAssertGreaterThan(proposer.acceptedCount, 0, label)
 +                XCTAssertLessThan(proposer.acceptedCount, proposer.proposedCount, label)
 +            }
@@ -428,6 +429,5 @@ index 8b038bd..c3ab7f8 100644
 +        let overflow = ContextCopyProposer(
 +            context: pattern + Array(pattern[0 ..< 11]) + [huge], minimumMatch: 3)
 +        XCTAssertEqual(overflow.propose(limit: 7), [])
-     }
- 
-     /// A drafter's prompt prefill in chunks gives the streams of every row and the logits of
++    }
++}

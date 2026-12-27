@@ -14,7 +14,7 @@ When a model edits a file or repeats earlier text, the next tokens often copy wh
 
 ## Checks
 
-`MTPSpeculativeTokenIteratorTests` (`testContextCopyProposesWhatFollowedTheMatch`, `testDeepAndCopiedDraftsWriteTheGreedyTokens`) passes.
+`Qwen4ContextCopyTests.swift` (`testContextCopyProposesWhatFollowedTheMatch`, `testCopiedDraftsWriteTheGreedyTokens`, both in `Qwen4MoETests`) passes.
 
 ## Results
 

@@ -82,15 +82,25 @@ index 58e35b4..a2b0518 100644
  ///
  /// The head reads the target's hyper-connection streams. The target rewinds a rejected draft
  /// with the recurrent checkpoint it keeps in the verify step.
-diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
-index 529d075..84189d5 100644
---- a/Tests/MLXLMTests/Qwen4MoETests.swift
-+++ b/Tests/MLXLMTests/Qwen4MoETests.swift
-@@ -1611,4 +1611,56 @@ final class Qwen4MoETests: XCTestCase {
-         let difference = abs(actual.asType(.float32) - expected).max().item(Float.self)
-         XCTAssertLessThan(difference, 2e-2)
-     }
+diff --git a/Tests/MLXLMTests/Qwen4MultimodalMTPTests.swift b/Tests/MLXLMTests/Qwen4MultimodalMTPTests.swift
+new file mode 100644
+index 0000000..cea12ce
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4MultimodalMTPTests.swift
+@@ -0,0 +1,65 @@
++// Copyright © 2026 Apple Inc.
 +
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// Tests for MTP target streams on Qwen4 prompts with images.
++extension Qwen4MoETests {
 +    /// An image prompt with `mtpEmitFlagKey` set emits streams for every prompt token in both unchunked and chunked prefill, and lets `MTPSpeculativeTokenIterator` speculate without dropping into passthrough.
 +    func testImagePromptEmitsMTPStreamsAndSpeculates() throws {
 +        let model = try referenceModel()
@@ -142,4 +152,4 @@ index 529d075..84189d5 100644
 +        XCTAssertNil(speculative.passthroughReason)
 +        XCTAssertGreaterThan(speculative.proposedDraftTokens, 0)
 +    }
- }
++}
