@@ -438,21 +438,24 @@ extension Engine {
         #endif
     }
 
-    /// Resolves the effective KV cache bit width for `family`. Qwen4 sparse attention kernels read
-    /// 16-bit caches directly, so `kv_bits = 8` stays off for Qwen4 until its own kernel support lands.
+    /// Resolves the effective KV cache bit width for `family`. Qwen4's sparse attention reads 8-bit
+    /// rows only in the kernels of the speed patches, so a build without them keeps 16 bits.
     static func resolveKVBits(requested: Int?, family: any ModelFamily) -> Int? {
         guard let requested, requested == 8 else { return nil }
-        if family.identifier == "qwen4" {
-            log("kv_bits = 8 is not supported on Qwen4 sparse attention yet; using 16-bit KV cache", category: .engine)
-            return nil
-        }
-        log("KV cache quantization: 8-bit affine (group_size=64, plain attention layers)", category: .engine)
+        #if OIU_REQUIRED_PATCHES_ONLY
+            if family.identifier == "qwen4" {
+                log("kv_bits = 8 on Qwen4 needs the speed patches; using a 16-bit KV cache", category: .engine)
+                return nil
+            }
+        #endif
+        log("KV cache quantization: 8-bit affine (group_size=64)", category: .engine)
         return 8
     }
 
     /// Allocates target KV cache layers for `model`, replacing plain `KVCacheSimple` layers with
     /// `QuantizedKVCache` from token zero when `kvBits` is configured so caches never change type
-    /// mid-conversation and remain compatible with segmented SSD storage.
+    /// mid-conversation and remain compatible with segmented SSD storage. Qwen4 pairs that cache with
+    /// its indexer keys, which stay 16-bit because they decide which blocks attention reads.
     static func newTargetCache(
         for model: any LanguageModel, parameters: GenerateParameters?, kvBits: Int?
     ) throws -> [any KVCache] {
@@ -462,6 +465,9 @@ extension Engine {
         for index in layers.indices where type(of: layers[index]) == KVCacheSimple.self {
             layers[index] = QuantizedKVCache(groupSize: groupSize, bits: kvBits)
         }
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            quantizeQwen4KeyValueCaches(layers, groupSize: groupSize)
+        #endif
         return layers
     }
 

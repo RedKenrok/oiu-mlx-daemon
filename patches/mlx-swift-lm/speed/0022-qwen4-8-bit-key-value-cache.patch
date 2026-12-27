@@ -1,0 +1,812 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index f2eab4a..6816740 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -1108,23 +1108,24 @@ private final class Qwen4ExpAttention: Module {
+                 heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
+                 dtype: queries.dtype)
+         if useNAXAttention, case .cacheOffset = position, let indexerCache,
+-            let cache = kvCache as? KVCacheSimple, type(of: cache) == KVCacheSimple.self
++            let cache = Qwen4ExpKeyValueCache(kvCache)
+         {
+             guard
+                 let picked = indexer.promptBlocks(
+                     x, projected: projected?[3], cache: indexerCache, rotary: position, mode: .nax)
+             else {
+                 let output = attentionWithCacheUpdate(
+-                    queries: queries, keys: keys, values: values, cache: cache, scale: scale,
++                    queries: queries, keys: keys, values: values, cache: cache.base, scale: scale,
+                     mask: mask)
+                 return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+             }
+             // Each query reads its picked blocks by index from the cache buffers, and the output
+             // comes out with the heads after the tokens, so no transpose follows.
+-            _ = cache.update(keys: keys, values: values)
++            let stored = cache.append(keys: keys, values: values)
+             let output = qwen4ExpBlockAttention(
+-                queries: queries, keys: cache.keys!, values: cache.values!,
+-                blocks: picked.topBlocks, first: picked.offset, scale: scale)
++                queries: queries, keys: stored.keys, values: stored.values,
++                quantization: stored.quantization, blocks: picked.topBlocks,
++                first: picked.offset, scale: scale)
+             return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
+         }
+         // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than both MLX
+@@ -1137,7 +1138,7 @@ private final class Qwen4ExpAttention: Module {
+                 heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
+                 dtype: queries.dtype)
+         if useSimdgroupAttention, case .cacheOffset = position, let indexerCache,
+-            let cache = kvCache as? KVCacheSimple, type(of: cache) == KVCacheSimple.self
++            let cache = Qwen4ExpKeyValueCache(kvCache)
+         {
+             guard
+                 let picked = indexer.promptBlocks(
+@@ -1145,22 +1146,22 @@ private final class Qwen4ExpAttention: Module {
+                     mode: .simdgroup)
+             else {
+                 let output = attentionWithCacheUpdate(
+-                    queries: queries, keys: keys, values: values, cache: cache, scale: scale,
++                    queries: queries, keys: keys, values: values, cache: cache.base, scale: scale,
+                     mask: mask)
+                 return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+             }
+             // Each query reads its picked blocks by index from the cache buffers, and the output
+             // comes out with the heads after the tokens, so no transpose follows.
+-            _ = cache.update(keys: keys, values: values)
++            let stored = cache.append(keys: keys, values: values)
+             let output = qwen4ExpSimdgroupBlockAttention(
+-                queries: queries, keys: cache.keys!, values: cache.values!,
+-                blocks: picked.topBlocks, first: picked.offset, scale: scale)
++                queries: queries, keys: stored.keys, values: stored.values,
++                quantization: stored.quantization, blocks: picked.topBlocks,
++                first: picked.offset, scale: scale)
+             return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
+         }
+         if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
+             let indexerCache,
+-            let cache = kvCache as? KVCacheSimple,
+-            type(of: cache) == KVCacheSimple.self,
++            let cache = Qwen4ExpKeyValueCache(kvCache),
+             indexer.headDim >= 32, indexer.headDim % 32 == 0, indexer.headDim <= 512,
+             futureBlockCount <= 256 * 64,
+             qwen4ExpSupportsBlockSparseAttention(
+@@ -1171,24 +1172,23 @@ private final class Qwen4ExpAttention: Module {
+             if let picked = indexer.promptBlocks(
+                 x, projected: projected?[3], cache: indexerCache, rotary: position)
+             {
+-                _ = cache.update(keys: keys, values: values)
++                let dense = cache.appendDense(keys: keys, values: values)
+                 output = expandedDimensions(
+                     qwen4ExpBlockSparseAttention(
+-                        queries: queries[0], keys: cache.keys![0], values: cache.values![0],
+-                        kvLength: cache.offset, topBlocks: picked.topBlocks, offset: picked.offset,
++                        queries: queries[0], keys: dense.keys[0], values: dense.values[0],
++                        kvLength: cache.base.offset, topBlocks: picked.topBlocks, offset: picked.offset,
+                         compressRatio: indexer.compressRatio, scale: scale),
+                     axis: 0)
+             } else {
+                 output = attentionWithCacheUpdate(
+-                    queries: queries, keys: keys, values: values, cache: cache, scale: scale,
++                    queries: queries, keys: keys, values: values, cache: cache.base, scale: scale,
+                     mask: mask)
+             }
+             return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+         }
+ 
+         if S <= qwen4ExpKernelRows, B == 1, let indexerCache,
+-            let cache = kvCache as? KVCacheSimple,
+-            type(of: cache) == KVCacheSimple.self,
++            let cache = Qwen4ExpKeyValueCache(kvCache),
+             qwen4ExpSupportsQSADecode(
+                 heads: heads, kvHeads: kvHeads, dims: headDim, indexerDims: indexer.headDim,
+                 dtype: queries.dtype)
+@@ -1199,13 +1199,14 @@ private final class Qwen4ExpAttention: Module {
+             {
+                 // A few decoded tokens read only their selected keys, by index, from the cache
+                 // buffers.
+-                _ = cache.update(keys: keys, values: values)
++                let stored = cache.append(keys: keys, values: values)
+                 output = qwen4ExpQSADecodeAttention(
+-                    queries: queries, keys: cache.keys!, values: cache.values!, top: blocks.top,
+-                    first: blocks.first, ratio: indexer.compressRatio, scale: scale)
++                    queries: queries, keys: stored.keys, values: stored.values,
++                    quantization: stored.quantization, top: blocks.top, first: blocks.first,
++                    ratio: indexer.compressRatio, scale: scale)
+             } else {
+                 output = attentionWithCacheUpdate(
+-                    queries: queries, keys: keys, values: values, cache: cache, scale: scale,
++                    queries: queries, keys: keys, values: values, cache: cache.base, scale: scale,
+                     mask: mask)
+             }
+             return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
+@@ -1221,16 +1222,15 @@ private final class Qwen4ExpAttention: Module {
+                 queries: queries, keys: takeAlong(cachedKeys, rows, axis: 2),
+                 values: takeAlong(cachedValues, rows, axis: 2), scale: scale,
+                 mask: .array(expandedDimensions(selection.valid, axis: 1)))
+-        } else if let selection, B == 1, let cache = kvCache as? KVCacheSimple,
+-            type(of: cache) == KVCacheSimple.self,
++        } else if let selection, B == 1, let cache = Qwen4ExpKeyValueCache(kvCache),
+             Qwen4ExpSparseAttention.supports(
+                 heads: heads, kvHeads: kvHeads, dimensions: headDim, dtype: queries.dtype)
+         {
+             // Prefill reads only the selected keys, in one kernel, from the cache buffers.
+-            _ = cache.update(keys: keys, values: values)
++            let dense = cache.appendDense(keys: keys, values: values)
+             output = expandedDimensions(
+                 Qwen4ExpSparseAttention.attention(
+-                    queries: queries[0], keys: cache.keys![0], values: cache.values![0],
++                    queries: queries[0], keys: dense.keys[0], values: dense.values[0],
+                     indices: MLX.where(selection.valid, selection.tokens, Int32(-1))[0],
+                     scale: scale),
+                 axis: 0)
+@@ -2869,6 +2869,26 @@ package final class Qwen4ExpModelInner: Module {
+     }
+ }
+ 
++/// Gives each empty Qwen4 attention layer of `caches` an 8-bit cache for its keys and values, and
++/// returns how many layers changed. The indexer keys stay 16-bit: rounding them could change
++/// which blocks attention reads. Other layers, also those of other models, are left alone.
++@discardableResult
++public func quantizeQwen4KeyValueCaches(_ caches: [any KVCache], groupSize: Int = 64) -> Int {
++    var changed = 0
++    for case let list as CacheList in caches {
++        let leaves = KVCacheTree.leaves(in: [list], includingAuxiliary: true)
++        guard leaves.count == 2, type(of: leaves[0].cache) == KVCacheSimple.self,
++            leaves[0].cache.offset == 0, leaves[1].cache is Qwen4ExpIndexerKeyCache
++        else { continue }
++        list.mapChildren { child in
++            type(of: child) == KVCacheSimple.self
++                ? QuantizedKVCache(groupSize: groupSize, bits: 8) : child
++        }
++        changed += 1
++    }
++    return changed
++}
++
+ // MARK: - Checkpoint
+ 
+ extension Qwen4ExpModelInner {
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+index 9da6564..383a1e6 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
+@@ -1345,6 +1345,7 @@ private final class Qwen4ExpQSAKernels: Sendable {
+ 
+     let scores: MLXFast.MLXFastKernel
+     let partials: MLXFast.MLXFastKernel
++    let quantizedPartials: MLXFast.MLXFastKernel
+     let reduce: MLXFast.MLXFastKernel
+ 
+     private init() {
+@@ -1354,7 +1355,13 @@ private final class Qwen4ExpQSAKernels: Sendable {
+         partials = MLXFast.metalKernel(
+             name: "qwen4_exp_qsa_decode_partials",
+             inputNames: ["q", "k", "v", "top", "params", "scale"],
+-            outputNames: ["pm", "pl", "po"], source: qsaPartialsSource)
++            outputNames: ["pm", "pl", "po"], source: qwen4ExpPlainRowsPrologue + qsaPartialsSource)
++        quantizedPartials = MLXFast.metalKernel(
++            name: "qwen4_exp_qsa_decode_partials_kv8",
++            inputNames: ["q", "k", "v"] + Qwen4ExpKeyValueQuantization.inputNames
++                + ["top", "params", "scale"],
++            outputNames: ["pm", "pl", "po"],
++            source: qwen4ExpQuantizedRowsPrologue + qsaPartialsSource)
+         reduce = MLXFast.metalKernel(
+             name: "qwen4_exp_qsa_decode_reduce", inputNames: ["pm", "pl", "po"],
+             outputNames: ["out"], source: qsaReduceSource)
+@@ -1394,6 +1401,8 @@ private let qsaScoresSource = """
+ private let qsaPartialsSource = """
+         constexpr int G = H / KVH;
+         constexpr int P = D / 32;
++        // All dims of a lane share one scale when P divides the group, so it loads only once.
++        #define GROUP_LANE(j) (GS % P == 0 ? 0 : (j))
+         constexpr int L = (KB + 1) * R;
+         constexpr int C = (L + CH - 1) / CH;
+         uint lane = thread_index_in_simdgroup;
+@@ -1421,16 +1430,25 @@ private let qsaPartialsSource = """
+             int b = i / R < KB ? int(top[i / R]) : own;
+             int t = b * R + i % R;
+             if ((i / R < KB && b >= own) || t >= length) continue;
+-            const device T* kr = k + (long(kvh) * capacity + t) * D + lane * P;
++            const device STORED* kr =
++                (const device STORED*)k + (long(kvh) * capacity + t) * D + lane * P;
++            int kscale = KEY_ROW(kvh, t);
+             float s = 0;
+-            for (int j = 0; j < P; j++) s += qv[j] * static_cast<float>(kr[j]);
++            for (int j = 0; j < P; j++) {
++                s += qv[j] * static_cast<float>(KEY(kr[j], kscale, lane * P + GROUP_LANE(j), float));
++            }
+             s = simd_sum(s);
+             float mn = metal::max(m, s);
+             float corr = metal::exp(m - mn);
+             float p = metal::exp(s - mn);
+             l = l * corr + p;
+-            const device T* vr = v + (long(kvh) * capacity + t) * D + lane * P;
+-            for (int j = 0; j < P; j++) acc[j] = acc[j] * corr + p * static_cast<float>(vr[j]);
++            const device STORED* vr =
++                (const device STORED*)v + (long(kvh) * capacity + t) * D + lane * P;
++            int vscale = VALUE_ROW(kvh, t);
++            for (int j = 0; j < P; j++) {
++                acc[j] = acc[j] * corr
++                    + p * static_cast<float>(VALUE(vr[j], vscale, lane * P + GROUP_LANE(j), float));
++            }
+             m = mn;
+         }
+         if (lane == 0) {
+@@ -1505,9 +1523,11 @@ func qwen4ExpSupportsQSADecode(heads: Int, kvHeads: Int, dims: Int, indexerDims:
+ /// The attention `[1, heads, rows, dims]` of a few queries at positions `first`, `first + 1`,
+ /// ... over the tokens QSA selects for each: the `ratio` tokens of each block in its row of
+ /// `top` `[rows, picks]` it can see, then those of its own block up to its position. Reads the
+-/// keys and values by index from the cache buffers `[1, kvHeads, capacity, dims]`.
++/// keys and values by index from the cache buffers `[1, kvHeads, capacity, dims]`. With a
++/// `quantization` they are packed 8-bit rows, which the kernel converts as it reads them.
+ func qwen4ExpQSADecodeAttention(
+-    queries: MLXArray, keys: MLXArray, values: MLXArray, top: MLXArray, first: Int, ratio: Int,
++    queries: MLXArray, keys: MLXArray, values: MLXArray,
++    quantization: Qwen4ExpKeyValueQuantization? = nil, top: MLXArray, first: Int, ratio: Int,
+     scale: Float
+ ) -> MLXArray {
+     let heads = queries.dim(1)
+@@ -1519,11 +1539,13 @@ func qwen4ExpQSADecodeAttention(
+     let chunks = ((picks + 1) * ratio + chunk - 1) / chunk
+     let template: [(String, any KernelTemplateArg)] = [
+         ("T", queries.dtype), ("H", heads), ("KVH", kvHeads), ("D", dims), ("R", ratio),
+-        ("KB", picks), ("CH", chunk), ("S", rows),
++        ("KB", picks), ("CH", chunk), ("S", rows), ("GS", quantization?.groupSize ?? dims),
+     ]
+     let kernels = Qwen4ExpQSAKernels.shared
+-    let partials = kernels.partials(
+-        [queries, keys, values, top, MLXArray([Int32(first)]), MLXArray([scale])],
++    let kernel = quantization == nil ? kernels.partials : kernels.quantizedPartials
++    let partials = kernel(
++        [queries, keys, values] + (quantization?.inputs ?? [])
++            + [top, MLXArray([Int32(first)]), MLXArray([scale])],
+         template: template,
+         grid: (32 * (heads / kvHeads) * chunks, kvHeads, rows),
+         threadGroup: (32 * (heads / kvHeads), 1, 1),
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKeyValueCache.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKeyValueCache.swift
+new file mode 100644
+index 0000000..0d311a8
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKeyValueCache.swift
+@@ -0,0 +1,112 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++
++/// The scales and biases of 8-bit keys and values, which the attention kernels read next to the
++/// packed bytes. Each array is `[1, kvHeads, capacity, dims / groupSize]`.
++struct Qwen4ExpKeyValueQuantization {
++    let keyScales: MLXArray
++    let keyBiases: MLXArray
++    let valueScales: MLXArray
++    let valueBiases: MLXArray
++    let groupSize: Int
++
++    /// The input names of a kernel that reads 8-bit keys and values, in the order of `inputs`.
++    static let inputNames = ["k_scales", "k_biases", "v_scales", "v_biases"]
++
++    var inputs: [MLXArray] { [keyScales, keyBiases, valueScales, valueBiases] }
++}
++
++/// The buffers of a cache after an append: the keys and values `[1, kvHeads, capacity, dims]`,
++/// or their packed bytes with a `quantization`.
++struct Qwen4ExpKeyValueBuffers {
++    let keys: MLXArray
++    let values: MLXArray
++    let quantization: Qwen4ExpKeyValueQuantization?
++}
++
++/// The key and value cache of a Qwen4 attention layer, as the sparse attention kernels read it:
++/// a plain 16-bit cache, or an 8-bit affine cache.
++struct Qwen4ExpKeyValueCache {
++    let base: KVCache
++
++    /// Nil for any other kind of cache, which only MLX's own attention can read.
++    init?(_ cache: KVCache?) {
++        guard let cache else { return nil }
++        let isPlain = type(of: cache) == KVCacheSimple.self
++        let isEightBit = (cache as? QuantizedKVCache).map { $0.bits == 8 && $0.mode == .affine }
++        guard isPlain || isEightBit == true else { return nil }
++        base = cache
++    }
++
++    /// Appends the keys and values, and returns the whole buffers. A kernel then reads single
++    /// rows by index, without a copy of the written part.
++    func append(keys: MLXArray, values: MLXArray) -> Qwen4ExpKeyValueBuffers {
++        if let quantized = base as? QuantizedKVCache {
++            _ = quantized.updateQuantized(keys: keys, values: values)
++            let arrays = quantized.innerState()
++            precondition(arrays.count == 6, "an affine cache keeps scales and biases")
++            return Qwen4ExpKeyValueBuffers(
++                keys: arrays[0], values: arrays[3],
++                quantization: Qwen4ExpKeyValueQuantization(
++                    keyScales: arrays[1], keyBiases: arrays[2], valueScales: arrays[4],
++                    valueBiases: arrays[5], groupSize: quantized.groupSize))
++        }
++        _ = base.update(keys: keys, values: values)
++        let arrays = base.innerState()
++        return Qwen4ExpKeyValueBuffers(keys: arrays[0], values: arrays[1], quantization: nil)
++    }
++
++    /// Appends the keys and values, and returns them in 16 bits for a kernel that cannot read
++    /// 8-bit rows. This converts the whole layer.
++    func appendDense(keys: MLXArray, values: MLXArray) -> (keys: MLXArray, values: MLXArray) {
++        guard let quantized = base as? QuantizedKVCache else {
++            let buffers = append(keys: keys, values: values)
++            return (buffers.keys, buffers.values)
++        }
++        let (storedKeys, storedValues) = quantized.updateQuantized(keys: keys, values: values)
++        return (
++            qwen4ExpDequantize(storedKeys, groupSize: quantized.groupSize, dtype: keys.dtype),
++            qwen4ExpDequantize(storedValues, groupSize: quantized.groupSize, dtype: values.dtype)
++        )
++    }
++}
++
++/// The 8-bit rows in `dtype`, rounded once from float32, as the kernels read them.
++func qwen4ExpDequantize(
++    _ rows: (MLXArray, MLXArray, MLXArray?), groupSize: Int, dtype: DType
++) -> MLXArray {
++    dequantized(
++        rows.0, scales: rows.1.asType(.float32), biases: rows.2?.asType(.float32),
++        groupSize: groupSize, bits: 8, mode: .affine
++    ).asType(dtype)
++}
++
++/// The Metal definitions that let one attention source read 16-bit or 8-bit rows: `STORED` is
++/// the type of one stored dimension, `STORED_PER_ITEM` the dimensions per item of the input
++/// array, and `KEY` and `VALUE` turn stored dimensions into numbers of type `F`. `row` is the index
++/// of the scales of one token, and `dim` the first dimension that is read.
++let qwen4ExpPlainRowsPrologue = """
++        #define STORED T
++        constexpr int STORED_PER_ITEM = 1;
++        #define KEY_ROW(kvh, t) 0
++        #define VALUE_ROW(kvh, t) 0
++        #define KEY(stored, row, dim, F) (stored)
++        #define VALUE(stored, row, dim, F) (stored)
++
++    """
++
++let qwen4ExpQuantizedRowsPrologue = """
++        #define STORED uchar
++        constexpr int STORED_PER_ITEM = 4;
++        #define KEY_ROW(kvh, t) ((kvh) * k_scales_strides[1] + (t) * k_scales_strides[2])
++        #define VALUE_ROW(kvh, t) ((kvh) * v_scales_strides[1] + (t) * v_scales_strides[2])
++        #define KEY(stored, row, dim, F) \
++            (F(stored) * float(k_scales[(row) + (dim) / GS]) \
++                + float(k_biases[(row) + (dim) / GS]))
++        #define VALUE(stored, row, dim, F) \
++            (F(stored) * float(v_scales[(row) + (dim) / GS]) \
++                + float(v_biases[(row) + (dim) / GS]))
++
++    """
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
+index cb0d96f..2273b57 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
+@@ -15,6 +15,7 @@ private final class NAXPromptAttentionKernels: Sendable {
+     static let shared = NAXPromptAttentionKernels()
+ 
+     let blockAttention: MLXFast.MLXFastKernel
++    let quantizedBlockAttention: MLXFast.MLXFastKernel
+     let blockTopK: MLXFast.MLXFastKernel
+     let blockScores: MLXFast.MLXFastKernel
+ 
+@@ -29,8 +30,14 @@ private final class NAXPromptAttentionKernels: Sendable {
+         blockAttention = MLXFast.metalKernel(
+             name: "qwen4_exp_nax_block_attention",
+             inputNames: ["q", "k", "v", "sel", "params", "scale"], outputNames: ["out"],
+-            source: blockAttentionSource, header: blockAttentionHeader,
+-            ensureRowContiguous: false)
++            source: "typedef bfloat T;\n" + qwen4ExpPlainRowsPrologue + blockAttentionSource,
++            header: blockAttentionHeader, ensureRowContiguous: false)
++        quantizedBlockAttention = MLXFast.metalKernel(
++            name: "qwen4_exp_nax_block_attention_kv8",
++            inputNames: ["q", "k", "v"] + Qwen4ExpKeyValueQuantization.inputNames
++                + ["sel", "params", "scale"],
++            outputNames: ["out"], source: qwen4ExpQuantizedRowsPrologue + blockAttentionSource,
++            header: blockAttentionHeader, ensureRowContiguous: false)
+     }
+ }
+ 
+@@ -92,10 +99,14 @@ private let blockAttentionSource = #"""
+     // feeds both fragments. Q and K share the permutation (only the Q K^T
+     // summation order changes); O undoes V's at the store.
+     const int64_t sqh = q_strides[1], sql = q_strides[2];
+-    const uint skl = uint(k_strides[2]), svl = uint(v_strides[2]);
++    const uint skl = uint(k_strides[2]) * STORED_PER_ITEM;
++    const uint svl = uint(v_strides[2]) * STORED_PER_ITEM;
+     const short fcol = 2 * fn;
+-    const device bfloat* kb = (const device bfloat*)k + kvh * k_strides[1] + dh * 128 + fcol;
+-    const device bfloat* vb = (const device bfloat*)v + kvh * v_strides[1] + dh * 128 + fcol;
++    typedef vec<float, 8> Float8;
++    const device STORED* kb =
++        (const device STORED*)k + kvh * k_strides[1] * STORED_PER_ITEM + dh * 128 + fcol;
++    const device STORED* vb =
++        (const device STORED*)v + kvh * v_strides[1] * STORED_PER_ITEM + dh * 128 + fcol;
+     const device bfloat* qp0 = (const device bfloat*)q + h0 * sqh + tq * sql + dh * 128 + fcol;
+     const device bfloat* qp1 = (const device bfloat*)q + h1 * sqh + tq * sql + dh * 128 + fcol;
+     const device int* blk = sel + size_t(tq) * TOPK;
+@@ -156,6 +167,13 @@ private let blockAttentionSource = #"""
+       UNROLL for (short r = 0; r < 4; ++r) {
+         krow[r] = uint(min(nrow_b[r] * 4 + (fm & 3), kL - 1));
+       }
++      // Where the scales of each row start, for 8-bit keys and values.
++      int kscale[4];
++      int vscale[4];
++      UNROLL for (short r = 0; r < 4; ++r) {
++        kscale[r] = KEY_ROW(kvh, krow[r]);
++        vscale[r] = VALUE_ROW(kvh, krow[r]);
++      }
+       int nvis[2];
+       UNROLL for (short f = 0; f < 2; ++f) {
+         nvis[f] = ncol_n[f];
+@@ -172,10 +190,18 @@ private let blockAttentionSource = #"""
+       UNROLL for (short jj = 0; jj < TDH / 2; ++jj) {
+         const vec<bfloat, 8> qa = *(const device vec<bfloat, 8>*)(qp0 + 32 * jj);
+         const vec<bfloat, 8> qb = r1_ok ? *(const device vec<bfloat, 8>*)(qp1 + 32 * jj) : vec<bfloat, 8>(0);
+-        const vec<bfloat, 8> a0 = *(const device vec<bfloat, 8>*)(kb + (krow[0] * skl + 32 * jj));
+-        const vec<bfloat, 8> a1 = *(const device vec<bfloat, 8>*)(kb + (krow[1] * skl + 32 * jj));
+-        const vec<bfloat, 8> a2 = *(const device vec<bfloat, 8>*)(kb + (krow[2] * skl + 32 * jj));
+-        const vec<bfloat, 8> a3 = *(const device vec<bfloat, 8>*)(kb + (krow[3] * skl + 32 * jj));
++        const vec<bfloat, 8> a0 = vec<bfloat, 8>(KEY(
++            *(const device vec<STORED, 8>*)(kb + (krow[0] * skl + 32 * jj)), kscale[0],
++            dh * 128 + fcol + 32 * jj, Float8));
++        const vec<bfloat, 8> a1 = vec<bfloat, 8>(KEY(
++            *(const device vec<STORED, 8>*)(kb + (krow[1] * skl + 32 * jj)), kscale[1],
++            dh * 128 + fcol + 32 * jj, Float8));
++        const vec<bfloat, 8> a2 = vec<bfloat, 8>(KEY(
++            *(const device vec<STORED, 8>*)(kb + (krow[2] * skl + 32 * jj)), kscale[2],
++            dh * 128 + fcol + 32 * jj, Float8));
++        const vec<bfloat, 8> a3 = vec<bfloat, 8>(KEY(
++            *(const device vec<STORED, 8>*)(kb + (krow[3] * skl + 32 * jj)), kscale[3],
++            dh * 128 + fcol + 32 * jj, Float8));
+         UNROLL for (short j = 0; j < 4; ++j) {
+           qa_ct[j] = qa[j];
+           qa_ct[4 + j] = qb[j];
+@@ -275,8 +301,12 @@ private let blockAttentionSource = #"""
+           }
+         }
+         UNROLL for (short id = 0; id < TDH; id += 2) {
+-          const vec<bfloat, 8> ra = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f] * svl + 16 * id));
+-          const vec<bfloat, 8> rb = *(const device vec<bfloat, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id));
++          const vec<bfloat, 8> ra = vec<bfloat, 8>(VALUE(
++              *(const device vec<STORED, 8>*)(vb + (krow[2 * f] * svl + 16 * id)), vscale[2 * f],
++              dh * 128 + fcol + 16 * id, Float8));
++          const vec<bfloat, 8> rb = vec<bfloat, 8>(VALUE(
++              *(const device vec<STORED, 8>*)(vb + (krow[2 * f + 1] * svl + 16 * id)),
++              vscale[2 * f + 1], dh * 128 + fcol + 16 * id, Float8));
+           UNROLL for (short j = 0; j < 4; ++j) {
+             vb_ct[j] = ra[j];
+             vb_ct[4 + j] = rb[j];
+@@ -353,21 +383,26 @@ func qwen4ExpSupportsBlockAttention(
+ /// `first`, `first + 1`, ... over the 4-token blocks in their rows of `blocks` `[rows, picks]`,
+ /// sorted ascending, then their own block up to their position. The keys and values are the
+ /// cache buffers `[1, kvHeads, capacity, dims]`, whose first `first + rows` rows are written.
++/// With a `quantization` they are packed 8-bit rows, which the kernel converts as it reads them.
+ func qwen4ExpBlockAttention(
+-    queries: MLXArray, keys: MLXArray, values: MLXArray, blocks: MLXArray, first: Int,
++    queries: MLXArray, keys: MLXArray, values: MLXArray,
++    quantization: Qwen4ExpKeyValueQuantization? = nil, blocks: MLXArray, first: Int,
+     scale: Float
+ ) -> MLXArray {
+     let heads = queries.dim(1)
+     let rows = queries.dim(2)
+     let kvHeads = keys.dim(1)
+-    return NAXPromptAttentionKernels.shared.blockAttention(
+-        [
+-            queries, keys, values, blocks.asType(.int32),
+-            MLXArray([Int32(first), Int32(first + rows)]), MLXArray([scale]),
++    let dims = queries.dim(-1)
++    let kernels = NAXPromptAttentionKernels.shared
++    let kernel = quantization == nil ? kernels.blockAttention : kernels.quantizedBlockAttention
++    return kernel(
++        [queries, keys, values] + (quantization?.inputs ?? []) + [
++            blocks.asType(.int32), MLXArray([Int32(first), Int32(first + rows)]),
++            MLXArray([scale]),
+         ],
+         template: [
+             ("GQA", heads / kvHeads), ("KVH", kvHeads), ("TOPK", blocks.dim(-1)),
+-            ("PT", DType.float16), ("PV_TERMS", 2),
++            ("PT", DType.float16), ("PV_TERMS", 2), ("GS", quantization?.groupSize ?? dims),
+         ],
+         grid: (64 * rows, kvHeads, 1),
+         threadGroup: (64, 1, 1),
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift
+index 5443a6e..4761622 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift
+@@ -18,6 +18,7 @@ private final class SimdgroupPromptAttentionKernels: Sendable {
+     static let shared = SimdgroupPromptAttentionKernels()
+ 
+     let blockAttentionSimdgroup: MLXFast.MLXFastKernel
++    let quantizedBlockAttentionSimdgroup: MLXFast.MLXFastKernel
+     let blockTopKRadix4: MLXFast.MLXFastKernel
+     let blockScoresSimdgroup: MLXFast.MLXFastKernel
+     let attentionPrep: MLXFast.MLXFastKernel
+@@ -35,8 +36,15 @@ private final class SimdgroupPromptAttentionKernels: Sendable {
+         blockAttentionSimdgroup = MLXFast.metalKernel(
+             name: "qwen4_exp_sg_block_attention",
+             inputNames: ["q", "k", "v", "sel", "params", "scale"], outputNames: ["out"],
+-            source: blockAttentionSimdgroupSource, header: simdgroupAttentionHeader,
+-            ensureRowContiguous: false)
++            source: qwen4ExpPlainRowsPrologue + blockAttentionSimdgroupSource,
++            header: simdgroupAttentionHeader, ensureRowContiguous: false)
++        quantizedBlockAttentionSimdgroup = MLXFast.metalKernel(
++            name: "qwen4_exp_sg_block_attention_kv8",
++            inputNames: ["q", "k", "v"] + Qwen4ExpKeyValueQuantization.inputNames
++                + ["sel", "params", "scale"],
++            outputNames: ["out"],
++            source: qwen4ExpQuantizedRowsPrologue + blockAttentionSimdgroupSource,
++            header: simdgroupAttentionHeader, ensureRowContiguous: false)
+         attentionPrep = MLXFast.metalKernel(
+             name: "qwen4_exp_attention_prep",
+             inputNames: ["q_proj", "k_proj", "q_weight", "k_weight", "eps_in", "offset", "base"],
+@@ -88,9 +96,9 @@ private let blockAttentionSimdgroupSource = #"""
+     const int total_keys = nsel * 4 + ntail;
+ 
+     const int64_t sqh = q_strides[1], sql = q_strides[2];
+-    const int64_t skl = k_strides[2], svl = v_strides[2];
+-    const device T* kh = (const device T*)k + kvh * k_strides[1];
+-    const device T* vh = (const device T*)v + kvh * v_strides[1];
++    const int64_t skl = k_strides[2] * STORED_PER_ITEM, svl = v_strides[2] * STORED_PER_ITEM;
++    const device STORED* kh = (const device STORED*)k + kvh * k_strides[1] * STORED_PER_ITEM;
++    const device STORED* vh = (const device STORED*)v + kvh * v_strides[1] * STORED_PER_ITEM;
+     const device int* blk = sel + size_t(tq) * TOPK;
+ 
+     const device T* qrow[TM];
+@@ -140,11 +148,14 @@ private let blockAttentionSimdgroupSource = #"""
+       }
+ 
+       if (kb + k0 < total_keys) {
+-        const device T* kr[8];
++        const device STORED* kr[8];
++        // Where the scales of each row start, for 8-bit keys.
++        int kscale[8];
+         UNROLL for (short n = 0; n < 8; ++n) {
+           const int col = (n >> 1) * 8 + fn + (n & 1);
+           const int r = tile_rows[k0 + col];
+           kr[n] = kh + int64_t(r >= 0 ? r : 0) * skl + fm;
++          kscale[n] = KEY_ROW(kvh, r >= 0 ? r : 0);
+         }
+         _Pragma("clang loop unroll_count(2)")
+         for (int c = 0; c < D; c += 8) {
+@@ -157,7 +168,9 @@ private let blockAttentionSimdgroupSource = #"""
+           UNROLL for (short n = 0; n < 4; ++n) {
+             simdgroup_matrix<float, 8, 8> mb;
+             reinterpret_cast<thread vec<float, 2>&>(mb.thread_elements()) =
+-                vec<float, 2>(float(kr[2 * n][c]), float(kr[2 * n + 1][c]));
++                vec<float, 2>(
++                    float(KEY(kr[2 * n][c], kscale[2 * n], fm + c, float)),
++                    float(KEY(kr[2 * n + 1][c], kscale[2 * n + 1], fm + c, float)));
+             UNROLL for (short i = 0; i < TM; ++i) {
+               simdgroup_multiply_accumulate(s_mat[i][n], ma[i], mb, s_mat[i][n]);
+             }
+@@ -240,12 +253,13 @@ private let blockAttentionSimdgroupSource = #"""
+               vec<float, 2>(pr[0], pr[1]);
+         }
+         const int r = tile_rows[t * 8 + fm];
+-        const device T* vr = vh + int64_t(r >= 0 ? r : 0) * svl + int(g) * LATW + fn;
++        const device STORED* vr = vh + int64_t(r >= 0 ? r : 0) * svl + int(g) * LATW + fn;
++        const int vscale = VALUE_ROW(kvh, r >= 0 ? r : 0);
+         UNROLL for (short n = 0; n < 4; ++n) {
+-          const vec<T, 2> vv = *(const device vec<T, 2>*)(vr + n * 8);
++          const float2 vv = float2(VALUE(
++              *(const device vec<STORED, 2>*)(vr + n * 8), vscale, int(g) * LATW + fn + n * 8, float2));
+           simdgroup_matrix<float, 8, 8> vb;
+-          reinterpret_cast<thread vec<float, 2>&>(vb.thread_elements()) =
+-              vec<float, 2>(float(vv[0]), float(vv[1]));
++          reinterpret_cast<thread vec<float, 2>&>(vb.thread_elements()) = vv;
+           UNROLL for (short i = 0; i < TM; ++i) {
+             simdgroup_multiply_accumulate(o_mat[i][n], p_mat[i], vb, o_mat[i][n]);
+           }
+@@ -281,22 +295,29 @@ func qwen4ExpSupportsSimdgroupBlockAttention(
+ 
+ /// The attention `[1, rows, heads, dims]` of the queries `[1, heads, rows, dims]` at positions
+ /// `first`, `first + 1`, ... over the 4-token blocks in their rows of `blocks` `[rows, picks]`,
+-/// sorted ascending, then their own block up to their position.
++/// sorted ascending, then their own block up to their position. With a `quantization` the keys
++/// and values are packed 8-bit rows, which the kernel converts as it reads them.
+ func qwen4ExpSimdgroupBlockAttention(
+-    queries: MLXArray, keys: MLXArray, values: MLXArray, blocks: MLXArray, first: Int,
++    queries: MLXArray, keys: MLXArray, values: MLXArray,
++    quantization: Qwen4ExpKeyValueQuantization? = nil, blocks: MLXArray, first: Int,
+     scale: Float
+ ) -> MLXArray {
+     let heads = queries.dim(1)
+     let rows = queries.dim(2)
+     let kvHeads = keys.dim(1)
+-    return SimdgroupPromptAttentionKernels.shared.blockAttentionSimdgroup(
+-        [
+-            queries, keys, values, blocks.asType(.int32),
+-            MLXArray([Int32(first), Int32(first + rows)]), MLXArray([scale]),
++    let dims = queries.dim(-1)
++    let kernels = SimdgroupPromptAttentionKernels.shared
++    let kernel =
++        quantization == nil
++        ? kernels.blockAttentionSimdgroup : kernels.quantizedBlockAttentionSimdgroup
++    return kernel(
++        [queries, keys, values] + (quantization?.inputs ?? []) + [
++            blocks.asType(.int32), MLXArray([Int32(first), Int32(first + rows)]),
++            MLXArray([scale]),
+         ],
+         template: [
+             ("T", queries.dtype), ("GQA", heads / kvHeads), ("KVH", kvHeads),
+-            ("TOPK", blocks.dim(-1)),
++            ("TOPK", blocks.dim(-1)), ("GS", quantization?.groupSize ?? dims),
+         ],
+         grid: (256 * rows, kvHeads, 1),
+         threadGroup: (256, 1, 1),
+diff --git a/Tests/MLXLMTests/Qwen4ExpKeyValueCacheTests.swift b/Tests/MLXLMTests/Qwen4ExpKeyValueCacheTests.swift
+new file mode 100644
+index 0000000..ba3b05b
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ExpKeyValueCacheTests.swift
+@@ -0,0 +1,166 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++
++/// Checks that Qwen4's attention reads an 8-bit cache in its kernels as it reads the same numbers
++/// from a 16-bit cache.
++@Suite(.serialized) struct Qwen4ExpKeyValueCacheTests {
++
++    /// An 8-bit cache that holds more rows than one growth step, and the same rows in 16 bits.
++    /// Every group of 32 dims and every row has its own range, so a kernel that reads the scale
++    /// of another group or row gives a clearly different answer.
++    private func caches(rows: Int, groupSize: Int) -> (
++        stored: Qwen4ExpKeyValueBuffers, dense: (keys: MLXArray, values: MLXArray)
++    ) {
++        let dims = 256
++        let groups = repeated(
++            MLXArray([0.2, 1.4, 0.5, 0.9, 1.1, 0.3, 0.7, 1.8] as [Float]), count: 32)
++        let rowRanges = (MLXArray(0 ..< rows) % 5 + 1).asType(.float32).reshaped(rows, 1) / 5
++        func numbers() -> MLXArray {
++            ((MLXRandom.normal([1, 2, rows, dims]) * 0.4 + 0.1) * groups * rowRanges)
++                .asType(.bfloat16)
++        }
++        let quantized = QuantizedKVCache(groupSize: groupSize, bits: 8)
++        let cache = Qwen4ExpKeyValueCache(quantized)!
++        let (keys, values) = (numbers(), numbers())
++        _ = cache.append(keys: keys[0..., 0..., ..<200], values: values[0..., 0..., ..<200])
++        let stored = cache.append(
++            keys: keys[0..., 0..., 200...], values: values[0..., 0..., 200...])
++        let state = quantized.getQuantizedState()!
++        let dense = (
++            keys: qwen4ExpDequantize(state.0, groupSize: groupSize, dtype: .bfloat16),
++            values: qwen4ExpDequantize(state.1, groupSize: groupSize, dtype: .bfloat16)
++        )
++        eval(stored.keys, stored.values, dense.keys, dense.values)
++        return (stored, dense)
++    }
++
++    /// Sorted blocks for each query, all of which it can see.
++    private func blocks(rows: Int, picks: Int, first: Int) -> MLXArray {
++        let visible = first / 4
++        return MLXArray(
++            (0 ..< rows).flatMap { row in
++                (0 ..< picks).map { Int32(($0 * visible) / picks + row % 2) }
++            }
++        ).reshaped(rows, picks)
++    }
++
++    /// The prompt kernels give the same attention for 8-bit rows as for the converted rows.
++    @Test(arguments: [64, 32]) func promptKernelsReadEightBitRows(groupSize: Int) {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        MLXRandom.seed(131)
++        let (rows, first, picks) = (15, 285, 24)
++        let (stored, dense) = caches(rows: first + rows, groupSize: groupSize)
++        let queries = MLXRandom.normal([1, 16, rows, 256]).asType(.bfloat16)
++        let blocks = blocks(rows: rows, picks: picks, first: first)
++        let scale: Float = 1 / 16
++
++        let simdgroup = qwen4ExpSimdgroupBlockAttention(
++            queries: queries, keys: stored.keys, values: stored.values,
++            quantization: stored.quantization, blocks: blocks, first: first, scale: scale)
++        let simdgroupReference = qwen4ExpSimdgroupBlockAttention(
++            queries: queries, keys: dense.keys, values: dense.values, blocks: blocks,
++            first: first, scale: scale)
++        #expect(
++            allClose(simdgroup, simdgroupReference, rtol: 1e-2, atol: 5e-3).item(Bool.self))
++
++        guard qwen4ExpTensorUnits else { return }
++        let nax = qwen4ExpBlockAttention(
++            queries: queries, keys: stored.keys, values: stored.values,
++            quantization: stored.quantization, blocks: blocks, first: first, scale: scale)
++        let naxReference = qwen4ExpBlockAttention(
++            queries: queries, keys: dense.keys, values: dense.values, blocks: blocks,
++            first: first, scale: scale)
++        #expect(allClose(nax, naxReference, rtol: 1e-2, atol: 5e-3).item(Bool.self))
++    }
++
++    /// The decode kernel gives the same attention for 8-bit rows as for the converted rows.
++    @Test(arguments: [64, 32]) func decodeKernelReadsEightBitRows(groupSize: Int) {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        MLXRandom.seed(137)
++        for rows in [1, 3] {
++            let first = 290
++            let (stored, dense) = caches(rows: first + rows, groupSize: groupSize)
++            let queries = MLXRandom.normal([1, 16, rows, 256]).asType(.bfloat16)
++            let top = blocks(rows: rows, picks: 24, first: first).asType(.uint32)
++            let actual = qwen4ExpQSADecodeAttention(
++                queries: queries, keys: stored.keys, values: stored.values,
++                quantization: stored.quantization, top: top, first: first, ratio: 4,
++                scale: 1 / 16)
++            let reference = qwen4ExpQSADecodeAttention(
++                queries: queries, keys: dense.keys, values: dense.values, top: top, first: first,
++                ratio: 4, scale: 1 / 16)
++            #expect(allClose(actual, reference, rtol: 1e-2, atol: 5e-3).item(Bool.self))
++        }
++    }
++
++    /// A model with Qwen4's head sizes predicts nearly the same with an 8-bit cache, through a
++    /// prompt, single tokens and a two-token step, with and without the prompt kernels.
++    @Test func modelRunsWithEightBitCache() throws {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++        var root =
++            try JSONSerialization.jsonObject(with: Data(Qwen4ExpReferenceValues.configuration.utf8))
++            as! [String: Any]
++        var text = root["text_config"] as! [String: Any]
++        let sizes: [String: Any] = [
++            "num_hidden_layers": 2, "full_attention_interval": 2, "ple_layer_ids": [Int](),
++            "hidden_size": 256, "num_attention_heads": 16, "num_key_value_heads": 2,
++            "head_dim": 256, "indexer_n_heads": 4, "indexer_head_dim": 128, "indexer_budget": 16,
++            "indexer_compress_ratio": 4,
++        ]
++        text.merge(sizes) { $1 }
++        root["text_config"] = text
++        let config = try JSONDecoder.json5().decode(
++            Qwen4ExpConfiguration.self, from: JSONSerialization.data(withJSONObject: root))
++        MLXRandom.seed(139)
++        let model = Qwen4ExpModel(config)
++        var weights = [String: MLXArray]()
++        for (name, parameter) in model.parameters().flattened().sorted(by: { $0.0 < $1.0 }) {
++            let isNorm = parameter.ndim == 1 && name.hasSuffix(".weight")
++            weights[name] = (MLXRandom.normal(parameter.shape) * 0.06 + (isNorm ? 1 : 0))
++                .asType(.bfloat16)
++        }
++        try model.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
++        eval(model)
++
++        let vocabulary = Int32(config.text.vocabularySize)
++        let tokens = ((MLXArray(Int32(0) ..< Int32(340)) * 37 + 11) % vocabulary).reshaped(1, -1)
++        func run(eightBit: Bool, kernels: Qwen4PromptKernels) throws -> MLXArray {
++            try Qwen4PromptKernels.withEnabled(kernels) {
++                let cache = try model.newCache(parameters: nil)
++                if eightBit {
++                    #expect(quantizeQwen4KeyValueCaches(cache) == 1)
++                    // A second call finds nothing left to change.
++                    #expect(quantizeQwen4KeyValueCaches(cache) == 0)
++                }
++                var outputs = [MLXArray]()
++                for range in [0 ..< 100, 100 ..< 300, 300 ..< 301, 301 ..< 302, 302 ..< 304] {
++                    outputs.append(model(tokens[0..., range], cache: cache)[0])
++                    eval(outputs)
++                }
++                let lists = cache.compactMap { $0 as? CacheList }
++                let attention = try #require(lists.first)[0]
++                #expect((attention is QuantizedKVCache) == eightBit)
++                #expect(attention.offset == 304)
++                return concatenated(outputs, axis: 0).asType(.float32)
++            }
++        }
++        for kernels in [Qwen4PromptKernels.attention, []] {
++            let reference = try run(eightBit: false, kernels: kernels)
++            let actual = try run(eightBit: true, kernels: kernels)
++            let difference = abs(actual - reference)
++            let spread = reference.max().item(Float.self) - reference.min().item(Float.self)
++            print(
++                "kv8 model: mean \(difference.mean().item(Float.self)), "
++                    + "max \(difference.max().item(Float.self)), spread \(spread)")
++            #expect(difference.max().item(Float.self) > 0)
++            #expect(difference.mean().item(Float.self) < 0.01 * spread)
++        }
++    }
++}

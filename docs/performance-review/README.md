@@ -67,9 +67,10 @@ The other reports matter mainly for one model, one setting or one kind of reques
 **Covered by a plan or feature request:**
 
 - Rounding the dense projections and the shared expert to 8-bit, and a fused `gate + up + SiLU` kernel for Qwen3.8 ([INT8 plan](../plans/int8-prefill-more.md)).
-- The size of the Qwen4 cache ([8-bit cache plan](../plans/kv-quantization-qwen4.md)).
 - Loading the tokenizer and the model at the same time, or keeping the tokenizer after an unload ([feature request](../feature_request.md#loading-the-tokenizer-and-the-model-at-the-same-time)).
 - Decode kernels for several tokens on Inkling 2 ([feature request](../feature_request.md#decode-kernels-for-several-tokens-on-inkling-2)).
+
+**Already possible:** a smaller Qwen4 cache, with `kv_bits = 8` ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)).
 
 **Measured earlier and rejected** ([slower alternatives](../technical/performance.md#slower-alternatives)): more drafts on Qwen4, larger command buffers, and loading weights past the file cache.
 
