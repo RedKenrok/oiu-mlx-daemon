@@ -133,9 +133,19 @@ The path helps large products and slows down small ones. This is the median time
 | Qwen3.8-27B `down_proj` (17,408 to 5,120) | 41.4 ms | 19.9 to 20.1 ms | -51 to -52% |
 | Qwen3.8-27B `gate_proj`, `up_proj` (5,120 to 17,408) | 19.4 to 21.1 ms | 14.5 to 15.2 ms | -25 to -28% |
 
-On the two measured Qwen4 layers, the products that get slower take back 0.90 of 1.66 ms and 1.14 of 1.24 ms. On Qwen3.8-27B nearly every product gains, and the dense products of a layer take 37 to 41% less time together. A whole prompt of Qwen3.8-27B is not measured with this path.
+On the two measured Qwen4 layers, the products that get slower take back 0.90 of 1.66 ms and 1.14 of 1.24 ms. On Qwen3.8-27B nearly every product gains, and the dense products of a layer take 37 to 41% less time together.
 
-Teacher forcing over 4,000 prompt and 128 answer tokens, against 16-bit prefill. No top token with a clear lead changed. Two or three near ties flipped per build, with a lead of at most 0.5, and another prompt chunk size alone flips five:
+Whole prompts of Qwen3.8-27B-OptiQ-4bit gain much more than those of Qwen4. The same build with the path off and on, on the same Mac (27 December 2026). Each cell is one prompt:
+
+| Build | 4,015 tokens | 4,165 tokens | 21,098 tokens | 21,424 tokens |
+|---|---|---|---|---|
+| 16-bit prefill | 16.60 s | 15.29 s | 86.43 s | 87.54 s |
+| 8-bit dense products | 10.95 s | 10.92 s | 63.56 s | 63.38 s |
+| Change | -34% | -29% | -26% | -28% |
+
+The drift of Qwen3.8-27B with this path is not measured.
+
+Teacher forcing of Qwen4 over 4,000 prompt and 128 answer tokens, against 16-bit prefill. No top token with a clear lead changed. Two or three near ties flipped per build, with a lead of at most 0.5, and another prompt chunk size alone flips five:
 
 | Build | Mean difference of the answer tokens (limit 0.064) | Largest difference of the answer tokens (limit 1.12) | Largest difference of any top token (limit 2.50) |
 |---|---|---|---|
