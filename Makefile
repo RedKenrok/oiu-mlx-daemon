@@ -28,6 +28,9 @@ OIU_BINARY ?= $(DERIVED_DATA)/Build/Products/Release/oiu
 # any tree changes.
 PATCHED := vendor/mlx-swift-lm patches/mlx-swift-lm vendor/mlx-swift patches/mlx-swift vendor/mlx-swift/Source/Cmlx/mlx patches/mlx
 
+# The list of source files per model family, and the trees whose code decides what a saved prompt cache holds.
+MODEL_CODE := patches/mlx-swift-lm/model-files vendor/mlx-swift-lm vendor/mlx-swift vendor/mlx-swift/Source/Cmlx/mlx
+
 # Expands inside recipes (after `vendor` writes `.oiu-patches`) to embed the pinned vendor commits
 # and patch series checksums into CLaunch's build metadata.
 BUILD_METADATA_DEFS = \
@@ -37,7 +40,8 @@ BUILD_METADATA_DEFS = \
 	OIU_LM_PATCHES=$$(sed -n 's/^patches=//p' vendor/mlx-swift-lm/.oiu-patches 2>/dev/null || echo unknown) \
 	OIU_MLX_SWIFT_COMMIT=$$(git -C vendor/mlx-swift rev-parse HEAD 2>/dev/null || echo unknown) \
 	OIU_MLX_COMMIT=$$(sed -n 's/^commit=//p' vendor/mlx-swift/Source/Cmlx/mlx/.oiu-patches 2>/dev/null || echo unknown) \
-	OIU_MLX_PATCHES=$$(sed -n 's/^patches=//p' vendor/mlx-swift/Source/Cmlx/mlx/.oiu-patches 2>/dev/null || echo unknown)
+	OIU_MLX_PATCHES=$$(sed -n 's/^patches=//p' vendor/mlx-swift/Source/Cmlx/mlx/.oiu-patches 2>/dev/null || echo unknown) \
+	OIU_MODEL_CODE=$$(sh scripts/model-code-keys.sh $(MODEL_CODE) || echo unknown)
 
 vendor:
 	@if [ -e .git ] && [ ! -e vendor/mlx-swift-lm/Package.swift ]; then git submodule update --init vendor/mlx-swift-lm; fi
@@ -85,9 +89,11 @@ test-engine: vendor metal-toolchain
 fuzz:
 	sh scripts/fuzz.sh
 
-# Checks the shell scripts that guard local work, on throwaway git fixtures.
-test-scripts:
+# Checks the shell scripts that guard local work and saved caches, on throwaway git fixtures, and that the list of source files per model family is right.
+test-scripts: vendor
 	sh scripts/test-apply-vendor-patches.sh
+	sh scripts/test-model-code-keys.sh
+	sh scripts/model-code-keys.sh --check $(MODEL_CODE)
 
 # Runs the tests of the patched mlx-swift-lm submodule that guard oiu's patches, and fails when a
 # selected test did not run. The tests link the patched vendor/mlx-swift, the MLX that oiu ships.

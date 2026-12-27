@@ -92,17 +92,21 @@ public enum CacheDirectorySupport {
     public static func checkpointFingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
         chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Int8PrefillPath? = nil,
-        lmPatches: String = BuildInfo.mlxSwiftLMPatches,
-        mlxPatches: String = BuildInfo.mlxPatches
+        modelCode: [String: String]? = nil
     ) throws -> String {
         var hasher = SHA256()
         // A cache built from 8-bit activations holds other numbers than one built from 16-bit ones,
         // so the two never share a cache. Without the setting the text stays as before, so existing
         // caches stay valid.
+        let modelCode = modelCode ?? BuildInfo.modelCode
+        // A separate draft head can belong to another family, whose code then counts as well.
+        let code = ([modelDirectory] + (drafterDirectory.map { [$0] } ?? []))
+            .map { codeKey(for: ModelFamilyRegistry.detect(in: $0).identifier, in: modelCode) }
+            .joined(separator: "+")
         let int8 = int8Prefill.map { " int8=\($0.rawValue)" } ?? ""
         hasher.update(
             data: Data(
-                "oiu prompt cache \(ssdCacheFormat) lm=\(lmPatches) mlx=\(mlxPatches) kv=\(kvBits ?? 16)\(int8)\n".utf8)
+                "oiu prompt cache \(ssdCacheFormat) code=\(code) kv=\(kvBits ?? 16)\(int8)\n".utf8)
         )
         try hashSemanticDirectoryFiles(modelDirectory, into: &hasher)
         if let chatTemplateFile {
@@ -126,6 +130,11 @@ public enum CacheDirectorySupport {
             try hashSemanticDirectoryFiles(drafterDirectory, into: &hasher)
         }
         return hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// The checksum of the vendor code that a model of `family` can use. A family without its own checksum gets the one of the whole code, so any change counts for it.
+    static func codeKey(for family: String, in modelCode: [String: String]) -> String {
+        modelCode[family] ?? modelCode["all"] ?? "unknown"
     }
 
     /// Hashes only semantic checkpoint files (weights by size/header/samples without mtimes, plus
