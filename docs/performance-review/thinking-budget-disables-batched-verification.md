@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Expected impact | Medium for requests with a thinking budget, none otherwise |
+| Expected impact | Low with a thinking budget, none otherwise |
 | Confidence | High on the defect, medium on the size |
 | Size of the change | Small to medium |
 | Affects | MTP with a thinking budget |
@@ -18,7 +18,7 @@ The MTP iterator can check all drafts of a round with one read from the GPU. It 
 
 ## Expected impact
 
-The loss per extra wait is a guess of 0.2 to 0.5 ms.
+With penalties, which had the same problem, checking the drafts together made an edit 3 to 7% faster, and other answers gained nothing that could be measured ([measured](../technical/performance.md#checking-drafts-together-under-a-penalty)). A thinking budget probably behaves the same.
 
 ## Possible solution
 
