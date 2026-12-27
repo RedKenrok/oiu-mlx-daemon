@@ -1,0 +1,80 @@
+diff --git a/Libraries/MLXLMCommon/EightBitListCaches.swift b/Libraries/MLXLMCommon/EightBitListCaches.swift
+new file mode 100644
+index 0000000..439d553
+--- /dev/null
++++ b/Libraries/MLXLMCommon/EightBitListCaches.swift
+@@ -0,0 +1,30 @@
++// Copyright © 2026 Apple Inc.
++
++import MLX
++
++/// A cache that keeps its precision when the keys and values next to it in a `CacheList` become
++/// 8-bit. Adopt it only when the attention that uses the list can read an 8-bit cache.
++public protocol FullPrecisionKVCache: KVCache {}
++
++/// Gives the empty `KVCacheSimple` of each `CacheList` in `caches` 8-bit keys and values, and
++/// returns how many lists changed. A list changes only when all its other caches adopt
++/// `FullPrecisionKVCache`, and there is at least one.
++@discardableResult
++public func quantizeListedKeyValueCaches(_ caches: [any KVCache], groupSize: Int = 64) -> Int {
++    var changed = 0
++    for case let list as CacheList in caches {
++        let leaves = KVCacheTree.leaves(in: [list], includingAuxiliary: true).map(\.cache)
++        let plain = leaves.filter { type(of: $0) == KVCacheSimple.self }
++        let fullPrecision = leaves.filter { $0 is FullPrecisionKVCache }
++        guard !plain.isEmpty, !fullPrecision.isEmpty,
++            plain.count + fullPrecision.count == leaves.count,
++            plain.allSatisfy({ $0.offset == 0 })
++        else { continue }
++        list.mapChildren { child in
++            type(of: child) == KVCacheSimple.self
++                ? QuantizedKVCache(groupSize: groupSize, bits: 8) : child
++        }
++        changed += 1
++    }
++    return changed
++}
+diff --git a/Tests/MLXLMTests/EightBitListCacheTests.swift b/Tests/MLXLMTests/EightBitListCacheTests.swift
+new file mode 100644
+index 0000000..9f5e65a
+--- /dev/null
++++ b/Tests/MLXLMTests/EightBitListCacheTests.swift
+@@ -0,0 +1,38 @@
++// Copyright © 2026 Apple Inc.
++
++import MLX
++import Testing
++
++@testable import MLXLMCommon
++
++/// Stands in for a cache that must keep its precision, such as the indexer keys of Qwen4.
++private final class FullPrecisionTestCache: KVCacheSimple, FullPrecisionKVCache {}
++
++/// Tests which lists of caches get 8-bit keys and values.
++@Suite struct EightBitListCacheTests {
++
++    @Test func onlyThePlainCacheOfAMarkedListChanges() {
++        let marked = CacheList(KVCacheSimple(), FullPrecisionTestCache())
++        #expect(quantizeListedKeyValueCaches([marked, KVCacheSimple()], groupSize: 32) == 1)
++        #expect((marked[0] as? QuantizedKVCache)?.bits == 8)
++        #expect((marked[0] as? QuantizedKVCache)?.groupSize == 32)
++        #expect(marked[1] is FullPrecisionTestCache)
++        // A second call finds nothing left to change.
++        #expect(quantizeListedKeyValueCaches([marked]) == 0)
++    }
++
++    @Test func otherListsStayAsTheyAre() {
++        let unmarked = CacheList(MambaCache(), KVCacheSimple())
++        let twoPlain = CacheList(KVCacheSimple(), KVCacheSimple())
++        let mixed = CacheList(KVCacheSimple(), FullPrecisionTestCache(), MambaCache())
++        #expect(quantizeListedKeyValueCaches([unmarked, twoPlain, mixed]) == 0)
++        #expect(!(unmarked[1] is QuantizedKVCache) && !(twoPlain[0] is QuantizedKVCache))
++    }
++
++    @Test func aFilledCacheStays16Bit() {
++        let filled = KVCacheSimple()
++        let numbers = MLXArray.zeros([1, 1, 2, 64])
++        _ = filled.update(keys: numbers, values: numbers)
++        #expect(quantizeListedKeyValueCaches([CacheList(filled, FullPrecisionTestCache())]) == 0)
++    }
++}

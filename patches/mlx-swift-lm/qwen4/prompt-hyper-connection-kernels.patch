@@ -1,8 +1,8 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index c368a6b..5820914 100644
+index fb4a1c4..46d3130 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -1539,6 +1539,9 @@ private final class Qwen4ExpGatedResidual: Module {
+@@ -1572,6 +1572,9 @@ private final class Qwen4ExpGatedResidual: Module {
                  useCombine ? down[0..., lowrank...].reshaped(prefix + [hc]) : nil
              )
          }
@@ -12,7 +12,7 @@ index c368a6b..5820914 100644
          let normed = hcNorm(hyper)
          let down = inputMixWeightDown(normed)
          let up = inputMixWeightUp(fusions.lowrankGate(down[.ellipsis, ..<lowrank]))
-@@ -1566,11 +1569,43 @@ private final class Qwen4ExpGatedResidual: Module {
+@@ -1599,11 +1602,43 @@ private final class Qwen4ExpGatedResidual: Module {
                  step.down[0..., lowrank...].reshaped(prefix + [hc])
              )
          }
@@ -56,7 +56,7 @@ index c368a6b..5820914 100644
      /// Keep the checkpoint's block inject as its own layer, for a checkpoint that quantizes it
      /// apart from the mix down projection.
      func keepInjectApart() throws {
-@@ -2064,6 +2099,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2097,6 +2132,8 @@ private final class Qwen4ExpDecoderLayer: Module {
              }
          }
          var h = h
@@ -65,7 +65,7 @@ index c368a6b..5820914 100644
          if isLinear {
              let cache = cache.map { cache -> ArraysCache in
                  guard let arrays = cache as? ArraysCache else {
-@@ -2089,8 +2126,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2122,8 +2159,8 @@ private final class Qwen4ExpDecoderLayer: Module {
                          prefetchedRows: prefetchedNgramRows)
              }
              let (x, inject) = attnHyperConnection(h)
@@ -76,7 +76,7 @@ index c368a6b..5820914 100644
          } else {
              let cache = cache.map { cache -> CacheList in
                  guard let list = cache as? CacheList else {
-@@ -2100,11 +2137,12 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2133,11 +2170,12 @@ private final class Qwen4ExpDecoderLayer: Module {
                  return list
              }
              let (x, inject) = attnHyperConnection(h)
@@ -94,7 +94,7 @@ index c368a6b..5820914 100644
              return mlpHyperConnection.injectResidual(h, mlp(x), inject!)
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptHyperConnections.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptHyperConnections.swift
 new file mode 100644
-index 0000000..f538822
+index 0000000..33186bb
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptHyperConnections.swift
 @@ -0,0 +1,343 @@
@@ -357,7 +357,7 @@ index 0000000..f538822
 +/// Whether ``qwen4ExpHyperConnectionUpMix(_:up:normed:streams:)`` runs: mlx's staged NAX
 +/// matmul for this up projection, 8-bit weights in groups of 64 and 4 streams.
 +func qwen4ExpSupportsHyperConnectionUpMix(_ gate: MLXArray, up: Linear, streams: Int) -> Bool {
-+    guard qwen4ExpTensorUnits, streams == 4, let up = up as? QuantizedLinear,
++    guard TensorUnits.isAvailable, streams == 4, let up = up as? QuantizedLinear,
 +        type(of: up) == QuantizedLinear.self, up.mode == .affine, up.bits == 8,
 +        up.groupSize == 64, up.bias == nil, let biases = up.biases,
 +        up.scales.dtype == gate.dtype, biases.dtype == gate.dtype,

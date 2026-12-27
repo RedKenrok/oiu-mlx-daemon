@@ -403,11 +403,23 @@ struct FeatureSettingsTests {
             #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == nil)
             #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == nil)
         #else
-            let available = Qwen4PromptKernels.int8Available
+            let available = TensorUnits.isAvailable
             #expect(
                 Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == (available ? .experts : nil))
             #expect(
                 Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == (available ? .dense : nil))
+        #endif
+    }
+
+    /// Only a family that needs the kernels of the speed patches loses its 8-bit cache in a build without them.
+    @Test func eightBitCacheFollowsTheFamily() {
+        #expect(Engine.resolveKVBits(requested: nil, family: GenericFamily()) == nil)
+        #expect(Engine.resolveKVBits(requested: 8, family: GenericFamily()) == 8)
+        #expect(Engine.resolveKVBits(requested: 8, family: Qwen35Family()) == 8)
+        #if OIU_REQUIRED_PATCHES_ONLY
+            #expect(Engine.resolveKVBits(requested: 8, family: Qwen4Family()) == nil)
+        #else
+            #expect(Engine.resolveKVBits(requested: 8, family: Qwen4Family()) == 8)
         #endif
     }
 
@@ -432,7 +444,7 @@ struct FeatureSettingsTests {
         let error = (sqrt(square(rounded - reference).mean()) / sqrt(square(reference).mean())).item(Float.self)
         #expect(error < 0.02)
         #if !OIU_REQUIRED_PATCHES_ONLY
-            #expect((error > 0) == Qwen4PromptKernels.int8Available)
+            #expect((error > 0) == TensorUnits.isAvailable)
         #endif
         #expect(arrayEqual(product(rows: 16, int8: true), product(rows: 16, int8: false)).item(Bool.self))
     }

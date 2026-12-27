@@ -91,7 +91,7 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 | Reading n-gram rows one step ahead (`qwen4/ple-lookahead`) | The rows take 7 to 30 ms per step instead of 60 to 240 ms |
 | Kernels for the hyper-connections | About 1.1 s per 21,000 tokens |
 | Fused expert kernels (`qwen4/prompt-expert-kernels`) | About 1.5 s per 21,000 tokens |
-| Gated DeltaNet kernels (`qwen4/prompt-gated-delta-net-kernels`) | 3 to 6% of a long prompt |
+| Gated DeltaNet kernels (`common/gated-delta-net-prompt-kernels`) | 3 to 6% of a long prompt |
 | Attention and indexer kernels (`qwen4/prompt-attention-nax`) | About 1.7 s per 21,000 tokens |
 | Feeding the MTP head in groups of prompt steps | About 1.5 s per 21,000 tokens |
 

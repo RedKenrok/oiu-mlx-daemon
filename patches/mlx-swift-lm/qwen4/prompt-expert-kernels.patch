@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index c8e908b..617359f 100644
+index 46d3130..96844ee 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -1393,7 +1393,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
@@ -43,7 +43,7 @@ index c8e908b..617359f 100644
      }
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptExperts.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptExperts.swift
 new file mode 100644
-index 0000000..fad24fc
+index 0000000..55d6437
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptExperts.swift
 @@ -0,0 +1,601 @@
@@ -531,7 +531,7 @@ index 0000000..fad24fc
 +    guard gate.weight.shape == up.weight.shape && gate.bits == up.bits
 +        && gate.weight.dim(1) % 32 == 0
 +    else { return false }
-+    if !qwen4ExpTensorUnits, let routes {
++    if !TensorUnits.isAvailable, let routes {
 +        return routes / Swift.max(gate.weight.dim(0), 1) >= simdgroupExpertMinRoutesPerExpert
 +    }
 +    return true
@@ -560,7 +560,7 @@ index 0000000..fad24fc
 +        ?? (expandedDimensions(indices.asType(.int32), axis: 0)
 +        .< expandedDimensions(MLXArray.arange(0, count, dtype: .int32), axis: 1))
 +        .asType(.int32).sum(axis: 1).asType(.int32)
-+    if qwen4ExpTensorUnits {
++    if TensorUnits.isAvailable {
 +        let rowsPerTile = Qwen4PromptKernels.enabled.contains(.expertTiles) ? 64 : 32
 +        return ExpertPromptKernels.shared.gatherExperts(
 +            [
@@ -602,7 +602,7 @@ index 0000000..fad24fc
 +func qwen4ExpSupportsGatherDown(_ x: MLXArray, down: SwitchLinear) -> Bool {
 +    guard Qwen4PromptKernels.enabled.contains(.expertTiles) else { return false }
 +    let routes = x.size / Swift.max(x.dim(-1), 1)
-+    let minRoutesPerExpert = qwen4ExpTensorUnits ? 4 : simdgroupExpertMinRoutesPerExpert
++    let minRoutesPerExpert = TensorUnits.isAvailable ? 4 : simdgroupExpertMinRoutesPerExpert
 +    return supportsGatherExperts(x, experts: down) && routes >= 16
 +        && routes / Swift.max(down.weight.dim(0), 1) >= minRoutesPerExpert
 +}
@@ -614,7 +614,7 @@ index 0000000..fad24fc
 +    let routes = x.size / k
 +    let count = down.weight.dim(0)
 +    let outputs = down.weight.dim(1)
-+    if qwen4ExpTensorUnits {
++    if TensorUnits.isAvailable {
 +        let rowsPerTile = 64
 +        return ExpertPromptKernels.shared.gatherExperts(
 +            [

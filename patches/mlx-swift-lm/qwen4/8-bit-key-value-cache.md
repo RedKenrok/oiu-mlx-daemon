@@ -10,7 +10,7 @@
 
 - `Qwen4ExpKeyValueCache.swift` (new): `Qwen4ExpKeyValueCache` wraps the key and value cache of an attention layer, either `KVCacheSimple` or an 8-bit affine `QuantizedKVCache`. `append` returns the whole buffers with the scales and biases. `appendDense` returns 16-bit keys and values, for the two kernels that cannot read 8-bit rows: the portable one and `Qwen4ExpSparseAttention`.
 - The tensor-unit kernel (`qwen4/prompt-attention-nax`), the `simdgroup_matrix` kernel (`qwen4/prompt-attention-simdgroup`) and the decode kernel of mlx-swift-lm (`qwen4_exp_qsa_decode_partials`) are each compiled in two versions from one source. A short block of Metal macros in front of the source decides how a row is read. The 8-bit version reads one byte per dimension, multiplies it by the scale of its group in float32 and adds the bias. The tensor units take bfloat16, so that kernel then rounds once.
-- `quantizeQwen4KeyValueCaches(_:groupSize:)`: gives each empty Qwen4 attention layer an 8-bit cache for its keys and values. The indexer keys stay 16-bit, because rounding them could change which blocks attention reads. The MTP head makes its own cache, which also stays 16-bit.
+- The indexer keys adopt `FullPrecisionKVCache` (`common/eight-bit-list-caches`), so `quantizeListedKeyValueCaches` gives each empty Qwen4 attention layer an 8-bit cache for its keys and values. The indexer keys stay 16-bit, because rounding them could change which blocks attention reads. The MTP head makes its own cache, which also stays 16-bit.
 
 ## Checks
 

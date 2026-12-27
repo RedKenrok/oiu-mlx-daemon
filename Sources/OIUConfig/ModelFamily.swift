@@ -62,6 +62,8 @@ public protocol ModelFamily: Sendable {
     var warmUpNeedsPrimedCache: Bool { get }
     /// The products that `int8_prefill` runs with 8-bit activations, or nil to keep 16-bit prefill.
     var int8PrefillPath: Int8PrefillPath? { get }
+    /// Whether `kv_bits = 8` needs the speed patches, because only their kernels read 8-bit rows for this family.
+    var eightBitCacheNeedsSpeedPatches: Bool { get }
     /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
     var hasSlidingWindowLayers: Bool { get }
 
@@ -125,6 +127,9 @@ extension ModelFamily {
 
     /// No path: a family uses INT8 prefill only after its drift has been measured.
     public var int8PrefillPath: Int8PrefillPath? { nil }
+
+    /// Most families read an 8-bit cache with MLX's own attention.
+    public var eightBitCacheNeedsSpeedPatches: Bool { false }
 
     /// Default families do not require sliding-window snapshot handling beyond standard `KVCache.isTrimmable`.
     public var hasSlidingWindowLayers: Bool { false }

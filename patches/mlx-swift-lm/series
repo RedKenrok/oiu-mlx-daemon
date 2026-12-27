@@ -25,9 +25,11 @@ speed common/mtp-round-pipelining.patch
 speed qwen4/decode-kernels-8-bit.patch
 speed qwen4/decode-layer-groups.patch
 speed qwen4/ple-lookahead.patch
+speed common/tensor-units.patch
 speed qwen4/prompt-kernel-switches.patch
 speed qwen4/prompt-hyper-connection-kernels.patch
 speed qwen4/prompt-expert-kernels.patch
+speed common/gated-delta-net-prompt-kernels.patch
 speed qwen4/prompt-gated-delta-net-kernels.patch
 speed qwen4/prompt-attention-kernels.patch
 speed qwen4/prompt-attention-simdgroup.patch
@@ -38,4 +40,5 @@ speed qwen35/mtp-draft-head.patch
 speed qwen4/prompt-attention-nax.patch
 speed qwen4/int8-prefill-experts.patch
 speed qwen4/decode-hot-path.patch
+speed common/eight-bit-list-caches.patch
 speed qwen4/8-bit-key-value-cache.patch
