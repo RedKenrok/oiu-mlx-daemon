@@ -293,6 +293,24 @@ The main agent did not compact its context in either run. The difference in time
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
 - **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `required/0013`, the window with MTP is 8,192 instead of 26,624 tokens. Without `required/0007`, the 8-bit window is 32,768 instead of 76,800.
 
+## Comparison table for the README
+
+The [README](../../README.md#performance) compares oiu, oiu with only the required patches (`PATCH_SET=required`) and oMLX on three models. `comparisons/readme-bench.sh` measured every row with two server starts:
+
+- **Programs.** oiu from commit `4f09433`, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0.
+- **Dates.** The two oiu rows of Qwen4 are from 25 December 2026. All other rows are from 27 December 2026.
+- **Prompts.** The long prompt has 20,075 to 25,716 tokens, depending on the model and the run. The agent turn is the time to the first token of the second turn of the agent session. Memory is the footprint after the long prompt.
+
+What the speed patches add:
+
+| Model | Edit | Long prompt | Agent turn |
+|---|---|---|---|
+| Qwen4 | 62.6 to 130 tok/s | 17.7 to 13.0 s | 1.37 to 1.07 s |
+| Qwen3.8 | 12.9 to 18.3 tok/s | about level | about level |
+| Inkling 2 | level | level | level |
+
+With INT8 prefill on, oMLX reads the two long Qwen4 prompts in 11.5 and 11.0 s, against 12.8 and 12.4 s without it.
+
 ## Start-up and memory
 
 ### Loading and unloading Qwen4

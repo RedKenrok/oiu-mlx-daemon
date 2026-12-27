@@ -1,5 +1,5 @@
 #!/bin/sh
-# Unified comparison benchmark for the README performance table (docs/plans/readme-performance.md).
+# Unified comparison benchmark for the README performance table (docs/technical/performance.md).
 # Runs decode (story, paragraph, edit), agent-turn cache reuse (turn 2 of Tests/Fixtures/qwen4-session after turn 1),
 # long prefill (~21,000 tokens), and peak physical footprint on one model and one program at a time,
 # restarting the server between runs and writing JSON lines to comparisons/out/readme-bench/.
@@ -17,9 +17,12 @@
 #   PREFILL_CHARS       characters sliced from MLX C++ sources for long prefill (default 68000, ~21k tokens)
 #   DECODE_MAX_TOKENS   optional cap on max_tokens for decode prompts (unset uses each fixture's value)
 #   OMLX_PORT           TCP port for temporary oMLX server (default 8010)
+#   OMLX_MODEL_SETTINGS JSON object of oMLX model settings (default {"a8_prefill_enabled": false}, which
+#                       keeps INT8 activation prefill off)
+#   SERVER_LOG_FILE     when set, the oMLX log lines about memory, expert offload and errors are added to this file
 #
-# For omlx, OMLX_API_KEY is read from .env in the repository root, and a8_prefill_enabled is forced
-# to false so INT8 activation prefill stays off. The script backs up and restores ~/.omlx settings.
+# For omlx, the temporary server gets a random API key, so no stored key is needed. The script backs
+# up and restores ~/.omlx settings.
 set -eu
 
 if [ $# -lt 2 ] || [ $# -gt 3 ]; then
@@ -39,6 +42,8 @@ out_file=${OUT_FILE:-"comparisons/out/readme-bench/${model}-${program}.jsonl"}
 prefill_chars=${PREFILL_CHARS:-68000}
 decode_max_tokens=${DECODE_MAX_TOKENS:-}
 omlx_port=${OMLX_PORT:-8010}
+omlx_default_settings='{"a8_prefill_enabled": false}'
+omlx_model_settings=${OMLX_MODEL_SETTINGS:-$omlx_default_settings}
 
 case "$program" in
 oiu)
@@ -83,13 +88,24 @@ fi
 
 mkdir -p "$(dirname "$out_file")"
 work=$(mktemp -d)
+run=1
 server_pid=
+launcher_pid=
 omlx_backed_up=0
 omlx_backup="$HOME/.omlx/oiu-bench-backup"
 
+# Keeps the lines that explain a run. The whole server log goes away with the temporary folder.
+save_server_log() {
+    [ -n "${SERVER_LOG_FILE:-}" ] && [ -f "$work/server-$run.log" ] || return 0
+    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "expert offload|MoE offload|memory guard|forced to SSD|error" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
+}
+
 stop_server() {
+    save_server_log
     if [ "$program" = "omlx" ]; then
         pid=$(lsof -ti "tcp:$omlx_port" 2>/dev/null | head -1 || true)
+        # A server that is still starting does not listen yet, and would otherwise outlive this script.
+        pid=${pid:-$launcher_pid}
         if [ -n "$pid" ]; then
             kill "$pid" 2>/dev/null || true
             while kill -0 "$pid" 2>/dev/null; do sleep 0.5; done
@@ -103,6 +119,8 @@ stop_server() {
 }
 
 cleanup() {
+    # A second Ctrl-C must not stop the cleanup before it has stopped the server and restored the oMLX settings.
+    trap '' INT TERM
     stop_server
     if [ "$omlx_backed_up" = "1" ]; then
         cp "$omlx_backup/settings.json" "$omlx_backup/model_settings.json" "$HOME/.omlx/" 2>/dev/null || true
@@ -128,11 +146,12 @@ prepare_decode_body() {
     fi
 }
 
+# Asks for 16 tokens, because some models open an answer with control tokens that carry no text, and the time to the first token needs a chunk with text.
 prepare_session_body() {
     src=$1
     dst=$2
     jq --arg model "$model" \
-        '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = 1' \
+        '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = 16' \
         "$src" > "$dst"
 }
 
@@ -153,18 +172,17 @@ prepare_session_body "$root/Tests/Fixtures/qwen4-session/1-change.json" "$work/s
 prepare_session_body "$root/Tests/Fixtures/qwen4-session/2-test.json" "$work/session-2.json"
 
 if [ "$program" = "omlx" ]; then
-    set -a
-    # shellcheck source=/dev/null
-    . "$root/.env"
-    set +a
+    # The key only protects this temporary server, so it never needs the user's own oMLX key.
+    OMLX_API_KEY=$(uuidgen)
+    export OMLX_API_KEY
     mkdir -p "$omlx_backup" "$work/models"
     cp "$HOME/.omlx/settings.json" "$HOME/.omlx/model_settings.json" "$omlx_backup/"
     touch "$HOME/.omlx/oiu-run.lock"
     omlx_backed_up=1
     ln -s "$model_path" "$work/models/$model"
-    # Force INT8 activation prefill off so comparison uses exact prompt math.
-    jq --arg model "$model" \
-        '.models[$model] = ((.models[$model] // {}) + {a8_prefill_enabled: false})' \
+    # INT8 activation prefill is off by default, so the comparison uses exact prompt math.
+    jq --arg model "$model" --argjson settings "$omlx_model_settings" \
+        '.models[$model] = ((.models[$model] // {}) + $settings)' \
         "$omlx_backup/model_settings.json" > "$HOME/.omlx/model_settings.json"
     program_version=$(omlx --version 2>&1 | tail -1)
 else
@@ -215,17 +233,44 @@ emit_record() {
         >> "$out_file"
 }
 
+# Times one request. oMLX holds back an unfinished tool call, so an answer cut off inside one carries no text to time. oMLX's own log then has the time to the first token.
+time_request() {
+    if comparisons/stream-time.sh "$1" "$target" 2>"$work/timing-error"; then return 0; fi
+    if [ "$program" = "omlx" ] && grep -q "no text or no token counts" "$work/timing-error"; then
+        # The log line can arrive just after the answer.
+        sleep 1
+        line=$(grep "Chat completion: model=" "$work/server-$run.log" | tail -1)
+        timing=$(printf '%s\n' "$line" | sed -nE 's/.* ([0-9]+) tokens in .*prompt: ([0-9]+),.*stream_model_ttft=([0-9.]+)s.*/\2 \1 \3/p')
+        if [ -n "$timing" ]; then
+            printf '%s\n' "$timing" | awk '{ printf "{\"prompt_tokens\":%s,\"completion_tokens\":%s,\"prefill_seconds\":%.3f,\"prefill_tps\":%.1f,\"decode_tps\":0,\"source\":\"server log\"}\n", $1, $2, $3, ($3 > 0 ? $1 / $3 : 0) }'
+            return 0
+        fi
+    fi
+    cat "$work/timing-error" >&2
+    return 1
+}
+
 run=1
 while [ "$run" -le "$runs" ]; do
     echo "=== $model / $program run $run/$runs ==="
     # Use a distinct source-text offset on every run so long prefill never hits a prefix cache.
     prefill_offset=$(( 2600000 + (run - 1) * 150000 ))
-    prepare_source_body "$prefill_offset" "$prefill_chars" 1 "$work/prefill-$run.json"
+    prepare_source_body "$prefill_offset" "$prefill_chars" 16 "$work/prefill-$run.json"
 
     if [ "$program" = "omlx" ]; then
+        # oMLX keeps its prompt cache on disk between servers, and its key ignores most model settings. With the user's own cache folder, a prompt that an earlier run has read would not be cold.
         omlx serve --model-dir "$work/models" --port "$omlx_port" --memory-guard aggressive \
+            --paged-ssd-cache-dir "$work/omlx-cache-$run" \
+            --api-key "$OMLX_API_KEY" \
             > "$work/server-$run.log" 2>&1 < /dev/null &
-        until lsof -ti "tcp:$omlx_port" >/dev/null 2>&1; do sleep 0.5; done
+        launcher_pid=$!
+        until lsof -ti "tcp:$omlx_port" >/dev/null 2>&1; do
+            if ! kill -0 "$launcher_pid" 2>/dev/null; then
+                tail -20 "$work/server-$run.log" >&2
+                exit 1
+            fi
+            sleep 0.5
+        done
         server_pid=$(lsof -ti "tcp:$omlx_port" | head -1)
         target="http://127.0.0.1:$omlx_port"
     else
@@ -255,9 +300,9 @@ while [ "$run" -le "$runs" ]; do
     done
 
     # 2. Agent turn 2 TTFT after turn 1 populates the turn cache.
-    t1=$(comparisons/stream-time.sh "$work/session-1.json" "$target")
+    t1=$(time_request "$work/session-1.json")
     emit_record "agent_turn_warmup" "1-change" "$run" "$t1"
-    t2=$(comparisons/stream-time.sh "$work/session-2.json" "$target")
+    t2=$(time_request "$work/session-2.json")
     emit_record "agent_turn" "2-test" "$run" "$t2"
     echo "  agent_turn/2-test: $t2"
 
