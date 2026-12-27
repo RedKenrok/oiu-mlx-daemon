@@ -264,6 +264,15 @@ Teacher forcing over 128 answer tokens. The limit is twice the difference betwee
 | 8 against 16 bits, steps of two tokens | 24,000 | 0.009 (0.016) | 0.18 (0.41) | 3.00 (5.12) |
 | 8 bits, kernels against plain MLX | 4,000 | 0.020 (0.046) | 0.17 (0.69) | 3.25 (4.00) |
 
+Both widths pass the uio acceptance task: a Go module with two parallel subagents, at effort `high` (uio 0.1.1-rc.4, one run each, 27 December 2026). The totals cover the main agent and the subagents:
+
+| `kv_bits` | Passed | Time | Requests | Generated tokens | Prefill in total | Decode per request (tok/s) |
+|---|---|---|---|---|---|---|
+| 8 | yes | 117 s | 18 | 5,456 | 10.2 s | 56 to 88 |
+| 16 | yes | 201 s | 25 | 8,001 | 13.7 s | 53 to 110 |
+
+The main agent did not compact its context in either run. The difference in time does not come from the cache width: the 16-bit run wrote 47% more tokens, and it also waited for `sleep` commands that the model started itself.
+
 ## Calibration
 
 `oiu calibrate --dry-run` on Qwen3.5-4B on the MacBook Air (M1, 8 GB), and on the other models on the Mac mini (M6, 32 GB) with a working set of 26.8 GB:

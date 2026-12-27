@@ -22,7 +22,7 @@ All code and automated tests for these items are complete. Only checks that need
 
 ## Unimplemented feature plans
 
-1. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): a uio task with `kv_bits = 8`, and the choice whether to recommend it.
+1. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): the choice whether to recommend `kv_bits = 8` for Qwen4.
 2. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts at least 10% faster and can become the default on M5 and newer GPUs.
 3. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
 4. [Muse Glimmer 1.5 for text, tools and reasoning](muse-glimmer-family.md): a model family for tool-call arguments, reasoning effort, forced tool calls and structured output. Starts after the investigation below.
