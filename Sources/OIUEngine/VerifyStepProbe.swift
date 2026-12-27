@@ -25,6 +25,22 @@ enum VerifyStepProbe {
         FileHandle.standardError.write(Data("PROBE \(line)\n".utf8))
     }
 
+    /// Runs a prompt in chunks of at most 1,024 tokens, as one step of 4,000 tokens needs more memory than the GPU has. Returns the output of the last chunk.
+    private static func prime(_ length: Int, cache: [any KVCache], context: ModelContext) -> LMOutput {
+        let tokens = (0..<length).map { Int32(900 + ($0 * 37) % 5000) }
+        var state: LMOutput.State?
+        var start = 0
+        while true {
+            let end = min(start + 1024, length)
+            let chunk = MLXArray(Array(tokens[start..<end])).reshaped(1, -1)
+            let output = context.model(LMInput.Text(tokens: chunk), cache: cache, state: state)
+            eval(output.logits)
+            if end == length { return output }
+            state = persistentTargetState(from: output.state)
+            start = end
+        }
+    }
+
     /// Runs one step of `width` tokens on `cache`, with the requested parts of a verify step.
     private static func step(
         _ width: Int, cache: [any KVCache], context: ModelContext, state previous: LMOutput.State?,
@@ -48,11 +64,9 @@ enum VerifyStepProbe {
     ) throws {
         let parameters = GenerateParameters(maxTokens: 200, temperature: 0)
         for length in [1, 16, 700, 4000] {
-            let prompt = MLXArray((0..<length).map { Int32(900 + ($0 * 37) % 5000) }).reshaped(1, -1)
             for width in [1, 2, 3, 8, 16] {
                 let cache = try Engine.newTargetCache(for: context.model, parameters: parameters, kvBits: kvBits)
-                let primed = context.model(LMInput.Text(tokens: prompt), cache: cache, state: nil)
-                eval(primed.logits)
+                let primed = prime(length, cache: cache, context: context)
                 let output = step(
                     width, cache: cache, context: context, state: primed.state, drafter: drafter,
                     streams: width > 1, checkpoint: width > 1)
