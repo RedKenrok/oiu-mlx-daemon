@@ -161,6 +161,8 @@ extension Server {
                     return
                 case (.POST, "/v1/chat/completions"):
                     endpoint = .generate(.openAIChat)
+                case (.POST, "/v1/completions"):
+                    endpoint = .generate(.openAICompletions)
                 case (.POST, "/v1/responses"):
                     endpoint = .generate(.openAIResponses)
                 case (.POST, "/v1/messages"):

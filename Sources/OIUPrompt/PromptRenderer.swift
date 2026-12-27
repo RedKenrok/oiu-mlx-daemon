@@ -180,6 +180,7 @@ public struct PromptRenderer: Sendable {
 
     /// Renders a chat request into tokens, cache keys, pending image inputs, reasoning priming state, and snapshot points.
     public func render(_ request: ChatRequest) throws -> RenderedPrompt {
+        if let rawPrompt = request.rawPrompt { return try encodeRaw(rawPrompt) }
         let prepared = prepareRenderContext(for: request)
         let adapted = prepared.adapted
         let text = try renderPrepared(
@@ -236,6 +237,30 @@ public struct PromptRenderer: Sendable {
             adapted, baseTokens: baseTokens, baseResumeLength: baseResumeLength,
             baseLastQueryEnd: baseLastQueryEnd, baseStableStart: baseStableStart,
             primedReasoning: primed, segmentationFallback: fellBack)
+    }
+
+    /// Encodes text that a client wrote for the model itself, without the chat template.
+    ///
+    /// Special tokens in `text` count as special tokens, because editors use them to mark the text around the cursor. In chat messages they stay plain text.
+    private func encodeRaw(_ text: String) throws -> RenderedPrompt {
+        // The tokenizer adds the tokens that the model expects at the start, unless the client already wrote them.
+        let hasStartToken = tokenizer.bosToken.map { !$0.isEmpty && text.hasPrefix($0) } ?? false
+        let tokens = tokenizer.encode(text: text, addSpecialTokens: !hasStartToken)
+        guard !tokens.isEmpty else { throw APIError.invalidRequest("\"prompt\" must hold at least one token.") }
+        let snapshot = lastLineStart(of: text, in: tokens)
+        return RenderedPrompt(
+            tokens: tokens, primedReasoning: false, resumeLength: snapshot, snapshotPoints: snapshot.map { [$0] } ?? [])
+    }
+
+    /// The token position where the last line of raw `text` begins, or `nil` when a token spans that place.
+    ///
+    /// An editor sends the text before the cursor again after each change, and those changes are mostly in the last line.
+    private func lastLineStart(of text: String, in tokens: [Int]) -> Int? {
+        let withoutFinalBreaks = text.lastIndex { !$0.isNewline }
+        guard let end = withoutFinalBreaks, let lineBreak = text[..<end].lastIndex(where: \.isNewline) else {
+            return nil
+        }
+        return position(before: String(text[text.index(after: lineBreak)...]), endingAt: tokens.count, in: tokens)
     }
 
     /// Records a segmentation fallback, logging once per model and incrementing the per-renderer counter.

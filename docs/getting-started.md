@@ -218,6 +218,17 @@ const response = await fetch(`${endpoint.http.url}/v1/models`, {
 console.log(await response.json());
 ```
 
+### Use an editor or tool that completes text
+
+Some editors and older tools do not chat. They send the text before the cursor to `/v1/completions` and insert what comes back. In such a tool, choose the "OpenAI-compatible" provider, use the same base URL and API key as above, and name one of the models from `oiu models`.
+
+- Set the number of tokens in the tool. Without it, an answer stops after 16 tokens.
+- The model continues the text and follows no instructions. Use Chat Completions for questions.
+- oiu does not support the `suffix` field, the text after the cursor. A tool that puts the model's own fill-in-the-middle tokens in the prompt works, for example `<|fim_prefix|>`, `<|fim_suffix|>` and `<|fim_middle|>` for Qwen.
+- oiu answers one request at a time, so a completion waits while an agent uses the model. A request that the editor cancels leaves the queue.
+
+The [API reference](reference/api.md#post-v1completions) lists all fields.
+
 ### Serve while you are away
 
 The LaunchAgent only runs while you are logged in, and only while the Mac is awake. So when you leave a Mac to serve uio or other devices, do not log out and do not let it sleep. Instead, keep it awake with `caffeinate` and lock the screen:

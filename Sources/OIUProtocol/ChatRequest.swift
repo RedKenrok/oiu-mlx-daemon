@@ -1,6 +1,6 @@
 import Foundation
 
-/// A parsed and checked request to /v1/chat/completions.
+/// A parsed and checked generation request, from any of the APIs.
 ///
 /// The messages are already in the shape the chat template expects, so the
 /// renderer does not need to know about the OpenAI format.
@@ -57,6 +57,8 @@ public struct ChatRequest: Sendable {
     public var topLogprobs: Int? = nil
     /// Validated inline images extracted from the request messages, in exact prompt order.
     public var images: [InlineImage] = []
+    /// The text to continue without a chat template, from `/v1/completions`. `messages` is empty when this is set.
+    public var rawPrompt: String? = nil
 
     public static func parse(_ body: Data) throws -> ChatRequest {
         let json: OrderedJSON
@@ -98,15 +100,7 @@ public struct ChatRequest: Sendable {
         let structuredOutput = try parseResponseFormat(json["response_format"], fieldName: "response_format")
 
         let stream = try optionalBool(json["stream"], named: "stream") ?? false
-        var includeUsage = false
-        if let rawStreamOptions = json["stream_options"], rawStreamOptions != .null {
-            guard rawStreamOptions.object != nil else {
-                throw APIError.invalidRequest("\"stream_options\" must be an object.")
-            }
-            includeUsage =
-                try optionalBool(rawStreamOptions["include_usage"], named: "stream_options.include_usage")
-                ?? false
-        }
+        let includeUsage = try parseIncludeUsage(json["stream_options"])
 
         let maxCompletionTokens = try optionalInt(json["max_completion_tokens"], named: "max_completion_tokens")
         let legacyMaxTokens = try optionalInt(json["max_tokens"], named: "max_tokens")
@@ -233,12 +227,21 @@ public struct ChatRequest: Sendable {
         return nil
     }
 
-    /// Refuses `n` values other than 1 with HTTP 400.
-    static func refuseUnsupportedChoiceCount(_ value: OrderedJSON?) throws {
-        guard let count = try optionalInt(value, named: "n") else { return }
+    /// Refuses values other than 1 for `n`, or for another field that asks for several choices, with HTTP 400.
+    static func refuseUnsupportedChoiceCount(_ value: OrderedJSON?, named name: String = "n") throws {
+        guard let count = try optionalInt(value, named: name) else { return }
         if count != 1 {
-            throw APIError.invalidRequest("\"n\" must be 1; generating multiple choices is not supported.")
+            throw APIError.invalidRequest("\"\(name)\" must be 1; generating multiple choices is not supported.")
         }
+    }
+
+    /// Reads `include_usage` from the `stream_options` object.
+    static func parseIncludeUsage(_ streamOptions: OrderedJSON?) throws -> Bool {
+        guard let streamOptions, streamOptions != .null else { return false }
+        guard streamOptions.object != nil else {
+            throw APIError.invalidRequest("\"stream_options\" must be an object.")
+        }
+        return try optionalBool(streamOptions["include_usage"], named: "stream_options.include_usage") ?? false
     }
 
     /// Parses and validates OpenAI Chat Completions `logprobs` and `top_logprobs`.

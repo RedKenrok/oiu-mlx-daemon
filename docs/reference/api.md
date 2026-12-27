@@ -1,6 +1,6 @@
 # HTTP API
 
-The daemon serves the OpenAI Chat Completions API, the OpenAI Responses API and the Anthropic Messages API below `/v1`, on the Unix socket and on the optional HTTPS and plain HTTP ports. This page lists what it accepts and what it sends. It covers what uio sends and reads (see `internal/provider/openaichat`, `internal/provider/openairesponses` and `internal/provider/anthropic` in uio) as well as third-party OpenAI and Anthropic clients.
+The daemon serves the OpenAI Chat Completions API, the older OpenAI Completions API, the OpenAI Responses API and the Anthropic Messages API below `/v1`, on the Unix socket and on the optional HTTPS and plain HTTP ports. This page lists what it accepts and what it sends. It covers what uio sends and reads (see `internal/provider/openaichat`, `internal/provider/openairesponses` and `internal/provider/anthropic` in uio) as well as third-party OpenAI and Anthropic clients.
 
 Every request on an HTTPS or plain HTTP port needs authentication, including `/health`: OpenAI and health endpoints take `Authorization: Bearer KEY`, and Anthropic endpoints (`/v1/messages` and `/v1/messages/count_tokens`) accept either `x-api-key: KEY` or `Authorization: Bearer KEY`. Plain HTTP listeners also refuse browser `Origin` headers with HTTP 403, and loopback plain HTTP listeners refuse non-loopback `Host` headers (DNS rebinding) with HTTP 403. Requests on the Unix socket need no key.
 
@@ -106,6 +106,35 @@ data: [DONE]
 ### Non-streaming response
 
 One `chat.completion` object with `choices[0].message` and `usage`. The message has `content` (`null` when it only calls tools), `reasoning_content` when the model reasoned, and `tool_calls` without the `index` field. When `logprobs: true` is set, `choices[0].logprobs` holds `{"content": [...]}` with one entry per generated visible content token.
+
+## `POST /v1/completions`
+
+Continues a piece of raw text, without messages, roles or a chat template. Older tools and some editors use this API. The queue, the [turn cache](../technical/architecture.md#turn-cache), the body limits and the errors are the same as for Chat Completions. Embedding models refuse it.
+
+| Field | Status | Meaning |
+|---|---|---|
+| `model` | Honoured | As in Chat Completions. |
+| `prompt` | Honoured | A non-empty string, or a list with one string. Several prompts and token numbers get 400. Special tokens in the text, such as `<\|im_start\|>`, count as special tokens. In chat messages they stay plain text. The tokenizer adds the model's start token when the text does not begin with it. |
+| `max_tokens` | Honoured | The most tokens to generate. The default is 16, as in OpenAI's API, and not `max_output_tokens`. A value larger than the room after the prompt is cut down, not refused. |
+| `stream`, `stream_options.include_usage`, `stop`, `seed`, `prompt_cache_key` | Honoured | As in Chat Completions. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` | Honoured | As in Chat Completions, with the same defaults. Some checkpoints set a penalty in `generation_config.json`. Send `0` (or `1.0` for repetition) to turn it off. |
+| `logprobs` | Honoured | An integer from 0 to 5: the number of most likely tokens to return per position, next to the chosen token. It skips MTP speculative decoding for that request. |
+| `suffix` | Refused unless empty | Completing in the middle of a text is not supported. |
+| `echo`, `n`, `best_of` | Refused above the default | Only `false`, `1` and `1` are accepted. |
+
+```json
+{
+  "id": "cmpl-...", "object": "text_completion", "created": 1765380000, "model": "qwen3.5-4b",
+  "choices": [{"text": "return a + b", "index": 0, "logprobs": null, "finish_reason": "stop"}],
+  "usage": {"prompt_tokens": 7, "completion_tokens": 5, "total_tokens": 12, "prompt_tokens_details": {"cached_tokens": 0}}
+}
+```
+
+- The whole answer is text. Reasoning marks such as `<think>` and tool calls stay in `text`, because oiu does not look for them here.
+- `finish_reason` is `length` when the token limit or the loop detector cut the answer off, and `stop` otherwise. After a loop, `"oiu_stop_detail": "loop"` stands next to it.
+- A stream sends an object of the same type for each piece of text, then one with an empty `text` and the `finish_reason`, then the usage when the request asks for it, and then `data: [DONE]`. The `: waiting` lines are the same as in Chat Completions.
+- `logprobs` has the older shape, with one list per property: `tokens`, `token_logprobs`, `top_logprobs` (an object per token that always holds the chosen token) and `text_offset` (where the token begins in `text`, counted in Unicode code points).
+- The turn cache keeps the state at the start of the last line of the prompt. A request that changes only that line reuses everything before it.
 
 ## `POST /v1/messages`
 

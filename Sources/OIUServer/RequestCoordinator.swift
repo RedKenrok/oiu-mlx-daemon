@@ -237,6 +237,8 @@ final class RequestCoordinator: Sendable {
                     switch format {
                     case .openAIChat:
                         return try ChatRequest.parse(body)
+                    case .openAICompletions:
+                        return try CompletionRequest.parse(body)
                     case .openAIResponses:
                         return try ResponsesRequest.parse(body)
                     case .anthropicMessages:
@@ -285,6 +287,10 @@ final class RequestCoordinator: Sendable {
             switch format {
             case .openAIChat:
                 ChatResponse(
+                    writer: writer, model: prepared.request.model, stream: prepared.request.stream,
+                    includeUsage: prepared.request.includeUsage, includeLogprobs: prepared.request.logprobs)
+            case .openAICompletions:
+                CompletionResponse(
                     writer: writer, model: prepared.request.model, stream: prepared.request.stream,
                     includeUsage: prepared.request.includeUsage, includeLogprobs: prepared.request.logprobs)
             case .openAIResponses:
