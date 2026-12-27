@@ -209,6 +209,17 @@ oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server star
 - **Decode is level.** Memory bandwidth limits both programs.
 - **Long prompts are slower in oiu.** The prompt of 19,101 tokens takes about 20% longer, and the second turn about 22%. The [plan](../plans/muse-glimmer.md) lists the prompt kernels that oMLX has for this model and oiu does not.
 
+The uio acceptance task passes at every effort: a Go module with two parallel subagents, on Muse-Glimmer-1.5-30B-oQ4e (uio 0.1.1-rc.4, one run each, 27 December 2026). The totals cover the main agent and the subagents:
+
+| Effort | Passed | Time | Requests | Generated tokens | Of which reasoning | Prefill in total |
+|---|---|---|---|---|---|---|
+| `low` | yes | 571 s | 14 | 4,543 | 76 | 49 s |
+| `medium` | yes | 985 s | 24 | 7,866 | 870 | 80 s |
+| `xhigh` (default) | yes | 1,391 s | 21 | 11,406 | 4,448 | 78 s |
+
+- **Decode takes most of the time.** It is 90 to 94% of each run, at 8.7 to 8.9 tokens per second.
+- **`low` is enough for this task.** `xhigh` took 2.4 times as long for the same result.
+
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
 Decode of 128 tokens (21 December 2026):

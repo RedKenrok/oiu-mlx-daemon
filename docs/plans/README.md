@@ -25,7 +25,7 @@ All code and automated tests for these items are complete. Only checks that need
 1. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): sparse attention and indexer kernel support for `kv_bits = 8` on Qwen4.
 2. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts at least 10% faster and can become the default on M5 and newer GPUs.
 3. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
-4. [Remaining work for Muse Glimmer 1.5](muse-glimmer.md): faster long prompts, which take about 20% longer than in oMLX, and a real uio task per reasoning effort.
+4. [Remaining work for Muse Glimmer 1.5](muse-glimmer.md): faster long prompts, which take about 20% longer than in oMLX.
 
 Completed work belongs in the [technical documentation](../technical/README.md), with measurements in [performance](../technical/performance.md). Remove completed items from each plan, and remove a finished plan and its references.
 
