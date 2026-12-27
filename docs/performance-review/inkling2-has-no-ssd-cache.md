@@ -34,6 +34,6 @@ Calculated at the measured 960 tokens per second: 21,000 tokens take about 22 s 
 
 Time to the first token of turn 3 after `oiu unload`, before and after the change.
 
-## Plans
+## Related work
 
-[Architecture](../technical/architecture.md) documents the limit, but no plan or feature request removes it.
+[Architecture](../technical/architecture.md) documents the limit.

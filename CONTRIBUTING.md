@@ -31,7 +31,7 @@ Never log prompt text, image bytes or answer text, and never write them anywhere
 ## Documentation and spelling
 
 - Update user guides under `docs/` for visible behaviour, `docs/reference/` for public contracts, and `docs/technical/` for internals.
-- Remove finished steps from plans under `docs/plans/`, and remove a plan file once every step is done.
+- The documentation describes the current state. Do not add plans to the repository. Ideas without a design go into `docs/feature_request.md`.
 - Code (identifiers, comments, messages and help text) uses American English. Documentation uses British English. Values that form a contract keep their spelling.
 
 ## Licence and Developer Certificate of Origin (DCO)

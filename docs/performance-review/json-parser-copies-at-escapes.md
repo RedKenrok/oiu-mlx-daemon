@@ -33,6 +33,6 @@ Calculated:
 
 Parse one string of 400 KB with many `\n` escapes, before and after.
 
-## Plans
+## Related work
 
-[Remaining checks](../plans/remaining-checks.md) plans an optional comparison of `OrderedJSON` with yyjson. That is a measurement, and it does not fix this. Fix this first, or the comparison gives the wrong picture.
+Fix this before any comparison of `OrderedJSON` with yyjson, or the comparison gives the wrong picture.

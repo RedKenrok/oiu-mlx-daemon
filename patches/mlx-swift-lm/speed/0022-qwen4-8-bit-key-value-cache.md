@@ -19,7 +19,7 @@ Applies after `speed/0021`.
 - `Qwen4ExpKeyValueCacheTests.promptKernelsReadEightBitRows` and `decodeKernelReadsEightBitRows`: each kernel gives the same attention for 8-bit rows as its 16-bit version gives for the same rows converted first. They cover groups of 64 and 32, and a cache that has grown past its first buffer.
 - `Qwen4ExpKeyValueCacheTests.modelRunsWithEightBitCache`: a small model with Qwen4's head sizes predicts nearly the same with both caches, with the kernels on and off, over prompt chunks, single tokens and a step of two tokens.
 - `PromptCacheCorrectnessTests.quantizedKVCacheDriftAndDiskReuse` in oiu: drift, and a round trip through the SSD cache, on a generated Qwen4 checkpoint.
-- [Performance](../../../docs/technical/performance.md#qwen4-with-an-8-bit-cache) has the drift and the speed of a real checkpoint. The speed on M1 to M4 is [not measured yet](../../../docs/plans/remaining-checks.md).
+- [Performance](../../../docs/technical/performance.md#qwen4-with-an-8-bit-cache) has the drift and the speed of a real checkpoint. The speed on M1 to M4 is not measured.
 
 ## Licence
 

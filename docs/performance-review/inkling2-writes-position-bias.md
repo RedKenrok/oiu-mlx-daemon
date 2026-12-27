@@ -32,6 +32,6 @@ A chunk of 2,048 tokens writes about 100 MB per layer visit, or about 4.8 GB ove
 
 The kernel alone at 2,048 rows, and then a prompt of 20,000 tokens.
 
-## Plans
+## Related work
 
 The feature request for Inkling 2 kernels covers decode of several tokens, not prompts.

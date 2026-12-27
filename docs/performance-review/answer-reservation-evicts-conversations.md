@@ -40,6 +40,6 @@ The calibrated token limit is only slightly larger than the window. All other co
 
 Alternate two conversations of 20,000 tokens, once with `max_tokens` equal to the window and once with 1,000. Compare the time to the first token and count the evictions.
 
-## Plans
+## Related work
 
-No plan covers this. The 8-bit cache for Qwen4 (`kv_bits = 8`) lowers the bytes per token, but the reservation stays. Fix [the branch report](branch-copies-whole-conversation.md) first, because it changes the size of each entry.
+The 8-bit cache for Qwen4 (`kv_bits = 8`) lowers the bytes per token, but the reservation stays. Fix [the branch report](branch-copies-whole-conversation.md) first, because it changes the size of each entry.

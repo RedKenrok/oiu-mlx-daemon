@@ -35,7 +35,3 @@ Not known. The docs have no time for the vision encoder.
 ## How to measure
 
 Time the encoder alone for one small and one large image, and compare the image embeddings.
-
-## Plans
-
-No plan covers this.

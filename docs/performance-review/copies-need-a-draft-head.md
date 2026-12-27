@@ -34,6 +34,6 @@ In both cases, no head confirms the first token. A longer match, such as 12 toke
 
 The edit, story and agent session requests on Inkling 2, with copies on and off.
 
-## Plans
+## Related work
 
 The feature request [Decode kernels for several tokens on Inkling 2](../feature_request.md#decode-kernels-for-several-tokens-on-inkling-2) would increase the gain, but it does not turn copies on. The rejected "shorter matches without the agreement of the head" was measured on Qwen4, where the head is the alternative.

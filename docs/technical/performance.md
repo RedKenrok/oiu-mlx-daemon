@@ -107,7 +107,7 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 | 16-bit prefill | 1.39 to 1.45 s | 13.27 to 13.35 s | 20.38 to 20.43 s |
 | 8-bit experts | 1.31 to 1.33 s | 12.63 to 12.91 s | 19.33 to 19.44 s |
 
-The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default, and a [plan](../plans/int8-prefill-more.md) holds ways to gain more. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
+The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
 
 ### Qwen4 prompt attention on Apple M1 to M4
 
@@ -198,7 +198,7 @@ The 4B model reads prompts at about 143 tokens per second here, and the 0.8B mod
 
 ### Long prompt repeatability
 
-On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.9 tokens per second in five of six runs, with a peak memory of 4,822 MiB. The sixth run reached only 66 tokens per second, while macOS swapped heavily. Its cause is unknown ([investigation](../plans/speed-investigation.md)).
+On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.9 tokens per second in five of six runs, with a peak memory of 4,822 MiB. The sixth run reached only 66 tokens per second, while macOS swapped heavily. Its cause is unknown.
 
 ### Fused projections in the Qwen3.5 drafter
 

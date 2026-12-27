@@ -35,6 +35,6 @@ Upstream [pull request 5221](https://github.com/ml-explore/mlx/pull/5221) avoids
 
 Count the new buffers per chunk. Time the prompts of 21,004 and 31,580 tokens with and without the clearing, and record peak memory.
 
-## Plans
+## Related work
 
-No plan covers this. `patches/mlx/0001` already keeps buffers inside a step. This report is about the time between chunks.
+`patches/mlx/0001` already keeps buffers inside a step. This report is about the time between chunks.

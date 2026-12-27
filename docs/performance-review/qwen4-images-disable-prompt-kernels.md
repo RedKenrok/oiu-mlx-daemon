@@ -33,6 +33,6 @@ Without the attention kernels, a text prompt of 21,004 tokens takes 15.0 instead
 
 One small image plus 20,000 to 30,000 text tokens, against the same text without the image. Record time and peak memory.
 
-## Plans
+## Related work
 
-No plan covers this. The notes of `speed/0013`, `speed/0014` and `speed/0019` do not mention the limit. The 8-bit cache patch for Qwen4 (`speed/0022`) changes the same kernels, so build this work on top of it.
+The notes of `speed/0013`, `speed/0014` and `speed/0019` do not mention the limit. The 8-bit cache patch for Qwen4 (`speed/0022`) changes the same kernels, so build this work on top of it.

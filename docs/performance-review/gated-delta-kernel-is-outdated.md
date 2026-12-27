@@ -40,6 +40,6 @@ An M6 can gain less.
 
 The prompts of 21,004 and 31,580 tokens, and the kernel alone at 2,048 tokens.
 
-## Plans
+## Related work
 
-No plan covers this. `speed/0012` speeds up the steps around this kernel, so the gains add up. The INT8 plan covers the projections of this layer, not the recurrence.
+`speed/0012` speeds up the steps around this kernel, so the gains add up. INT8 prefill concerns the projections of this layer, not the recurrence.

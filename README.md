@@ -55,7 +55,7 @@ Each cell holds two runs on the Mac mini (M6, 32 GB) at temperature 0. Higher is
 - [Reference](docs/reference/README.md) covers the exact HTTP API, settings, CLI flags, and log line format.
 - [Technical documentation](docs/technical/README.md) covers architecture, memory management, correctness checks, development, and measurements, including [building from source](docs/technical/development.md).
 - [Patches](patches/README.md) documents every change applied to mlx-swift-lm and MLX.
-- [Plans](docs/plans/README.md) and [feature requests](docs/feature_request.md) describe future work.
+- [Feature requests](docs/feature_request.md) describe ideas for future work.
 - [Privacy](docs/privacy.md) explains what stays on disk and what never reaches the logs.
 - [Security policy](SECURITY.md) explains how to report a vulnerability privately.
 

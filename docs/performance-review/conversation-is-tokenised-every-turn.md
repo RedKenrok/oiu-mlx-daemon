@@ -35,6 +35,6 @@ Preparing 112,915 tokens takes 0.55 to 0.61 s (measured). The share of the token
 
 Time rendering and encoding separately for two turns of the same long conversation.
 
-## Plans
+## Related work
 
-No plan covers this. [Remaining checks](../plans/remaining-checks.md) measures JSON parsing in the same preparation step. Split the time into parsing, rendering and encoding in one measurement.
+JSON parsing is part of the same preparation step, and its share is not measured. Split the time into parsing, rendering and encoding in one measurement.

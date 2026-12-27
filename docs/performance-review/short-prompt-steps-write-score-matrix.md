@@ -40,6 +40,6 @@ Lower peak memory allows a longer context window. It is not known whether the st
 
 Peak memory and time of a 300-token turn on 50,000 cached tokens with Qwen3.8. Then `oiu calibrate --dry-run` for the 4B model on the MacBook Air (M1, 8 GB).
 
-## Plans
+## Related work
 
-No plan covers this. `required/0007` solves the same problem for the 8-bit cache only. One of the review agents judged that the fused paths cover all shapes that oiu uses. The rules in the MLX source do not support that for steps of 9 to 511 tokens.
+`required/0007` solves the same problem for the 8-bit cache only. One of the review agents judged that the fused paths cover all shapes that oiu uses. The rules in the MLX source do not support that for steps of 9 to 511 tokens.

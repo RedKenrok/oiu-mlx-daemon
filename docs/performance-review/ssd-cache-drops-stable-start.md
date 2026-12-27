@@ -39,7 +39,3 @@ For 15,000 tokens of system prompt and tools, the loss is about 10 s on Qwen4 an
 ## How to measure
 
 A unit test without a model: write snapshots at 2 and 10, load at 10, extend to 14, write, and check that 2 can still be resumed.
-
-## Plans
-
-No plan covers this.

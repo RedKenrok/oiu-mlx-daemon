@@ -37,6 +37,6 @@ Nobody has measured the cost. The 4.7 s load of the Qwen4 tokenizer and the 0.55
 
 Build both ways. Compare the tokenizer load, `prepare=` in the log line for a request of about 110,000 tokens, and the decode speed of Qwen3.5-0.8B and Qwen4.
 
-## Plans
+## Related work
 
-No plan covers this. Fix it before the other reports, before the README benchmark table, and before the comparison of `OrderedJSON` with yyjson. It can change all of their numbers. The oiu numbers in [performance](../technical/performance.md) probably include this cost.
+Fix it before the other reports, before the README benchmark table, and before the comparison of `OrderedJSON` with yyjson. It can change all of their numbers. The oiu numbers in [performance](../technical/performance.md) probably include this cost.

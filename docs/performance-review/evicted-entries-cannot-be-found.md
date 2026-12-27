@@ -31,6 +31,6 @@ A miss of 30,000 tokens costs about 19 s on Qwen4 and about 130 s on Qwen3.8 (ca
 
 A unit test: store three entries with a budget that drops two, and then ask for one of the dropped ones before the write.
 
-## Plans
+## Related work
 
-No plan covers this. The reports on [branches](branch-copies-whole-conversation.md) and on [the reserved answer](answer-reservation-evicts-conversations.md) make evictions rarer.
+The reports on [branches](branch-copies-whole-conversation.md) and on [the reserved answer](answer-reservation-evicts-conversations.md) make evictions rarer.

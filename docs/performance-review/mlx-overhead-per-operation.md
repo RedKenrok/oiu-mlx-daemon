@@ -49,6 +49,6 @@ A step of 1,000 to 2,000 operations would save roughly 0.1 to 2 ms (calculated, 
 
 Profile a decode and look for `needs_commit`, `config::get`, `wait_for_capacity` and `addCompletedHandler`. Remove [the coverage counters](coverage-in-release-builds.md) first, because they inflate these functions.
 
-## Plans
+## Related work
 
-The INT8 plan mentions MLX 0.33.0 only for its INT8 path. An update of MLX solves this report and [the Gated DeltaNet report](gated-delta-kernel-is-outdated.md) together.
+An update of MLX solves this report and [the Gated DeltaNet report](gated-delta-kernel-is-outdated.md) together.

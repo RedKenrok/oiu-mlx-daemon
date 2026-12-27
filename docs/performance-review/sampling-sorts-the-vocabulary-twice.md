@@ -43,6 +43,6 @@ The benchmark requests use temperature 0, so most documented speeds do not show 
 
 Time the sampler alone on 1, 2, 8 and 16 rows of 248,320 values. This needs no model. Then compare the edit request at the default temperature with temperature 0.
 
-## Plans
+## Related work
 
-No plan covers this. The rejected "drafting over the whole vocabulary" was about computing the scores of the head, not about sorting them.
+The rejected "drafting over the whole vocabulary" was about computing the scores of the head, not about sorting them.

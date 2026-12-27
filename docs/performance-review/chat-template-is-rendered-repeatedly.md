@@ -34,7 +34,3 @@ On the MacBook Air (M1, 8 GB), 117,193 tokens take 1.8 s to prepare, mostly in t
 ## How to measure
 
 A timer around each render, on a long recorded conversation with many tools.
-
-## Plans
-
-No plan covers this.

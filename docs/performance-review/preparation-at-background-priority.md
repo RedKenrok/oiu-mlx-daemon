@@ -39,6 +39,6 @@ A guess is that preparation becomes 2 to 3 times faster. This would affect the 0
 
 Compare `prepare=` for the same long request with the controller on and off, on a Mac that is otherwise idle.
 
-## Plans
+## Related work
 
-No plan covers this. [Architecture](../technical/architecture.md) describes the background priority as intended, but does not mention this cost.
+[Architecture](../technical/architecture.md) describes the background priority as intended, but does not mention this cost.

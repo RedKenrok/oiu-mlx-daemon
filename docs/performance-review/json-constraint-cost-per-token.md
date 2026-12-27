@@ -38,6 +38,6 @@ Guesses: 1 to 3 ms per token, against about 23 ms per Qwen4 step, and a pause of
 
 Time `process` and `ensureSize` in a unit test with made-up scores. This needs a tokenizer, but no model.
 
-## Plans
+## Related work
 
-No plan covers this. [Drafts inside JSON](constrained-requests-lose-drafts.md) need this work first.
+[Drafts inside JSON](constrained-requests-lose-drafts.md) need this work first.

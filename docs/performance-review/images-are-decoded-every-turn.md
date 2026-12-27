@@ -32,6 +32,6 @@ A guess is tens of milliseconds per screenshot and turn, plus the memory of the 
 
 `prepare=` for a conversation with 1, 5 and 10 screenshots.
 
-## Plans
+## Related work
 
-No plan covers this. The Muse Glimmer image plan adds a family that would use the same path.
+Every new model family with images uses the same path.

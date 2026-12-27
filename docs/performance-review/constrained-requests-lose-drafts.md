@@ -43,6 +43,6 @@ uio normally sends `tool_choice: auto`, which is not affected. Other clients and
 
 Decode speed of one tool request with `auto` and with `required`, on Qwen4 and Qwen3.8.
 
-## Plans
+## Related work
 
-No plan covers this. The Muse Glimmer plan adds forced calls and JSON output for that family, and it would inherit this cost.
+A new model family with forced calls and JSON output inherits this cost.

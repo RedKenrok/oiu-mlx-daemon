@@ -34,6 +34,6 @@ The tokenizer takes 4.7 to 4.8 s of the 13 s load (measured). How much of this i
 
 `TiktokenTokenizerTests` already prints the `cold=` and `cached=` times.
 
-## Plans
+## Related work
 
 The feature request [Loading the tokenizer and the model at the same time](../feature_request.md#loading-the-tokenizer-and-the-model-at-the-same-time) hides this time behind the model load. It does not make the load cheaper. If the load becomes short enough, that request may not be needed.

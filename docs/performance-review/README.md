@@ -1,6 +1,6 @@
 # Performance review
 
-These reports describe 26 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). None of the problems is solved by a current [plan](../plans/README.md) or [feature request](../feature_request.md). Each report names the plans that touch the same code.
+These reports describe 26 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
 
 **The evidence comes from reading code, not from running models.** Each number says whether it is measured (from [performance](../technical/performance.md), a patch note or an upstream pull request), calculated, or a guess. Measure a problem before you build a solution for it. Line numbers refer to commit `ac1c064` with all patches applied.
 
@@ -64,9 +64,9 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 ## Left out
 
-**Covered by a plan or feature request:**
+**Known separately:**
 
-- Rounding the dense projections and the shared expert to 8-bit, and a fused `gate + up + SiLU` kernel for Qwen3.8 ([INT8 plan](../plans/int8-prefill-more.md)).
+- Rounding the dense projections and the shared expert to 8-bit, and a fused `gate + up + SiLU` kernel for Qwen3.8.
 - Loading the tokenizer and the model at the same time, or keeping the tokenizer after an unload ([feature request](../feature_request.md#loading-the-tokenizer-and-the-model-at-the-same-time)).
 - Decode kernels for several tokens on Inkling 2 ([feature request](../feature_request.md#decode-kernels-for-several-tokens-on-inkling-2)).
 

@@ -36,7 +36,3 @@ Qwen3.5-4B and 9B take the slow path by default, because their `generation_confi
 ## How to measure
 
 Decode speed of Qwen3.5-4B with MTP at its default sampling, before and after. Repeat with `presence_penalty` 0 to see the upper limit. Add a unit test that the wrapper forwards the property.
-
-## Plans
-
-No plan covers this.

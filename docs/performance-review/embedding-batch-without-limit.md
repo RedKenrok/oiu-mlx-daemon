@@ -35,6 +35,6 @@ Calculated for 100 inputs, one of 8,000 tokens and 99 of 200: the inputs hold 27
 
 Total time and peak memory for 100 inputs of mixed length, before and after.
 
-## Plans
+## Related work
 
-No plan covers this. The batching feature request is about chat requests.
+The batching feature request is about chat requests.

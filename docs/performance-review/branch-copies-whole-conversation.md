@@ -46,6 +46,6 @@ The budget for older entries on a 32 GB Mac is 2 GB by default, so one branch ca
 
 A unit test without a model: fill a `KVCacheSimple` with 10,000 rows, branch at 100, append 10 rows, and read the row count. The expected result is 10,000 now and 356 after the fix.
 
-## Plans
+## Related work
 
-No plan covers this. The 8-bit cache for Qwen4 (`kv_bits = 8`) shrinks the waste, but does not remove it.
+The 8-bit cache for Qwen4 (`kv_bits = 8`) shrinks the waste, but does not remove it.

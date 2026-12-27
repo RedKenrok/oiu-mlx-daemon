@@ -4,10 +4,9 @@ These documentation files describe the application and its current state:
 - `docs/README.md`: user guides for available behaviour and workflows.
 - `docs/reference/README.md`: the exact HTTP API, settings, flags and log line.
 - `docs/technical/README.md`: implementation, development and measurement evidence.
-- `docs/plans/README.md`: plans in recommended implementation order, with the project goals and acceptance criteria.
 - `docs/feature_request.md`: ideas and open questions that still need a design.
 
-Update user guides for visible behaviour, reference pages for public contracts, and technical pages for internals. Keep unfinished work in plans. After a part of a plan has been implemented, move what it teaches into the other docs and remove that part from the plan. If the plan has been implemented in full, remove the plan file and any references to it.
+Update user guides for visible behaviour, reference pages for public contracts, and technical pages for internals. Plans for unfinished work live outside this repository, because they would differ per branch. Do not add plan files, and do not refer to plans in code or documentation. When a part of a plan is finished, move what it teaches into these docs.
 
 Rules:
 - Only use Python in `comparisons/`, where it is the reference side of comparisons with mlx-lm and `transformers`. For everything else, use the built-in tools you have access to.
