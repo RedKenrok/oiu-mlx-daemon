@@ -430,7 +430,7 @@ extension Engine {
                     category: .engine)
                 return nil
             }
-            guard Qwen4PromptKernels.int8Available else {
+            guard TensorUnits.isAvailable else {
                 log("int8_prefill needs an M5 or newer GPU; using 16-bit prefill", category: .engine)
                 return nil
             }
@@ -439,13 +439,15 @@ extension Engine {
         #endif
     }
 
-    /// Resolves the effective KV cache bit width for `family`. Qwen4's sparse attention reads 8-bit
-    /// rows only in the kernels of the speed patches, so a build without them keeps 16 bits.
+    /// Resolves the effective KV cache bit width for `family`. A family whose attention reads 8-bit rows
+    /// only in the kernels of the speed patches keeps 16 bits in a build without them.
     static func resolveKVBits(requested: Int?, family: any ModelFamily) -> Int? {
         guard let requested, requested == 8 else { return nil }
         #if OIU_REQUIRED_PATCHES_ONLY
-            if family.identifier == "qwen4" {
-                log("kv_bits = 8 on Qwen4 needs the speed patches; using a 16-bit KV cache", category: .engine)
+            if family.eightBitCacheNeedsSpeedPatches {
+                log(
+                    "kv_bits = 8 on \(family.displayName) needs the speed patches; using a 16-bit KV cache",
+                    category: .engine)
                 return nil
             }
         #endif
@@ -455,8 +457,8 @@ extension Engine {
 
     /// Allocates target KV cache layers for `model`, replacing plain `KVCacheSimple` layers with
     /// `QuantizedKVCache` from token zero when `kvBits` is configured so caches never change type
-    /// mid-conversation and remain compatible with segmented SSD storage. Qwen4 pairs that cache with
-    /// its indexer keys, which stay 16-bit because they decide which blocks attention reads.
+    /// mid-conversation and remain compatible with segmented SSD storage. A cache that must stay 16-bit
+    /// next to such a layer, such as Qwen4's indexer keys, says so itself (`FullPrecisionKVCache`).
     static func newTargetCache(
         for model: any LanguageModel, parameters: GenerateParameters?, kvBits: Int?
     ) throws -> [any KVCache] {
@@ -467,7 +469,7 @@ extension Engine {
             layers[index] = QuantizedKVCache(groupSize: groupSize, bits: kvBits)
         }
         #if !OIU_REQUIRED_PATCHES_ONLY
-            quantizeQwen4KeyValueCaches(layers, groupSize: groupSize)
+            quantizeListedKeyValueCaches(layers, groupSize: groupSize)
         #endif
         return layers
     }

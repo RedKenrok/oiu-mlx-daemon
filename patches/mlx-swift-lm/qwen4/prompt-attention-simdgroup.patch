@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 0cd0b1b..8526770 100644
+index 6098fda..5af2666 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -803,11 +803,19 @@ private final class Qwen4ExpQSAIndexer: Module {
@@ -855,7 +855,7 @@ index 0000000..5443a6e
 +    return (out[0], out[1])
 +}
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
-index 607a4d6..5d9efdc 100644
+index 93b354d..a7aff0b 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
 @@ -31,6 +31,13 @@ public struct Qwen4PromptKernels: OptionSet, Sendable, Hashable {
@@ -866,7 +866,7 @@ index 607a4d6..5d9efdc 100644
 +    /// units (M1 to M4), `attention` runs the `simdgroup_matrix` kernels of
 +    /// `Qwen4ExpPromptAttentionSimdgroup.swift`, which beat MLX.
 +    public static var recommended: Qwen4PromptKernels {
-+        qwen4ExpTensorUnits ? all.subtracting(.attention) : .all
++        TensorUnits.isAvailable ? all.subtracting(.attention) : .all
 +    }
 +
      /// Thread-safe holder for the active prompt-kernel mask.
@@ -1143,7 +1143,7 @@ index 0000000..90e8181
 +}
 diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionSimdgroupTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionSimdgroupTests.swift
 new file mode 100644
-index 0000000..1b199cc
+index 0000000..3e4344e
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen4ExpPromptAttentionSimdgroupTests.swift
 @@ -0,0 +1,412 @@
@@ -1287,7 +1287,7 @@ index 0000000..1b199cc
 +                .transposed(0, 2, 1, 3),
 +            dimensions: rotaryDims, traditional: false, base: 1e7, scale: 1, offset: offset)
 +        #expect(prepared.queries.shape == [1, heads, rows, dims])
-+        if qwen4ExpTensorUnits {
++        if TensorUnits.isAvailable {
 +            #expect(arrayEqual(prepared.queries, queries).item(Bool.self))
 +            #expect(arrayEqual(prepared.keys, keys).item(Bool.self))
 +        } else {
@@ -1475,7 +1475,7 @@ index 0000000..1b199cc
 +            let downQ = QuantizedSwitchLinear(sw.downProj, groupSize: 64, bits: bits, mode: .affine)
 +            eval(x, indices, gateQ, upQ, downQ)
 +
-+            if !qwen4ExpTensorUnits {
++            if !TensorUnits.isAvailable {
 +                #expect(
 +                    !qwen4ExpSupportsGatherGateUp(x, routes: experts * 32, gate: gateQ, up: upQ))
 +            }

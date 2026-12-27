@@ -42,4 +42,4 @@ The prompts of 21,004 and 31,580 tokens, and the kernel alone at 2,048 tokens.
 
 ## Related work
 
-`qwen4/prompt-gated-delta-net-kernels` speeds up the steps around this kernel, so the gains add up. INT8 prefill concerns the projections of this layer, not the recurrence.
+`common/gated-delta-net-prompt-kernels` speeds up the steps around this kernel, so the gains add up. INT8 prefill concerns the projections of this layer, not the recurrence.

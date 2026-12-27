@@ -1,0 +1,79 @@
+diff --git a/Libraries/MLXLMCommon/TensorUnits.swift b/Libraries/MLXLMCommon/TensorUnits.swift
+new file mode 100644
+index 0000000..6fc57de
+--- /dev/null
++++ b/Libraries/MLXLMCommon/TensorUnits.swift
+@@ -0,0 +1,33 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++
++/// The tensor units of a GPU (M5 and newer), which multiply matrices faster than its other cores.
++public enum TensorUnits {
++    /// Whether mlx runs its quantized matmuls on the GPU's tensor units, as
++    /// `metal::is_nax_available` decides it: macOS 26.2, and a GPU generation of 17 or more (18 for
++    /// a phone GPU), read from the architecture name such as `applegpu_g17s`.
++    public static let isAvailable: Bool = {
++        guard #available(macOS 26.2, iOS 26.2, tvOS 26.2, visionOS 26.2, *) else { return false }
++        return hasTensorUnits(architecture: GPU.deviceInfo().architecture)
++    }()
++
++    /// The generation part of `metal::is_nax_available` for one architecture name. It copies how
++    /// mlx's `Device` reads the name (device.cpp): the two characters before the last one are the
++    /// tens and the ones, a character that is not an ASCII digit counts as 0, and a last character
++    /// `p` marks a phone GPU. A cleaner parser, such as reading the number after `_g`, would be
++    /// wrong here: the NAX kernels must run exactly when mlx itself picks its NAX matmuls, because
++    /// their results are compared with mlx's step for step.
++    static func hasTensorUnits(architecture: String) -> Bool {
++        let name = Array(architecture.unicodeScalars)
++        var generation = 0
++        if name.count >= 3 {
++            for scalar in name[(name.count - 3) ..< (name.count - 1)] {
++                let digit = Int(scalar.value) - Int(UnicodeScalar("0").value)
++                generation = generation * 10 + ((0 ..< 10).contains(digit) ? digit : 0)
++            }
++        }
++        return generation >= (name.last == "p" ? 18 : 17)
++    }
++}
+diff --git a/Tests/MLXLMTests/TensorUnitsTests.swift b/Tests/MLXLMTests/TensorUnitsTests.swift
+new file mode 100644
+index 0000000..0471b93
+--- /dev/null
++++ b/Tests/MLXLMTests/TensorUnitsTests.swift
+@@ -0,0 +1,34 @@
++// Copyright © 2026 Apple Inc.
++
++import Testing
++
++@testable import MLXLMCommon
++
++/// Kernels for the tensor units must follow mlx's own choice of its NAX matmuls, so these names check
++/// that `TensorUnits.hasTensorUnits` reads an architecture name exactly as mlx does,
++/// including the odd names where a cleaner parser would disagree with mlx.
++@Suite struct TensorUnitsTests {
++
++    @Test(arguments: [
++        ("applegpu_g13g", false),
++        ("applegpu_g16s", false),
++        ("applegpu_g17g", true),
++        ("applegpu_g17s", true),
++        ("applegpu_g18d", true),
++        ("applegpu_g17p", false),
++        ("applegpu_g18p", true),
++        // mlx reads only the two characters before the last, so a three-digit generation
++        // gives its last two digits and a name without a letter shifts the digits.
++        ("applegpu_g100s", false),
++        ("applegpu_g117s", true),
++        ("applegpu_g17", false),
++        // A character that is not an ASCII digit counts as 0 in mlx.
++        ("applegpu_g2xs", true),
++        ("applegpu_gx7s", false),
++        ("g1", false),
++        ("", false),
++    ])
++    func generationIsReadAsMLXReadsIt(architecture: String, expected: Bool) {
++        #expect(TensorUnits.hasTensorUnits(architecture: architecture) == expected)
++    }
++}

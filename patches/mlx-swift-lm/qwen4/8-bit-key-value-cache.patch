@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index f2eab4a..6816740 100644
+index c7c7577..dcd8f20 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -1108,23 +1108,24 @@ private final class Qwen4ExpAttention: Module {
@@ -139,35 +139,19 @@ index f2eab4a..6816740 100644
                      indices: MLX.where(selection.valid, selection.tokens, Int32(-1))[0],
                      scale: scale),
                  axis: 0)
-@@ -2869,6 +2869,26 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2869,6 +2869,10 @@ package final class Qwen4ExpModelInner: Module {
      }
  }
  
-+/// Gives each empty Qwen4 attention layer of `caches` an 8-bit cache for its keys and values, and
-+/// returns how many layers changed. The indexer keys stay 16-bit: rounding them could change
-+/// which blocks attention reads. Other layers, also those of other models, are left alone.
-+@discardableResult
-+public func quantizeQwen4KeyValueCaches(_ caches: [any KVCache], groupSize: Int = 64) -> Int {
-+    var changed = 0
-+    for case let list as CacheList in caches {
-+        let leaves = KVCacheTree.leaves(in: [list], includingAuxiliary: true)
-+        guard leaves.count == 2, type(of: leaves[0].cache) == KVCacheSimple.self,
-+            leaves[0].cache.offset == 0, leaves[1].cache is Qwen4ExpIndexerKeyCache
-+        else { continue }
-+        list.mapChildren { child in
-+            type(of: child) == KVCacheSimple.self
-+                ? QuantizedKVCache(groupSize: groupSize, bits: 8) : child
-+        }
-+        changed += 1
-+    }
-+    return changed
-+}
++/// The attention kernels read an 8-bit cache, but rounded indexer keys could change which blocks
++/// attention reads.
++extension Qwen4ExpIndexerKeyCache: FullPrecisionKVCache {}
 +
  // MARK: - Checkpoint
  
  extension Qwen4ExpModelInner {
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
-index 9da6564..383a1e6 100644
+index 61c2aa6..616876c 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift
 @@ -1345,6 +1345,7 @@ private final class Qwen4ExpQSAKernels: Sendable {
@@ -382,7 +366,7 @@ index 0000000..0d311a8
 +
 +    """
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
-index cb0d96f..2273b57 100644
+index 68fc5b5..66cef75 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
 @@ -15,6 +15,7 @@ private final class NAXPromptAttentionKernels: Sendable {
@@ -640,7 +624,7 @@ index 5443a6e..4761622 100644
          threadGroup: (256, 1, 1),
 diff --git a/Tests/MLXLMTests/Qwen4ExpKeyValueCacheTests.swift b/Tests/MLXLMTests/Qwen4ExpKeyValueCacheTests.swift
 new file mode 100644
-index 0000000..ba3b05b
+index 0000000..245c096
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen4ExpKeyValueCacheTests.swift
 @@ -0,0 +1,166 @@
@@ -716,7 +700,7 @@ index 0000000..ba3b05b
 +        #expect(
 +            allClose(simdgroup, simdgroupReference, rtol: 1e-2, atol: 5e-3).item(Bool.self))
 +
-+        guard qwen4ExpTensorUnits else { return }
++        guard TensorUnits.isAvailable else { return }
 +        let nax = qwen4ExpBlockAttention(
 +            queries: queries, keys: stored.keys, values: stored.values,
 +            quantization: stored.quantization, blocks: blocks, first: first, scale: scale)
@@ -781,9 +765,9 @@ index 0000000..ba3b05b
 +            try Qwen4PromptKernels.withEnabled(kernels) {
 +                let cache = try model.newCache(parameters: nil)
 +                if eightBit {
-+                    #expect(quantizeQwen4KeyValueCaches(cache) == 1)
++                    #expect(quantizeListedKeyValueCaches(cache) == 1)
 +                    // A second call finds nothing left to change.
-+                    #expect(quantizeQwen4KeyValueCaches(cache) == 0)
++                    #expect(quantizeListedKeyValueCaches(cache) == 0)
 +                }
 +                var outputs = [MLXArray]()
 +                for range in [0 ..< 100, 100 ..< 300, 300 ..< 301, 301 ..< 302, 302 ..< 304] {

@@ -15,7 +15,6 @@ Each hyper-connection of a prompt step ran as seven passes: the previous branch'
 
 ## Checks
 
-- `Qwen4ExpTensorUnitsTests` checks a table of architecture names, including odd ones such as `applegpu_g100s` and `applegpu_g2xs`, against MLX's reading.
 
 - All kernels gave the same outputs as the MLX path, bit for bit, in 200 of 200 calls of a real prompt.
 - The greedy answers to an 8,175-token and a 1,007-token prompt did not change.

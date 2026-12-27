@@ -28,6 +28,8 @@ public struct Qwen4Family: ModelFamily, Equatable, Sendable {
     /// hyper-connection and output projections carry the routing and outlier risks of rounding, and
     /// the shared expert is 8-bit in groups of 128, which the kernel does not read.
     public var int8PrefillPath: Int8PrefillPath? { .experts }
+    /// The sparse attention reads single rows of the cache, which MLX's own attention does not do.
+    public var eightBitCacheNeedsSpeedPatches: Bool { true }
 
     /// Maps `developer` at index 0 to `system`, later `system`/`developer` to `user`, and tool-call
     /// argument JSON strings to ordered objects.

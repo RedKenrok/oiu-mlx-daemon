@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 8526770..63626c3 100644
+index 5af2666..0aab97a 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -807,12 +807,13 @@ private final class Qwen4ExpQSAIndexer: Module {
@@ -70,7 +70,7 @@ index 8526770..63626c3 100644
          let useSimdgroupAttention =
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
 new file mode 100644
-index 0000000..cb0d96f
+index 0000000..68fc5b5
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
 @@ -0,0 +1,635 @@
@@ -421,7 +421,7 @@ index 0000000..cb0d96f
 +func qwen4ExpSupportsBlockAttention(
 +    heads: Int, kvHeads: Int, dims: Int, ratio: Int, dtype: DType
 +) -> Bool {
-+    qwen4ExpTensorUnits && dtype == .bfloat16 && dims == 256 && ratio == 4 && kvHeads > 0
++    TensorUnits.isAvailable && dtype == .bfloat16 && dims == 256 && ratio == 4 && kvHeads > 0
 +        && heads % kvHeads == 0 && heads / kvHeads >= 8 && heads / kvHeads <= 16
 +}
 +
@@ -692,7 +692,7 @@ index 0000000..cb0d96f
 +
 +/// Whether ``qwen4ExpBlockScores(queries:keys:)`` runs.
 +func qwen4ExpSupportsBlockScores(queries: MLXArray, keys: MLXArray) -> Bool {
-+    qwen4ExpTensorUnits && queries.dtype == keys.dtype
++    TensorUnits.isAvailable && queries.dtype == keys.dtype
 +        && (queries.dtype == .bfloat16 || queries.dtype == .float16) && queries.dim(-1) % 16 == 0
 +}
 +
@@ -710,7 +710,7 @@ index 0000000..cb0d96f
 +        outputDTypes: [.float32])[0]
 +}
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
-index 5d9efdc..74d0cc3 100644
+index a7aff0b..8564e4f 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift
 @@ -31,12 +31,11 @@ public struct Qwen4PromptKernels: OptionSet, Sendable, Hashable {
@@ -721,7 +721,7 @@ index 5d9efdc..74d0cc3 100644
 -    /// units (M1 to M4), `attention` runs the `simdgroup_matrix` kernels of
 -    /// `Qwen4ExpPromptAttentionSimdgroup.swift`, which beat MLX.
 -    public static var recommended: Qwen4PromptKernels {
--        qwen4ExpTensorUnits ? all.subtracting(.attention) : .all
+-        TensorUnits.isAvailable ? all.subtracting(.attention) : .all
 -    }
 +    /// The kernels that read a prompt faster than MLX's own path on this GPU. With tensor units
 +    /// (M5 and newer), `attention` runs the NAX kernels of `Qwen4ExpPromptAttentionNAX.swift`;
@@ -732,7 +732,7 @@ index 5d9efdc..74d0cc3 100644
      /// Thread-safe holder for the active prompt-kernel mask.
      private final class Box: @unchecked Sendable {
 diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
-index 90e8181..89919ba 100644
+index 90e8181..04dd83a 100644
 --- a/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
 +++ b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
 @@ -7,11 +7,11 @@ import Testing
@@ -760,7 +760,7 @@ index 90e8181..89919ba 100644
 -        defer { Qwen4PromptKernels.enabled = saved }
 -        Qwen4PromptKernels.enabled = .all
 -        print("gpu \(GPU.deviceInfo().architecture) backend simdgroup")
-+        let backend = qwen4ExpTensorUnits ? "nax" : "simdgroup"
++        let backend = TensorUnits.isAvailable ? "nax" : "simdgroup"
 +        print("gpu \(GPU.deviceInfo().architecture) backend \(backend)")
          for rows in [512, 2048] {
              for cached in [0, 20000] {
@@ -772,20 +772,20 @@ index 90e8181..89919ba 100644
 -                let sgScores = milliseconds {
 -                    [qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)]
 +                let fastScores = milliseconds {
-+                    [qwen4ExpTensorUnits
++                    [TensorUnits.isAvailable
 +                        ? qwen4ExpBlockScores(queries: indexQueries, keys: pooled)
 +                        : qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)]
                  }
 -                let scores = qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)
 +                let scores =
-+                    qwen4ExpTensorUnits
++                    TensorUnits.isAvailable
 +                    ? qwen4ExpBlockScores(queries: indexQueries, keys: pooled)
 +                    : qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)
                  eval(scores)
 -                let sgTop = milliseconds {
 -                    [qwen4ExpSimdgroupBlockTopK(scores, picks: topCount, first: cached, ratio: ratio)]
 +                let fastTop = milliseconds {
-+                    [qwen4ExpTensorUnits
++                    [TensorUnits.isAvailable
 +                        ? qwen4ExpBlockTopK(scores, picks: topCount, first: cached, ratio: ratio)
 +                        : qwen4ExpSimdgroupBlockTopK(
 +                            scores, picks: topCount, first: cached, ratio: ratio)]
@@ -808,7 +808,7 @@ index 90e8181..89919ba 100644
 -                let blocks = qwen4ExpSimdgroupBlockTopK(
 -                    scores, picks: topCount, first: cached, ratio: ratio)
 +                let blocks =
-+                    qwen4ExpTensorUnits
++                    TensorUnits.isAvailable
 +                    ? qwen4ExpBlockTopK(scores, picks: topCount, first: cached, ratio: ratio)
 +                    : qwen4ExpSimdgroupBlockTopK(
 +                        scores, picks: topCount, first: cached, ratio: ratio)
@@ -824,7 +824,7 @@ index 90e8181..89919ba 100644
 -                        queries: queries, keys: keys, values: values, blocks: blocks, first: cached,
 -                        scale: scale)]
 +                func runFastAttention(_ picked: MLXArray) -> MLXArray {
-+                    qwen4ExpTensorUnits
++                    TensorUnits.isAvailable
 +                        ? qwen4ExpBlockAttention(
 +                            queries: queries, keys: keys, values: values, blocks: picked,
 +                            first: cached, scale: scale)
@@ -871,7 +871,7 @@ index 90e8181..89919ba 100644
 -                    let clustered = qwen4ExpSimdgroupBlockTopK(
 -                        clusteredScores, picks: topCount, first: cached, ratio: ratio)
 +                    let clustered =
-+                        qwen4ExpTensorUnits
++                        TensorUnits.isAvailable
 +                        ? qwen4ExpBlockTopK(
 +                            clusteredScores, picks: topCount, first: cached, ratio: ratio)
 +                        : qwen4ExpSimdgroupBlockTopK(
@@ -907,7 +907,7 @@ index 90e8181..89919ba 100644
 \ No newline at end of file
 diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionNAXTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionNAXTests.swift
 new file mode 100644
-index 0000000..a3c879d
+index 0000000..f283969
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen4ExpPromptAttentionNAXTests.swift
 @@ -0,0 +1,129 @@
@@ -925,7 +925,7 @@ index 0000000..a3c879d
 +
 +    /// The block scores equal the float32 sum over heads of relu(q.k) / sqrt(D).
 +    @Test func blockScoresMatchFloat32Reference() {
-+        guard qwen4ExpTensorUnits else { return }
++        guard TensorUnits.isAvailable else { return }
 +        MLXRandom.seed(83)
 +        let heads = 4
 +        let rows = 37
@@ -945,7 +945,7 @@ index 0000000..a3c879d
 +    /// Each row picks its highest-scoring visible blocks in ascending order, or every visible
 +    /// block when it sees no more than it picks.
 +    @Test func blockTopKPicksTheHighestVisibleBlocksInOrder() {
-+        guard qwen4ExpTensorUnits else { return }
++        guard TensorUnits.isAvailable else { return }
 +        MLXRandom.seed(89)
 +        let rows = 24
 +        let blocks = 40
@@ -977,7 +977,7 @@ index 0000000..a3c879d
 +    /// 16 heads per kv head; both ends of that range and an odd row count are checked.
 +    @Test(arguments: [(16, 14), (16, 15), (32, 14)])
 +    func blockAttentionMatchesGatheredReference(heads: Int, rows: Int) {
-+        guard qwen4ExpTensorUnits else { return }
++        guard TensorUnits.isAvailable else { return }
 +        MLXRandom.seed(97)
 +        let kvHeads = 2
 +        let dims = 256
