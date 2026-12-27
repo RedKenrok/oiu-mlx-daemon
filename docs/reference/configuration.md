@@ -132,6 +132,13 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 
 Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), MTP drafter caches, and the attention layers of Inkling 2 stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. That takes the cache from 23,200 to 13,600 bytes per token (-41.4%). A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. On Qwen4, 8 bits changed no top token with a clear lead over 128 answer tokens, and long prompts were read 5 to 13% faster ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)). On the Mac mini (M6, 32 GB), its calibrated context window is 210,944 tokens at 8 bits and 122,880 at 16 bits. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
 
+**Recommended for Qwen4.** On an M5 or newer Mac, set 8 bits for Qwen4 and calibrate again. The default stays 16 bits, because one setting covers all models and others get slower. The speed on M1 to M4 is not measured.
+
+```toml
+[models."Qwen4-35B-A3B-oQ4e-mtp"]
+kv_bits = 8
+```
+
 On an 8 GB Mac with `Qwen3.5-4B-OptiQ-4bit` (`mtp = false`), `kv_bits = 8` cuts attention KV bytes per token by 46.9% and raises the calibrated `context_window` from `31,744` tokens to **`76,800` tokens** (2.42x, enabled by 64-row query tiling in `required/0007` for `head_dim = 256` prefill).
 
 Measured drift against 16-bit KV caches (teacher forcing across agent, file-edit, and story prompts on the MacBook Air (M1, 8 GB), `mlx-swift-lm` `dd9d655b`):

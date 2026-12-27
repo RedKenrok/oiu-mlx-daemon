@@ -18,15 +18,14 @@ uio should reach a large local model that is fast and that costs almost no memor
 
 All code and automated tests for these items are complete. Only checks that need another checkpoint, `tailscale serve` or another network remain:
 
-1. [Remaining checks](remaining-checks.md): holds the checks that need a Gemma checkpoint, a request-preparation timing at long context, and the checks of `tailscale serve` and of a change of Wi-Fi network.
+1. [Remaining checks](remaining-checks.md): holds the checks that need a Gemma checkpoint, a request-preparation timing at long context, the speed of an 8-bit Qwen4 cache on M1 to M4, and the checks of `tailscale serve` and of a change of Wi-Fi network.
 
 ## Unimplemented feature plans
 
-1. [An 8-bit KV cache for Qwen4](kv-quantization-qwen4.md): the choice whether to recommend `kv_bits = 8` for Qwen4.
-2. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts at least 10% faster and can become the default on M5 and newer GPUs.
-3. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
-4. [Muse Glimmer 1.5 for text, tools and reasoning](muse-glimmer-family.md): a model family for tool-call arguments, reasoning effort, forced tool calls and structured output. Starts after the investigation below.
-5. [Images for Muse Glimmer 1.5](muse-glimmer-images.md): the image size rule, the placeholder markers and the pixel preparation patch. Follows the family plan.
+1. [More INT8 prefill for Qwen4](int8-prefill-more.md): round the dense projections and the shared expert too, plus fused dense `gate + up + SiLU` prefill for Qwen3.8-27B, so that `int8_prefill` reads long prompts at least 10% faster and can become the default on M5 and newer GPUs.
+2. [A performance table in the README](readme-performance.md): automated comparison script and README summary table for oiu, oiu (`PATCH_SET=required`), and oMLX on three checkpoints.
+3. [Muse Glimmer 1.5 for text, tools and reasoning](muse-glimmer-family.md): a model family for tool-call arguments, reasoning effort, forced tool calls and structured output. Starts after the investigation below.
+4. [Images for Muse Glimmer 1.5](muse-glimmer-images.md): the image size rule, the placeholder markers and the pixel preparation patch. Follows the family plan.
 
 Completed work belongs in the [technical documentation](../technical/README.md), with measurements in [performance](../technical/performance.md). Remove completed items from each plan, and remove a finished plan and its references.
 
