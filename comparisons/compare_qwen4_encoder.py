@@ -11,7 +11,7 @@ cache directory (`tokenizers/*.json`), and TEMPLATE is the Jinja file that
 `oiu models template` saves. Neither ships with the checkpoint.
 
 With `--official-tokens DIRECTORY` first, it also writes the official token IDs
-of each request to DIRECTORY/NAME.json. Qwen4SegmentTests compares oiu's own
+of each request to DIRECTORY/NAME.json. Qwen4SegmentTokenTests compares oiu's own
 tokens with those files. Use a directory under the cache directory.
 """
 
