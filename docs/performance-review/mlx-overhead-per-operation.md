@@ -47,7 +47,7 @@ A step of 1,000 to 2,000 operations would save roughly 0.1 to 2 ms (calculated, 
 
 ## How to measure
 
-Profile a decode and look for `needs_commit`, `config::get`, `wait_for_capacity` and `addCompletedHandler`. Remove [the coverage counters](coverage-in-release-builds.md) first, because they inflate these functions.
+Profile a decode and look for `needs_commit`, `config::get`, `wait_for_capacity` and `addCompletedHandler`. Use the program from `make build`, because code-coverage counters inflate these functions.
 
 ## Related work
 

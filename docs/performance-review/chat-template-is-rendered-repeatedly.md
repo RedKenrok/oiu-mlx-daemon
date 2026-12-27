@@ -2,34 +2,28 @@
 
 | | |
 | --- | --- |
-| Expected impact | Medium |
-| Confidence | High on the repeated work, medium on the gain |
-| Size of the change | Small to medium |
+| Expected impact | Low on an M6, not measured on an M1 |
+| Confidence | High on the repeated work, low on the gain |
+| Size of the change | Medium |
 | Affects | Every request on the segmented path |
 
 ## Problem
 
 One request renders the chat template several times: the full prompt, the prompt without the generation prompt, a copy with markers, the part up to the last user message, and the stable start. The first three each cover the whole conversation.
 
-Two further costs come on top. The render with markers prepares the messages and tool schemas again. The segmenter also builds eight variants of every string, including two JSON encodings, before it tries the first one. The first variant usually matches.
-
 ## Where
 
-- `Sources/OIUPrompt/PromptRenderer.swift:185, 187, 201, 365, 381`: the renders.
-- `Sources/OIUPrompt/PromptRenderer.swift:479`: the second preparation.
-- `Sources/OIUPrompt/PromptSegmenter.swift:248-273`: `dataCandidates` builds all variants at once.
+`Sources/OIUPrompt/PromptRenderer.swift`: every call of `renderPrepared` and `renderText` while one request is prepared.
 
 ## Expected impact
 
-On the MacBook Air (M1, 8 GB), 117,193 tokens take 1.8 s to prepare, mostly in the chat template (measured). Removing half of the renders could save up to about half of that part (guess).
+All of the preparation takes 0.18 to 0.19 s for 207,555 tokens on the Mac mini (M6, 32 GB) ([measured](../technical/performance.md#turn-cache)). The renders are only a part of this, and that part is not known. The MacBook Air (M1, 8 GB) needs a new measurement.
 
-## Possible solutions
+## Possible solution
 
-1. **Build the variants one at a time**, with the original text first. The order must stay the same.
-2. **Pass the prepared context to the render with markers.** This removes the double conversion.
-3. **Derive the other positions from one render with markers.** This gains the most, but every cut position must stay the same.
+**Derive the other positions from one render with markers.** Every cut position must stay the same.
 
-**Risk.** Low for 1 and 2. A wrong position in 3 changes where the cache is cut, so the checks in [correctness](../technical/correctness.md) apply.
+**Risk.** A wrong position changes where the cache is cut, so the checks in [correctness](../technical/correctness.md) apply.
 
 ## How to measure
 

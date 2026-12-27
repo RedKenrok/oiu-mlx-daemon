@@ -24,7 +24,7 @@ Each item below is real, but its expected gain is low. The reviewers estimate ea
 
 **Problem.** The Release build compiles the C++ code of MLX with `-Os`. `make test` sets `GCC_OPTIMIZATION_LEVEL=2`, but `make build` does not. The effect is probably small, because it touches only CPU work.
 
-**Solutions.** Set `GCC_OPTIMIZATION_LEVEL` to 2 or 3 in `make build`. Measure this apart from [the coverage counters](coverage-in-release-builds.md). CPU arithmetic can round differently, so the checks in [correctness](../technical/correctness.md) apply.
+**Solutions.** Set `GCC_OPTIMIZATION_LEVEL` to 2 or 3 in `make build`. CPU arithmetic can round differently, so the checks in [correctness](../technical/correctness.md) apply.
 
 ## Each custom kernel call copies its source text
 

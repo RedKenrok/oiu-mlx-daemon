@@ -497,6 +497,8 @@ extension Server {
     /// Computes embeddings for `POST /v1/embeddings` through the shared GPU scheduler.
     private func embeddings(body: Data, writer: ResponseWriter, bodyLease: BodyBudgetLease? = nil) async {
         let received: ContinuousClock.Instant = .now
+        priorityController.workStarted()
+        defer { priorityController.workFinished() }
         do {
             let result = try await makeRequestCoordinator().executeEmbeddings(
                 body: body, bodyLease: bodyLease, received: received)
@@ -517,6 +519,8 @@ extension Server {
 
     /// Counts rendered prompt tokens for `POST /v1/messages/count_tokens` without queueing or loading weights.
     private func countTokens(body: Data, writer: ResponseWriter, bodyLease: BodyBudgetLease? = nil) async {
+        priorityController.workStarted()
+        defer { priorityController.workFinished() }
         do {
             let inputTokens = try await makeRequestCoordinator().countTokens(body: body, bodyLease: bodyLease)
             await writer.json(status: 200, .object(["input_tokens": .int(inputTokens)]))
@@ -557,6 +561,9 @@ extension Server {
         parts: RequestPartsBox? = nil, bodyLease: BodyBudgetLease? = nil, format: APIFormat
     ) async {
         let received: ContinuousClock.Instant = .now
+        // Preparing a long prompt takes noticeable time, and so can the last frames. Both lie outside the slot of the request.
+        priorityController.workStarted()
+        defer { priorityController.workFinished() }
         let prepared: RequestCoordinator.PreparedGeneration
         let response: any GenerationResponse
         let outcome: RequestCoordinator.Outcome

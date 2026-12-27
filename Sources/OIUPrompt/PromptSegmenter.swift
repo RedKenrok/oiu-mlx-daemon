@@ -203,10 +203,12 @@ enum PromptSegmenter {
             guard let original = originals[markers[index]] else { return nil }
             let nextControl = controls[index + 1]
             let isLast = index == markers.count - 1
-            let candidates = dataCandidates(for: original, followedByEmptyControl: nextControl.isEmpty && !isLast)
+            let variants = DataVariant.ordered(followedByEmptyControl: nextControl.isEmpty && !isLast)
 
             var matchedEnd: String.Index?
-            for candidate in candidates {
+            // Usually the first variant matches, so each one is built only when it is needed.
+            for variant in variants {
+                let candidate = variant.text(of: original)
                 guard text.utf8[cursor...].starts(with: candidate.utf8) else { continue }
                 let afterData = text.utf8.index(cursor, offsetBy: candidate.utf8.count)
                 guard text.utf8[afterData...].starts(with: nextControl.utf8) else { continue }
@@ -243,33 +245,33 @@ enum PromptSegmenter {
         return true
     }
 
-    /// Returns the exact, trimmed, and JSON-escaped candidate strings that a template may emit
-    /// for `original`, deduplicated in priority order.
-    private static func dataCandidates(for original: String, followedByEmptyControl: Bool) -> [String] {
-        let trimBoth = trimmed(original, leading: true, trailing: true)
-        let trimLeading = trimmed(original, leading: true, trailing: false)
-        let trimTrailing = trimmed(original, leading: false, trailing: true)
-        let jsonQuoted = OrderedJSON.string(original).serialized
-        let jsonInterior = String(jsonQuoted.dropFirst().dropLast())
-        let trimJsonQuoted = OrderedJSON.string(trimBoth).serialized
-        let trimJsonInterior = String(trimJsonQuoted.dropFirst().dropLast())
+    /// The ways in which a template may write a data string.
+    private enum DataVariant {
+        case original, trimmed, trimmedLeading, trimmedTrailing
+        case jsonInterior, jsonQuoted, trimmedJSONInterior, trimmedJSONQuoted
 
-        let ordered =
-            followedByEmptyControl
-            ? [
-                original, trimLeading, trimTrailing, trimBoth, jsonInterior, jsonQuoted, trimJsonInterior,
-                trimJsonQuoted,
-            ]
-            : [
-                original, trimBoth, trimLeading, trimTrailing, jsonInterior, jsonQuoted, trimJsonInterior,
-                trimJsonQuoted,
-            ]
-        var seen: Set<String> = []
-        var unique: [String] = []
-        for candidate in ordered where seen.insert(candidate).inserted {
-            unique.append(candidate)
+        /// The variants in the order in which they are tried. With no control text to mark the end, the longer ones come first.
+        static func ordered(followedByEmptyControl: Bool) -> [DataVariant] {
+            let plain: [DataVariant] =
+                followedByEmptyControl
+                ? [.original, .trimmedLeading, .trimmedTrailing, .trimmed]
+                : [.original, .trimmed, .trimmedLeading, .trimmedTrailing]
+            return plain + [.jsonInterior, .jsonQuoted, .trimmedJSONInterior, .trimmedJSONQuoted]
         }
-        return unique
+
+        /// Writes `original` in this way.
+        func text(of original: String) -> String {
+            switch self {
+            case .original: original
+            case .trimmed: PromptSegmenter.trimmed(original)
+            case .trimmedLeading: PromptSegmenter.trimmed(original, trailing: false)
+            case .trimmedTrailing: PromptSegmenter.trimmed(original, leading: false)
+            case .jsonInterior: String(OrderedJSON.string(original).serialized.dropFirst().dropLast())
+            case .jsonQuoted: OrderedJSON.string(original).serialized
+            case .trimmedJSONInterior: DataVariant.jsonInterior.text(of: PromptSegmenter.trimmed(original))
+            case .trimmedJSONQuoted: DataVariant.jsonQuoted.text(of: PromptSegmenter.trimmed(original))
+            }
+        }
     }
 
     /// Trims whitespace and newlines as Jinja's `trim` filter does.

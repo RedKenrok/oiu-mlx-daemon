@@ -58,11 +58,11 @@ final class IdleMonitor: Sendable {
 }
 
 /// Controls macOS background priority (`PRIO_DARWIN_BG`) so an idle daemon that only answers
-/// metadata or waits for its exit does not claim full CPU and disk priority, while an admitted
-/// generation immediately restores interactive priority before loading weights or reading prompts.
+/// metadata or waits for its exit does not claim full CPU and disk priority. Each request that needs
+/// the CPU or the GPU restores normal priority from its first parsing step to its last response frame.
 final class ProcessPriorityController: Sendable {
     private struct State {
-        var activeGenerations = 0
+        var activeWork = 0
         var inBackground = false
         var enabled = false
     }
@@ -88,11 +88,11 @@ final class ProcessPriorityController: Sendable {
         return errno == 0 && value != 0
     }
 
-    /// Enables idle background lowering (entering background immediately if no generation is active).
+    /// Enables idle background lowering (entering background immediately if no request is being worked on).
     func enable() {
         let shouldEnter = state.withLockedValue { current -> Bool in
             current.enabled = true
-            guard current.activeGenerations == 0, !current.inBackground else { return false }
+            guard current.activeWork == 0, !current.inBackground else { return false }
             current.inBackground = true
             return true
         }
@@ -110,10 +110,10 @@ final class ProcessPriorityController: Sendable {
         if shouldRestore { applyPriority(false) }
     }
 
-    /// Marks a generation as admitted, clearing `PRIO_DARWIN_BG` immediately before model load.
-    func generationAdmitted() {
+    /// Marks the start of work for a request, and clears `PRIO_DARWIN_BG`. Claims can be nested.
+    func workStarted() {
         let shouldRestore = state.withLockedValue { current -> Bool in
-            current.activeGenerations += 1
+            current.activeWork += 1
             guard current.inBackground else { return false }
             current.inBackground = false
             return true
@@ -121,11 +121,11 @@ final class ProcessPriorityController: Sendable {
         if shouldRestore { applyPriority(false) }
     }
 
-    /// Marks a generation as completed, re-entering `PRIO_DARWIN_BG` once no generations remain.
-    func generationCompleted() {
+    /// Marks the end of work for a request, and enters `PRIO_DARWIN_BG` again once no work remains.
+    func workFinished() {
         let shouldEnter = state.withLockedValue { current -> Bool in
-            current.activeGenerations = max(0, current.activeGenerations - 1)
-            guard current.enabled, current.activeGenerations == 0, !current.inBackground else { return false }
+            current.activeWork = max(0, current.activeWork - 1)
+            guard current.enabled, current.activeWork == 0, !current.inBackground else { return false }
             current.inBackground = true
             return true
         }
