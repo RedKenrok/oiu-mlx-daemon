@@ -282,7 +282,7 @@ public final class DaemonState: Sendable {
             "# HELP oiu_segmentation_fallbacks_total Prompts that fell back from segmented encoding.",
             "# TYPE oiu_segmentation_fallbacks_total counter",
             "oiu_segmentation_fallbacks_total \(values.segmentationFallbacks)",
-            "# HELP oiu_loop_stops_total Generations stopped by the 200-token loop detector.",
+            "# HELP oiu_loop_stops_total Generations stopped by the loop detector.",
             "# TYPE oiu_loop_stops_total counter",
             "oiu_loop_stops_total \(counters.loopStops)",
             "# HELP oiu_model_loads_total Model weight loads completed.",

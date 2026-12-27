@@ -288,7 +288,7 @@ req=req_4f2a8c19e0b1 request queue=0.00s prompt=20510 reused=19870 prefill=6.10s
 | `prefill` | Seconds spent reading the rest of the prompt. |
 | `generated`, `reasoning` | Generated tokens, and how many of them were reasoning. |
 | `decode` | Generated tokens per second. |
-| `finish` | `stop`, `length`, `loop` (exact 200-token repeat stopped by the loop detector; sent to clients as `length` / `max_tokens`) or `tool_calls`. When the client left during generation, the line ends with `(client left)`. |
+| `finish` | `stop`, `length`, `loop` (the response repeated one block of tokens back to back, and the loop detector stopped it; sent to clients as `length` / `max_tokens`) or `tool_calls`. When the client left during generation, the line ends with `(client left)`. |
 | `drafts` | Only with the MTP head: the guessed tokens the model accepted, and all guessed tokens, copies included. |
 | `copies` | Only when a step checked a copy: the copied tokens the model accepted, and the copied tokens. |
 | `cache` | `miss` when nothing was reused. `hit` when the request continues a cache entry. `branch` when the request reuses the start of an entry that another conversation, or an earlier form of this one, still needs, so the request works on a copy. `disk` when the request continues an entry read from the SSD cache. |

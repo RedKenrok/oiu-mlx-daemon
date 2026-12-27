@@ -63,7 +63,7 @@ The request body may be at most 256 MiB on the Unix socket and at most 32 MiB on
 | `response_format` | Honoured | `{"type": "text"}` leaves output unconstrained. `{"type": "json_object"}` constrains visible answer tokens to a valid RFC 8259 JSON object. `{"type": "json_schema", "json_schema": {"name": "...", "schema": {...}, "strict": ...}}` constrains visible answer tokens to the core JSON Schema subset (`type`, `properties`, `required`, `additionalProperties`, `enum`, `const`, `items`, `anyOf`, `oneOf`, and local `#/` `$ref`/`$defs`) while leaving `<think>` reasoning unconstrained and skipping MTP for that request. For Muse Glimmer, the limit starts in the message to the user, after one optional reasoning message, and its template also writes the JSON schema into the prompt. |
 | `parallel_tool_calls`, `user`, `metadata` | Ignored | Harmless metadata accepted without changing generation. |
 
-A built-in loop detector also stops generation with `finish_reason` `length` (logged as `finish=loop`) if the last 200 generated tokens repeat an earlier 200-token generated window exactly.
+A built-in loop detector also stops generation with `finish_reason` `length` (logged as `finish=loop`). It stops when the response ends in the same block of tokens at least three times in a row, the repeats together have at least 200 tokens, and the block has at most 1,000 tokens. The same text twice, or with other text in between, does not count as a loop.
 
 ### How the messages are rendered
 
@@ -130,7 +130,7 @@ Serves the Anthropic Messages API using the same engine, queue, prompt renderer 
 
 - Streaming sends HTTP 200 SSE headers immediately after admission, `ping` events every 15 seconds while waiting or reading the prompt, `message_start` with the expected `cache_read_input_tokens` and `input_tokens` split once the turn acquires the model lock and plans cache reuse, `content_block_start`, `content_block_delta` (`thinking_delta`, `signature_delta`, `text_delta`, `input_json_delta`) and `content_block_stop` for each block in index order, then `message_delta` and `message_stop`.
 - Every `thinking` block carries a non-empty opaque `signature` (sent via `signature_delta` when streaming) so clients such as uio can replay turns. Incoming signatures are accepted without verification.
-- `stop_reason` is `max_tokens` when the token limit or the 200-token loop detector cut the answer off, also when the answer has tool calls. Otherwise it is `tool_use` when the answer has tool calls, `stop_sequence` when a `stop_sequences` string matched (with `stop_sequence` naming the matched string), and `end_turn` in all other cases.
+- `stop_reason` is `max_tokens` when the token limit or the loop detector cut the answer off, also when the answer has tool calls. Otherwise it is `tool_use` when the answer has tool calls, `stop_sequence` when a `stop_sequences` string matched (with `stop_sequence` naming the matched string), and `end_turn` in all other cases.
 - A cut-off answer never holds a finished version of a call that was still open. In a stream, the `input_json_delta` events of that call stop where the model stopped, and its block closes before `message_delta`. A single JSON response leaves the call out.
 - Usage splits uncached and cached prompt tokens so total input is their sum: `input_tokens` is `prompt_tokens - cached_tokens`, `cache_read_input_tokens` is `cached_tokens`, `cache_creation_input_tokens` is `0`, and `output_tokens` is the generated token count.
 
