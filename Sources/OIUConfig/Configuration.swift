@@ -612,7 +612,10 @@ public struct Configuration: Sendable {
         if old.temperature != new.temperature { record("temperature") }
         if old.queueSize != new.queueSize { record("queue_size") }
         if old.socket != new.socket { record("socket") }
-        if old.prefillStepSize != new.prefillStepSize { record("prefill_step_size") }
+        // A set value also replaces the shorter default of large dense models, so setting the general default changes those models.
+        let wasDefault = (old.sources["prefill_step_size"] ?? "default") == "default"
+        let isDefault = (new.sources["prefill_step_size"] ?? "default") == "default"
+        if old.prefillStepSize != new.prefillStepSize || wasDefault != isDefault { record("prefill_step_size") }
         if old.idleSeconds != new.idleSeconds { record("idle_seconds") }
         if old.modelIdleSeconds != new.modelIdleSeconds { record("model_idle_seconds") }
         if old.preload != new.preload { record("preload") }

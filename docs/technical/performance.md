@@ -14,7 +14,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
-| Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.7 to 9.1 tok/s, level with oMLX. A long prompt takes 16 to 24% less time than in oMLX | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
+| Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.7 to 9.1 tok/s, level with oMLX. A long prompt took 16 to 24% less time than in oMLX on the same day, and oMLX varies by about as much between days | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
 | Qwen4 8-bit KV cache | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Context window 210,944 instead of 122,880 tokens, and long prompts 5 to 13% faster | [Qwen4 with an 8-bit cache](#qwen4-with-an-8-bit-cache) |
@@ -450,7 +450,7 @@ Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `qwen35/fused-pro
 
 ## What the speed patches gain
 
-A build with only the required patches (`make PATCH_SET=required build`) against the normal build, on the Mac mini (M6, 32 GB) (22 December 2026, one run each). The long prompts are 22,358 tokens on Qwen4 and 8,450 on Qwen3.8:
+A build with only the required patches (`make PATCH_SET=required build`) against the normal build, on the Mac mini (M6, 32 GB) (22 December 2026, one run each). The long prompts are 22,358 tokens on Qwen4 and 8,450 on Qwen3.8, both in steps of 2,048 tokens:
 
 | Model | Build | Story | Paragraph | Edit | Story, temperature 0.7 | Long prompt |
 |---|---|---|---|---|---|---|
@@ -463,7 +463,7 @@ On Qwen4, long prompts are 34% faster and an edit decodes twice as fast. On Qwen
 
 ## Long contexts with 16-bit and 8-bit caches
 
-One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (22 December 2026):
+One prompt of source code per row, in steps of 2,048 tokens and without drafts, on the Mac mini (M6, 32 GB) (22 December 2026):
 
 | Model | Prompt tokens | `kv_bits` | Prefill | Decode (tok/s) | Footprint after |
 |---|---|---|---|---|---|
@@ -519,7 +519,7 @@ The main agent did not compact its context in either run. The difference in time
 
 ## Calibration
 
-`oiu calibrate --dry-run` on Qwen3.5-4B on the MacBook Air (M1, 8 GB), and on the other models on the Mac mini (M6, 32 GB) with a working set of 26.8 GB:
+`oiu calibrate --dry-run` on Qwen3.5-4B on the MacBook Air (M1, 8 GB), and on the other models on the Mac mini (M6, 32 GB) with a working set of 26.8 GB. The Qwen3.8 rows use prompt steps of 2,048 tokens, and not the default of 512:
 
 | Model | MTP | `kv_bits` | Context window | Time |
 |---|---|---|---|---|
@@ -542,7 +542,7 @@ The [README](../../README.md#performance) compares oiu, oiu with only the requir
 
 - **Programs.** oiu from commit `4f09433` for Qwen4 and from `b1a71d6` for Qwen3.8, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0.
 - **Dates.** The two oiu rows of Qwen4 are from 25 December 2026. All other rows are from 27 December 2026.
-- **Prompt steps.** All oiu rows of Qwen3.8 use [steps of 512 tokens](#prompt-steps-of-large-dense-models), also the baseline, so the difference shows only the patches.
+- **Prompt steps.** All oiu rows of Qwen3.8 use [steps of 512 tokens](#prompt-steps-of-large-dense-models), also the baseline, so the difference shows only the patches. Both named commits have a default of 2,048, so a repeat with them needs `prefill_step_size = 512`.
 - **Prompts.** The long prompt has 20,075 to 25,716 tokens, depending on the model and the run. The agent turn is the time to the first token of the second turn of the agent session. Memory is the footprint after the long prompt.
 
 What the speed patches add:

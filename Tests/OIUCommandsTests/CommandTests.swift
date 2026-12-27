@@ -262,6 +262,27 @@ struct ModelDefaultsTests {
         #expect(flagged.map(\.prefillStepSize) == [1536, 1536, 1536, 1536, 1536])
     }
 
+    /// Each name for a number of experts marks a model as a mixture of experts.
+    @Test(arguments: ["num_experts", "num_local_experts", "n_routed_experts", "num_experts_per_tok"])
+    func recognisesExpertModels(key: String) throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.checkpoint(root, "Experts")
+        try JSONSerialization.data(withJSONObject: ["hidden_size": 6144, key: 8]).write(
+            to: root.appendingPathComponent("Experts/config.json"))
+        #expect(!ModelCatalog.isLargeDenseModel(root.appendingPathComponent("Experts")))
+    }
+
+    /// A reload reports a set prompt step that equals the general default, because large dense models change.
+    @Test func reportsASetPromptStepThatEqualsTheDefault() {
+        let unset = Configuration()
+        var set = unset
+        set.sources["prefill_step_size"] = "file"
+        #expect(Configuration.classifyChanges(from: unset, to: set).immediate == ["prefill_step_size"])
+        #expect(Configuration.classifyChanges(from: set, to: unset).immediate == ["prefill_step_size"])
+        #expect(Configuration.classifyChanges(from: set, to: set).immediate.isEmpty)
+    }
+
     /// Request zero wins over every default, and each checkpoint keeps its own default after a switch.
     @Test func resolvesTemperatures() throws {
         let root = try Self.directory()
