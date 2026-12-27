@@ -27,9 +27,7 @@ public struct Qwen4Family: ModelFamily, Equatable, Sendable {
     /// Only the routed experts' gate and up products: the router, attention, indexer,
     /// hyper-connection and output projections carry the routing and outlier risks of rounding, and
     /// the shared expert is 8-bit in groups of 128, which the kernel does not read.
-    public var int8PrefillProjections: [String] {
-        ["switch_mlp.gate_proj", "switch_mlp.up_proj"]
-    }
+    public var int8PrefillPath: Int8PrefillPath? { .experts }
 
     /// Maps `developer` at index 0 to `system`, later `system`/`developer` to `user`, and tool-call
     /// argument JSON strings to ordered objects.

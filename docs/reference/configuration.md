@@ -119,7 +119,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `mtp_drafts` | `--mtp-drafts` | 1 | live | Maximum tokens the MTP head drafts per model step, from 1 to 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
 | `copy_drafts` | `--copy-drafts` | true | live | Draft tokens by copying repeated spans of the conversation when MTP is active. |
 | `kv_bits` | `--kv-bits` | 16 | restart | Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift). |
-| `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen4 only; faster, with small measured drift). |
+| `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8 and Qwen4; faster, with small measured drift). |
 | `prompt_kernels` | `--prompt-kernels` | all that beat MLX on this GPU | live | Enabled Qwen4 prompt-step Metal kernels, comma-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). |
 | `embedding_storage` | `--embedding-storage` | `auto` | restart | Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto. |
 | `wire_memory` | `--wire-memory` | true | restart | Keep MLX weight and cache buffers wired up to the GPU working set between requests. |
@@ -156,15 +156,22 @@ The pass rates come from one attempt per task, so a difference of one task says 
 
 ## INT8 prefill (`int8_prefill = true`)
 
-Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. Each prompt step of at least 128 tokens rounds each token row of the activations of the routed experts to 8-bit integers, with one scale per row (`max|x| / 127`). The expert gate, up and down products then run on the integer path of the GPU's tensor units (`speed/0020`, based on oMLX). Decoding, MTP verify steps, the MTP head, the router, the attention, the shared expert and the output layer stay 16-bit.
+Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
+
+- **Qwen3.5 and Qwen3.8: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/0003-int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and weights in groups of 64 or more. Each group of the activations gets its own scale. Prompts are read 25 to 32% faster.
+- **Qwen4: the routed experts**, with a kernel based on oMLX (`speed/0020`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router, the attention, the shared expert and the output layer stay 16-bit. Prompts are read 3 to 6% faster.
+
+Decoding and MTP verify steps stay 16-bit.
 
 It works only where all of these hold, and the daemon log says why when it does not (`INT8 prefill: on (...)` when it does):
 
-- The model family names the projections that may be rounded (`ModelFamily.int8PrefillProjections`). Only Qwen4 does so far: the routed experts' gate and up products, with 4-bit or 8-bit affine weights in groups of 64. The down product follows when the gate and up products are rounded.
+- The model family has a measured path (`ModelFamily.int8PrefillPath`): Qwen3.5, Qwen3.8 and Qwen4.
 - The GPU has tensor units (M5 and newer).
-- The build has the speed patches (not `PATCH_SET=required`), and the `experts` prompt kernel is on.
+- The build has the speed patches (not `PATCH_SET=required`). On Qwen4, the `experts` prompt kernel is also on.
 
 A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
+
+On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,098 tokens takes 62.9 s instead of 84.4 s, and the answers pass the full drift check. Qwen3.5-9B and 4B stay within the limits for the answer tokens, but miss the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
 
 Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)):
 

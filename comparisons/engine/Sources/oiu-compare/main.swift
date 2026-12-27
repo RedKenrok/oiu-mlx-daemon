@@ -352,6 +352,59 @@ func logits(_ arguments: Arguments) async throws {
         to: arguments.string("out"))
 }
 
+/// Times every dense product of the layers in "layers" (such as "0,3") on random prompt rows, for each
+/// row count in "rows", and prints one JSON line per product. It reads only those tensors, so it
+/// needs little memory. Run it with `MLX_ENABLE_INT8_QMM=1` to time MLX's 8-bit products, on an MLX
+/// that has them.
+func products(_ arguments: Arguments) throws {
+    let directory = URL(fileURLWithPath: arguments.string("model"))
+    /// Reads one JSON file of the checkpoint.
+    func json(_ name: String) throws -> [String: Any] {
+        try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appending(path: name))) as! [String: Any]
+    }
+    let files = try json("model.safetensors.index.json")["weight_map"] as! [String: String]
+    let quantization = try json("config.json")["quantization"] as! [String: Any]
+    let layers = arguments.string("layers").split(separator: ",").map { ".layers.\($0)." }
+    let rowCounts = arguments.string("rows").split(separator: ",").compactMap { Int($0) }
+    let names = files.keys.filter { name in
+        name.hasSuffix(".scales") && !name.contains("ngram") && (layers.contains { name.contains($0) })
+    }.map { String($0.dropLast(".scales".count)) }.sorted()
+    var shards: [String: [String: MLXArray]] = [:]
+    /// The tensor `name`, read lazily from its file.
+    func tensor(_ name: String) throws -> MLXArray {
+        let file = files[name]!
+        if shards[file] == nil { shards[file] = try loadArrays(url: directory.appending(path: file)) }
+        return shards[file]![name]!
+    }
+    for name in names {
+        let (weight, scales, biases) = try (tensor("\(name).weight"), tensor("\(name).scales"), tensor("\(name).biases"))
+        // Routed experts hold one matrix per expert and run in their own kernels.
+        guard weight.ndim == 2 else { continue }
+        eval(weight, scales, biases)
+        let own = quantization[name] as? [String: Any]
+        let groupSize = own?["group_size"] as? Int ?? quantization["group_size"] as! Int
+        let inputs = scales.dim(1) * groupSize
+        let bits = weight.dim(1) * 32 / inputs
+        for rows in rowCounts {
+            let x = MLXRandom.normal([1, rows, inputs]).asType(scales.dtype)
+            eval(x)
+            var times: [Double] = []
+            for round in 0 ..< 25 {
+                let start = ContinuousClock.now
+                eval(quantizedMM(x, weight, scales: scales, biases: biases, transpose: true, groupSize: groupSize, bits: bits))
+                let duration = start.duration(to: .now)
+                // The first rounds compile the kernel and wake the GPU.
+                if round >= 5 { times.append(Double(duration.components.attoseconds) / 1e15) }
+            }
+            times.sort()
+            print(
+                String(
+                    format: "{\"name\":\"%@\",\"rows\":%d,\"inputs\":%d,\"outputs\":%d,\"bits\":%d,\"group\":%d,\"median_ms\":%.4f,\"minimum_ms\":%.4f}",
+                    name, rows, inputs, weight.dim(0), bits, groupSize, times[times.count / 2], times[0]))
+        }
+    }
+}
+
 // MARK: - Main
 
 let commandLine = CommandLine.arguments
@@ -360,5 +413,6 @@ switch commandLine.count > 1 ? commandLine[1] : "" {
 case "render": try await render(arguments)
 case "logits": try await logits(arguments)
 case "sequence": try await sequence(arguments)
-default: print("usage: oiu-compare render|logits|sequence --name value ...")
+case "products": try products(arguments)
+default: print("usage: oiu-compare render|logits|sequence|products --name value ...")
 }

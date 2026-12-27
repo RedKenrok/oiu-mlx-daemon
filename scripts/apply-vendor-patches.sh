@@ -64,13 +64,14 @@ patch_list() {
 }
 
 # Prints one line per file that differs from HEAD: its checksum, whether it is executable, and its
-# path, sorted, so two trees with the same changes print the same text.
+# path, sorted, so two trees with the same changes print the same text. Changed files inside a nested
+# submodule are left out, because that tree has patches and a stamp of its own.
 hash_dirty_files() {
     # Porcelain output quotes unusual paths, which the parsing below would misread.
-    if git -C "$1" -c core.quotePath=false status --porcelain --untracked-files=all | cut -c 4- | grep -q '^"'; then
+    if git -C "$1" -c core.quotePath=false status --porcelain --untracked-files=all --ignore-submodules=dirty | cut -c 4- | grep -q '^"'; then
         fail "$1 holds a path with quotes or control characters, which this script cannot handle"
     fi
-    git -C "$1" -c core.quotePath=false status --porcelain --untracked-files=all | while IFS= read -r line; do
+    git -C "$1" -c core.quotePath=false status --porcelain --untracked-files=all --ignore-submodules=dirty | while IFS= read -r line; do
         path=$(printf '%s\n' "$line" | cut -c 4-)
         case "$path" in
             .oiu-patches | .oiu-patches.tmp) continue ;;

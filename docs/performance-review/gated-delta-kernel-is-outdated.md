@@ -32,7 +32,7 @@ An M6 can gain less.
 ## Possible solutions
 
 1. **Take it with MLX 0.33.0** (see [the report on overhead per operation](mlx-overhead-per-operation.md)).
-2. **Backport the kernel.** A patch must then also update the generated copies in `vendor/mlx-swift/Source/Cmlx/mlx-generated/`, which `patches/mlx` does not cover today.
+2. **Backport the kernel.** A patch must then also update the generated copies in `vendor/mlx-swift/Source/Cmlx/mlx-generated/`, as `patches/mlx-swift/0001` does for the INT8 kernels.
 
 **Risk.** Real. The new kernel computes the inverse of a matrix in another way, so the rounding can differ. All checks in [correctness](../technical/correctness.md) apply.
 

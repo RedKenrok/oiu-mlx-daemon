@@ -99,6 +99,18 @@ printf 'moved\n' >"$work/parent/lib/b.txt"
 git_quiet -C "$work/parent/lib" commit -am moved
 check "verify refuses a tree that is not at its pinned commit" '! run --verify parent/lib patches && grep -q "pins" "$work/out"'
 
+# `parent` still holds its submodule at a commit that the parent does not pin, so put it back first.
+git_quiet -C "$work/parent" -c protocol.file.allow=always submodule update --force
+mkdir -p "$work/outer"
+printf 'outer\n' >"$work/parent/outer.txt"
+git_quiet -C "$work/parent" add outer.txt
+git_quiet -C "$work/parent" commit -m outer
+printf 'outer changed\n' >"$work/parent/outer.txt"
+git -C "$work/parent" diff -- outer.txt >"$work/outer/0001-change-outer.patch"
+git -C "$work/parent" checkout -q -- outer.txt
+check "a tree and the submodule inside it each take their own patches" 'run parent outer parent/lib patches && grep -qx "outer changed" "$work/parent/outer.txt" && grep -qx "one changed" "$work/parent/lib/a.txt"'
+check "verify passes on both trees, and a second run does nothing" 'run --verify parent outer parent/lib patches && run parent outer parent/lib patches && [ ! -s "$work/out" ]'
+
 fresh_tree
 mkdir -p "$work/split/required" "$work/split/speed"
 cp "$patches/0001-change-a.patch" "$work/split/required/0001-change-a.patch"

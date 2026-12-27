@@ -17,7 +17,8 @@ There is one folder per patched source tree. `mlx-swift-lm/` splits its patches 
 |---|---|---|
 | `mlx-swift-lm/required/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Features and bug fixes oiu needs to compile, fit, and serve accurately (`PATCH_SET=required`). Generic library patches come first, followed by model-specific patches. |
 | `mlx-swift-lm/speed/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Optional speed patches: multi-model MTP wide verify and context copy first, then Qwen4 decode, lookahead, and per-file prompt kernels (`PATCH_SET=all`, the default). |
-| `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety. |
+| `mlx-swift/` | `vendor/mlx-swift` (0.33.1) | The generated kernel text that belongs to a kernel change in `mlx/`. |
+| `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety, and upstream's INT8 products. |
 
 A patch may depend on earlier patches in the same series, so `scripts/apply-vendor-patches.sh` applies `required/` in order and then `speed/` in order. When the series changes, `make` resets the tree and applies every patch again. [Development](../docs/technical/development.md#dependencies) explains how to update and rebase patches.
 
@@ -74,3 +75,10 @@ A patch may depend on earlier patches in the same series, so `scripts/apply-vend
 |---|---|---|
 | [0001](mlx/0001-reuse-buffers-beside-file-backed-tables.md) | [MIT](LICENSE-MIT) | Keeps MLX's buffer cache working when a file-backed table counts as active memory. |
 | [0002](mlx/0002-zeros-for-arrays-without-a-buffer.md) | [MIT](LICENSE-MIT) | Returns read-only zeros from one shared mapping instead of a null pointer when a caller reads an array left without a buffer after an error. |
+| [0003](mlx/0003-int8-dense-products.md) | [MIT](LICENSE-MIT) | Adds upstream MLX's INT8 path for dense quantized products on M5 and newer GPUs, off by default (`int8_prefill`). |
+
+## mlx-swift
+
+| Patch | Licence | What it does |
+|---|---|---|
+| [0001](mlx-swift/0001-int8-dense-products.md) | [MIT](LICENSE-MIT) | Adds the kernels of MLX patch 0003 to the generated kernel text of mlx-swift. |
