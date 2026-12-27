@@ -7,7 +7,7 @@ import os
 /// Checks the token handler that reads tool calls for responses that are not streamed, and for formats without an incremental parser.
 struct CutOffToolCallHandlerTests {
     /// Reads each token as one Unicode scalar, with 0 as the stop token.
-    private struct ScalarTokenizer: MLXLMCommon.Tokenizer {
+    struct ScalarTokenizer: MLXLMCommon.Tokenizer {
         func encode(text: String, addSpecialTokens: Bool) -> [Int] { text.unicodeScalars.map { Int($0.value) } }
         func decode(tokenIds: [Int], skipSpecialTokens: Bool) -> String {
             String(String.UnicodeScalarView(tokenIds.compactMap { Unicode.Scalar(UInt32($0)) }))

@@ -6,7 +6,7 @@ These reports describe 18 performance problems in oiu and in the patched `vendor
 
 ## Recommended order
 
-1. **Small changes with a clear effect:** [the penalty wrapper](penalty-disables-batched-verification.md) and [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
+1. **A small change:** [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
 2. **Larger work with a wide effect:** [sampling](sampling-sorts-the-vocabulary-twice.md) and [the reserved answer](answer-reservation-evicts-conversations.md).
 3. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
@@ -34,7 +34,7 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [A penalty makes MTP check its drafts one by one](penalty-disables-batched-verification.md) | Medium to high on Qwen3.5 | Small |
+| [A thinking budget makes MTP check its drafts one by one](thinking-budget-disables-batched-verification.md) | Medium with a thinking budget, none otherwise | Small to medium |
 | [Default sampling sorts the whole vocabulary twice per row](sampling-sorts-the-vocabulary-twice.md) | Medium to high for sampled requests | Medium |
 | [Forced tool calls, JSON output and log probabilities turn drafts off](constrained-requests-lose-drafts.md) | High per affected request, low to medium overall | Small to large, per solution |
 | [Copying from the conversation works only with an MTP head](copies-need-a-draft-head.md) | Not measured for edits on models without a head, none for prose | Medium |

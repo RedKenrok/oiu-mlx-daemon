@@ -313,6 +313,9 @@ struct WholePromptProcessor: LogitProcessor {
     var inner: any LogitProcessor
     let wholePrompt: MLXArray
 
+    /// Lets the drafts be checked together when the wrapped processors allow it. Without this, each draft waits for the GPU.
+    var supportsDraftReplay: Bool { inner.supportsDraftReplay }
+
     mutating func prompt(_ prompt: MLXArray) {
         inner.prompt(wholePrompt)
     }
