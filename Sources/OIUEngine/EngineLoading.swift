@@ -167,6 +167,7 @@ extension Engine {
         settings: MLXProcessSettings = .shared
     ) async throws -> Engine {
         let directory = URL(fileURLWithPath: configuration.model)
+        let started: ContinuousClock.Instant = .now
         await settings.applyWiring(enabled: configuration.wireMemory)
         Calibration.checkRecord(for: configuration)
         let cacheDirectory = URL(fileURLWithPath: configuration.cacheDirectory)
@@ -184,6 +185,7 @@ extension Engine {
                     directory: directory,
                     embeddingStorage: Engine.embeddingStorage(for: directory, mode: configuration.embeddingStorage)))
         }
+        let weightsLoaded: ContinuousClock.Instant = .now
         let backedTableBytes = try await container.memory().backed
         await settings.applyBackedTablesLimit(backedTableBytes: backedTableBytes)
         let tokenizer = await container.tokenizer
@@ -208,6 +210,7 @@ extension Engine {
                 directory: directory, draftModel: configuration.draftModel, container: container,
                 tokenizer: tokenizer, cacheDirectory: cacheDirectory)
             : nil
+        let drafterLoaded: ContinuousClock.Instant = .now
         let hasDrafter = drafterContainer != nil
         let cacheBudget = configuration.cacheMemoryMB * 1024 * 1024
         let runtime = try await EngineActor.build(
@@ -237,7 +240,15 @@ extension Engine {
             keepWarmOnBattery: configuration.keepWarmOnBattery)
         // Warm-up runs the widest step inside `EngineActor`, measuring step peak and capping
         // MLX's buffer pool in one place through `EngineMemoryGovernor`.
+        let warmUpStarted: ContinuousClock.Instant = .now
         try await runtime.warmUpAndConfigureMemory()
+        log(
+            String(
+                format: "model load steps: weights %.1f s, draft head %.1f s, warm-up %.1f s",
+                started.duration(to: weightsLoaded).secondsDouble,
+                weightsLoaded.duration(to: drafterLoaded).secondsDouble,
+                warmUpStarted.duration(to: .now).secondsDouble),
+            category: .engine)
         engine.lastActive.withLockedValue { $0 = .now }
         engine.startKeepingWarm()
         return engine
