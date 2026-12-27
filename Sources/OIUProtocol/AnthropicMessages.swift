@@ -688,11 +688,13 @@ public actor AnthropicResponse: GenerationResponse {
                 await emitMessageStart(expectedReusedTokens: summary.reusedTokens)
             }
             await closeOpenBlock()
+            var delta: OrderedObject = ["stop_reason": .string(stopReason), "stop_sequence": stopSequenceJSON]
+            if let stopDetail = summary.stopDetail { delta["oiu_stop_detail"] = stopDetail }
             await sendEvent(
                 "message_delta",
                 payload: .object([
                     "type": "message_delta",
-                    "delta": .object(["stop_reason": .string(stopReason), "stop_sequence": stopSequenceJSON]),
+                    "delta": .object(delta),
                     "usage": usage,
                 ]))
             await sendEvent("message_stop", payload: .object(["type": "message_stop"]))
@@ -721,18 +723,18 @@ public actor AnthropicResponse: GenerationResponse {
                 ])
             }
         }
-        await writer.json(
-            status: 200,
-            .object([
-                "id": .string(id),
-                "type": "message",
-                "role": "assistant",
-                "content": .array(contentBlocks),
-                "model": .string(model),
-                "stop_reason": .string(stopReason),
-                "stop_sequence": stopSequenceJSON,
-                "usage": usage,
-            ]))
+        var message: OrderedObject = [
+            "id": .string(id),
+            "type": "message",
+            "role": "assistant",
+            "content": .array(contentBlocks),
+            "model": .string(model),
+            "stop_reason": .string(stopReason),
+            "stop_sequence": stopSequenceJSON,
+            "usage": usage,
+        ]
+        if let stopDetail = summary.stopDetail { message["oiu_stop_detail"] = stopDetail }
+        await writer.json(status: 200, .object(message))
         return stopReason
     }
 
