@@ -79,6 +79,7 @@ A patch may depend on every patch above it in `series`. To keep that rare, a pat
 | [qwen4/decode-hot-path](mlx-swift-lm/qwen4/decode-hot-path.md) | [MIT](LICENSE-MIT) | Reads Qwen4 n-gram rows of decode and verify steps directly from the file-backed shards on the CPU, and prepares the Qwen4 MTP head's fused projections through the `MTPDrafterPreparing` hook. |
 | [common/eight-bit-list-caches](mlx-swift-lm/common/eight-bit-list-caches.md) | [MIT](LICENSE-MIT) | Gives the keys and values in a `CacheList` 8-bit caches when the other caches in it declare that they stay 16-bit (`kv_bits = 8`). |
 | [qwen4/8-bit-key-value-cache](mlx-swift-lm/qwen4/8-bit-key-value-cache.md) | [Apache-2.0](LICENSE-APACHE) | Lets the Qwen4 prompt and decode attention kernels read 8-bit keys and values from a `QuantizedKVCache`, and marks the indexer keys as 16-bit. |
+| [common/map-unaligned-tables](mlx-swift-lm/common/map-unaligned-tables.md) | [MIT](LICENSE-MIT) | Keeps the Qwen4 lookup tables in the checkpoint file at any byte offset, instead of copying 7.5 GB of them to a temporary file on every load. |
 
 ## mlx
 
