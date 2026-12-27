@@ -658,19 +658,19 @@ public actor AnthropicResponse: GenerationResponse {
     /// Finishes the response with Anthropic stop_reason and split input/cache usage, returning the stop reason.
     @discardableResult
     public func finish(_ summary: GenerationSummary) async -> String {
-        let isLength = summary.finish == .length || summary.finish == .loop
         let matchedStop = toolCallCount == 0 ? summary.matchedStopSequence : nil
         let stopReason: String
         let stopSequenceJSON: OrderedJSON
-        if toolCallCount > 0 {
+        // A cut-off wins over tool calls, so that no client runs the calls of an unfinished response.
+        if summary.isCutOff {
+            stopReason = "max_tokens"
+            stopSequenceJSON = .null
+        } else if toolCallCount > 0 {
             stopReason = "tool_use"
             stopSequenceJSON = .null
         } else if let matchedStop {
             stopReason = "stop_sequence"
             stopSequenceJSON = .string(matchedStop)
-        } else if isLength {
-            stopReason = "max_tokens"
-            stopSequenceJSON = .null
         } else {
             stopReason = "end_turn"
             stopSequenceJSON = .null
@@ -700,6 +700,7 @@ public actor AnthropicResponse: GenerationResponse {
             return stopReason
         }
 
+        if summary.isCutOff { openCollectedToolUse = nil }
         flushCollectedBlock()
         let contentBlocks: [OrderedJSON] = collected.map { block in
             switch block {

@@ -407,7 +407,11 @@ extension EngineActor {
                     await onEvent(.content(rejected.rawTextPreview))
                 case .info(let info):
                     if var parser = toolParser {
-                        let remaining = parser.finish()
+                        // The summary learns about a loop or a requested stop only after the last event, which is too late for the open call.
+                        let isCutOff =
+                            info.stopReason != .stop || loopAndStopOutcome.withLock { $0.loopDetected }
+                            || stopChecks.isStopRequested()
+                        let remaining = parser.finish(cutOff: isCutOff)
                         toolParser = parser
                         for item in remaining {
                             await onEvent(item)
@@ -1088,6 +1092,8 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     private let outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
     private var stoppedByFilter = false
     private var stoppedByLoop = false
+    /// Whether the model ended the response itself, so that a call without its closing tag is complete.
+    private var endedByModel = false
 
     /// Creates a handler enforcing `stopSequences` and `loopWindowSize` over `base`.
     init(
@@ -1103,7 +1109,8 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     }
 
     var additionalStopTokenIDs: Set<Int> { base.additionalStopTokenIDs }
-    var receivesStopTokens: Bool { base.receivesStopTokens }
+    /// Always true, because only the stop token tells this handler that the model ended the response. The base ignores the token when it has no use for it.
+    var receivesStopTokens: Bool { true }
     var canEndForSteering: Bool { base.canEndForSteering }
 
     /// Checks for an exact token loop before decoding `token` and filtering content stop strings.
@@ -1118,7 +1125,9 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
             return .stop
         }
         guard stopFilter.isActive else {
-            return base.onToken(token, logProbabilities: logProbabilities, emit: emit)
+            let disposition = base.onToken(token, logProbabilities: logProbabilities, emit: emit)
+            if disposition == .stop { endedByModel = true }
+            return disposition
         }
         var filter = stopFilter
         var matched: String?
@@ -1131,6 +1140,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
             outcome.withLock { $0.matchedStopSequence = matched }
             return .stop
         }
+        if disposition == .stop { endedByModel = true }
         return disposition
     }
 
@@ -1141,6 +1151,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
         guard !stoppedByLoop, !stoppedByFilter else { return .stop }
+        endedByModel = true
         guard stopFilter.isActive else {
             return base.onStopToken(token, logProbabilities: logProbabilities, emit: emit)
         }
@@ -1159,15 +1170,21 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     }
 
     /// Flushes remaining buffered text unless generation already stopped on a loop or stop sequence.
+    ///
+    /// The base also completes a call that is still open. When the model did not end the response itself, the rest of that call is unknown, so it is left out.
     mutating func onGenerationEnd(emit: (sending Generation) -> Bool) -> TokenLoopDisposition {
         guard !stoppedByLoop, !stoppedByFilter else { return .more }
+        let endedByModel = endedByModel
         guard stopFilter.isActive else {
-            return base.onGenerationEnd(emit: emit)
+            return base.onGenerationEnd { event in
+                !endedByModel && Self.isToolCall(event) ? true : emit(event)
+            }
         }
         var filter = stopFilter
         var matched: String?
         let disposition = base.onGenerationEnd { event in
-            Self.forwardEvent(event, filter: &filter, matched: &matched, emit: emit)
+            if !endedByModel, Self.isToolCall(event) { return true }
+            return Self.forwardEvent(event, filter: &filter, matched: &matched, emit: emit)
         }
         if let matched {
             stopFilter = filter
@@ -1181,6 +1198,14 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
             return .cancelled
         }
         return disposition
+    }
+
+    /// Whether `event` is a tool call, parsed or rejected.
+    private static func isToolCall(_ event: Generation) -> Bool {
+        switch event {
+        case .toolCall, .rejectedToolCall: true
+        default: false
+        }
     }
 
     /// Forwards the completion info event unchanged.

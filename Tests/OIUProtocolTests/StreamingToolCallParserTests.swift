@@ -222,4 +222,40 @@ struct StreamingToolCallParserTests {
         #expect(args["path"]?.string == "README.md")
         #expect(args["limit"]?.int == 10)
     }
+
+    /// Never finishes a tool call that was cut off, whatever the last character was, in each format.
+    @Test(arguments: [
+        "<tool_call>\n<function=run>\n<parameter=command>\nrm -rf build/output\n</parameter>\n<parameter=options>\n{\"force\": true}\n</parameter>\n</function>\n</tool_call>",
+        #"<tool_call>{"name": "run", "arguments": {"command": "rm -rf \"build\"", "options": {"force": true}}}</tool_call>"#,
+        #"<tool_call>{"arguments": {"command": "rm -rf build"}, "name": "run"}</tool_call>"#,
+    ])
+    func neverFinishesCutOffToolCall(call: String) {
+        let tools: [OrderedJSON] = [
+            .object([
+                "name": "run",
+                "parameters": .object(["properties": .object(["options": .object(["type": "object"])])]),
+            ])
+        ]
+        for length in 0..<call.count {
+            var parser = StreamingToolCallParser(tools: tools)
+            for character in call.prefix(length) {
+                _ = parser.feed(String(character))
+            }
+            for event in parser.finish(cutOff: true) {
+                // Text outside a call still goes out. Anything else would close the call.
+                guard case .content = event else {
+                    Issue.record("cut after \(length) characters: \(event)")
+                    continue
+                }
+            }
+        }
+    }
+
+    /// Finishes a call without its closing tag when the model ended the response itself.
+    @Test func finishesCallWithoutClosingTagWhenModelStops() {
+        var parser = StreamingToolCallParser()
+        _ = parser.feed("<tool_call>\n<function=run>\n<parameter=command>\nls\n</parameter>\n</function>\n")
+        let events = parser.finish()
+        #expect(events.contains { if case .toolCallFinish(index: 0) = $0 { true } else { false } })
+    }
 }
