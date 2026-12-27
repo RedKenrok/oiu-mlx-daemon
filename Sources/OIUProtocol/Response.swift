@@ -105,6 +105,11 @@ public struct GenerationSummary: Sendable {
     /// Whether something other than the model ended the generation, so that its last tool call can be unfinished.
     public var isCutOff: Bool { finish != .stop }
 
+    /// The value of `oiu_stop_detail`, for a reason that the finish reasons of the APIs cannot express.
+    ///
+    /// A loop has no finish reason of its own, because clients can refuse a value they do not know.
+    var stopDetail: OrderedJSON? { finish == .loop ? "loop" : nil }
+
     /// Creates a generation summary with optional initial values.
     public init(
         promptTokens: Int = 0, generatedTokens: Int = 0, reasoningTokens: Int = 0,
@@ -295,7 +300,7 @@ public actor ChatResponse: GenerationResponse {
             "completion_tokens_details": .object(["reasoning_tokens": .int(summary.reasoningTokens)]),
         ])
         if stream {
-            await send(delta: [:], finishReason: finishReason)
+            await send(delta: [:], finishReason: finishReason, stopDetail: summary.stopDetail)
             if includeUsage { await send(["choices": .array([]), "usage": usage]) }
             await writer.body("data: [DONE]\n\n")
             await writer.end()
@@ -321,6 +326,7 @@ public actor ChatResponse: GenerationResponse {
         var choice: OrderedObject = [
             "index": 0, "message": .object(message), "finish_reason": .string(finishReason),
         ]
+        if let stopDetail = summary.stopDetail { choice["oiu_stop_detail"] = stopDetail }
         if includeLogprobs {
             choice["logprobs"] = .object(["content": .array(contentLogprobs.map(\.json))])
         }
@@ -346,12 +352,14 @@ public actor ChatResponse: GenerationResponse {
 
     /// Emits one streaming delta chunk, attaching `logprobs` when enabled for this request.
     private func send(
-        delta: OrderedObject, logprobs: [TokenLogProbability]? = nil, finishReason: String? = nil
+        delta: OrderedObject, logprobs: [TokenLogProbability]? = nil, finishReason: String? = nil,
+        stopDetail: OrderedJSON? = nil
     ) async {
         var choice: OrderedObject = [
             "index": 0, "delta": .object(delta),
             "finish_reason": finishReason.map(OrderedJSON.string) ?? .null,
         ]
+        if let stopDetail { choice["oiu_stop_detail"] = stopDetail }
         if includeLogprobs {
             if let logprobs, !logprobs.isEmpty {
                 choice["logprobs"] = .object(["content": .array(logprobs.map(\.json))])

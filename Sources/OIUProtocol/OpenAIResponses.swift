@@ -635,7 +635,12 @@ public actor OpenAIResponsesResponse: GenerationResponse {
             "output_tokens_details": .object(["reasoning_tokens": .int(summary.reasoningTokens)]),
         ])
         let status = isIncomplete ? "incomplete" : "completed"
-        let incompleteDetails: OrderedJSON = isIncomplete ? .object(["reason": "max_output_tokens"]) : .null
+        var incompleteDetails: OrderedJSON = .null
+        if isIncomplete {
+            var details: OrderedObject = ["reason": "max_output_tokens"]
+            if let stopDetail = summary.stopDetail { details["oiu_stop_detail"] = stopDetail }
+            incompleteDetails = .object(details)
+        }
         let finalResponse = responseObject(
             status: status, output: finishedOutput, incompleteDetails: incompleteDetails, usage: usage, error: .null)
 
