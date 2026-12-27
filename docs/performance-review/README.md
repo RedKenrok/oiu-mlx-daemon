@@ -1,12 +1,13 @@
 # Performance review
 
-These reports describe 18 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
+These reports describe performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
 
 **The evidence comes from reading code, not from running models.** Each number says whether it is measured (from [performance](../technical/performance.md), a patch note or an upstream pull request), calculated, or a guess. Measure a problem before you build a solution for it. Line numbers refer to commit `ac1c064` with all patches applied.
 
 ## Recommended order
 
 1. **A small change:** [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
+2. **Larger work with a wide effect:** [the reserved answer](answer-reservation-evicts-conversations.md).
 3. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
 The other reports matter mainly for one model, one setting or one kind of request.
