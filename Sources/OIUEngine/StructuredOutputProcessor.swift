@@ -345,14 +345,14 @@ struct ForcedPrefixLogitProcessor: LogitProcessor {
 
     /// Advances either the reasoning gate or the forced-prefix cursor with the sampled token.
     mutating func didSample(token: MLXArray) {
+        // Reading the token waits for the GPU, which costs speed once nothing is left to force.
+        guard nextIndex < prefixTokens.count else { return }
         let tokenID = token.item(Int.self)
         if reasoningGate.isActiveReasoning {
             let piece = tokenizer.decode(tokenIds: [tokenID], skipSpecialTokens: false)
             _ = reasoningGate.consume(piece)
             return
         }
-        if nextIndex < prefixTokens.count {
-            nextIndex += 1
-        }
+        nextIndex += 1
     }
 }

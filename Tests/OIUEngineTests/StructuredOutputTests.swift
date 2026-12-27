@@ -1,5 +1,6 @@
 import Foundation
 import MLX
+import MLXLMCommon
 import NIOConcurrencyHelpers
 import OIUPrompt
 import OIUProtocol
@@ -184,6 +185,33 @@ struct StructuredOutputTests {
         #expect(Qwen35Family().supportsQwenXMLToolSchema)
         #expect(Qwen4Family().supportsQwenXMLToolSchema)
         #expect(!GenericFamily().supportsQwenXMLToolSchema)
+    }
+
+    /// The forced prefix ends the constraint: later tokens stay free, and their values are not read from the GPU.
+    @Test func forcedPrefixProcessorStopsReadingTokensWhenDone() {
+        var processor = ForcedPrefixLogitProcessor(
+            prefixTokens: [2, 1], tokenizer: CutOffToolCallHandlerTests.ScalarTokenizer(),
+            delimiters: nil, primedInsideReasoning: false)
+        let logits = MLXArray([Float](repeating: 1, count: 4))
+        for forced in [2, 1] {
+            #expect(processor.process(logits: logits).argMax().item(Int.self) == forced)
+            processor.didSample(token: MLXArray(Int32(forced)))
+        }
+        #expect(processor.process(logits: logits).asArray(Float.self) == [1, 1, 1, 1])
+        // Two values cannot be read as one token, so this would stop the test if the processor still read it.
+        processor.didSample(token: MLXArray([Int32(0), 3]))
+        #expect(processor.process(logits: logits).asArray(Float.self) == [1, 1, 1, 1])
+    }
+
+    /// The wrapper around the whole prompt lets the penalties decide whether drafts are checked together.
+    @Test func wholePromptProcessorKeepsDraftReplayOfPenalties() {
+        let prompt = MLXArray([Int32(1), 2])
+        let penalty = PresencePenaltyContext(presencePenalty: 1.5, presenceContextSize: 20)
+        #expect(WholePromptProcessor(inner: penalty, wholePrompt: prompt).supportsDraftReplay)
+        let forced = ForcedPrefixLogitProcessor(
+            prefixTokens: [1], tokenizer: CutOffToolCallHandlerTests.ScalarTokenizer(),
+            delimiters: nil, primedInsideReasoning: false)
+        #expect(!WholePromptProcessor(inner: forced, wholePrompt: prompt).supportsDraftReplay)
     }
 
     /// Verifies `QwenXMLToolArgumentsProcessor` enforces parameter tags, required keys, raw string

@@ -41,7 +41,7 @@ Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. 
 | Paragraph | 61.0 | 45.1 to 52.5 |
 | Edit | 129.8 | 118.8 to 119.0 |
 
-- **It fits.** The model loads in 8.3 to 8.4 s, after about 0.7 s for the tokenizer, and takes 20 GB. The peak is 23 to 24 GB with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file. Without the file-backed table, the footprint reaches 31 GB within 5 seconds.
+- **It fits.** The model loads in about 9 to 10 s, after about 0.7 s for the tokenizer ([some loads take longer](#loading-and-unloading-qwen4)), and takes 20 GB. The peak is 23 to 24 GB with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file. Without the file-backed table, the footprint reaches 31 GB within 5 seconds.
 - **Agent turns are level with oMLX on most turns.** With the same prompts, the session decoded at 48 to 99 tokens per second in oiu and at 57 to 105 in oMLX. oMLX is 13% faster on the change turn and 2 to 5% on the rewrite.
 - **Memory bandwidth limits decode.** A step of one token reads about 2.9 GB of weights at about 113 GB/s, and a step of 8 tokens reads about 6.9 GB at the same rate. So a step gets cheaper only when it reads fewer bytes, which needs another checkpoint. A round with one draft takes about 31 ms, of which about 28.5 ms is the verify step. The GPU is busy for 92% of the time.
 - **The MTP head drafts as well as oMLX's head.** On the same 384 positions, oiu's first draft was right 331 times and oMLX's 329 times.
@@ -354,6 +354,18 @@ The 4B model reads prompts at about 143 tokens per second here, and the 0.8B mod
 
 On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.9 tokens per second in five of six runs, with a peak memory of 4,822 MiB. The sixth run reached only 66 tokens per second, while macOS swapped heavily. Its cause is unknown.
 
+### Checking drafts together under a penalty
+
+`generation_config.json` of Qwen3.5-4B sets a presence penalty of 1.5. oiu checks all drafts of a step with one read from the GPU, also under a penalty. Without this, each draft waits for the GPU on its own. Decode of Qwen3.5-4B-OptiQ-4bit in tokens per second, on the Mac mini (M6, 32 GB), at temperature 0 with the penalty (27 December 2026, three daemon starts each, story twice per start):
+
+| Prompt | Checked one by one | Checked together |
+|---|---|---|
+| Story | 60.0 to 65.8 | 64.2 to 65.9 |
+| Paragraph | 69.0 to 70.1 | 67.5 to 70.3 |
+| Edit | 154.8 to 160.9 | 165.3 to 165.7 |
+
+The answers are the same. The edit gains 3 to 7%, because its steps hold many copied tokens. At the default sampling, each answer differs, and the difference in speed is smaller than the spread between answers.
+
 ### Fused projections in the Qwen3.5 drafter
 
 Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `qwen35/fused-projections` does for the target model, gives no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.
@@ -467,17 +479,17 @@ With INT8 prefill on, oMLX reads the two long Qwen4 prompts in 11.5 and 11.0 s, 
 
 ### Loading and unloading Qwen4
 
-On the Mac mini (M6, 32 GB), with `model_idle_seconds` 30 and prompts of 903 to 1,880 tokens (22 December 2026):
+On the Mac mini (M6, 32 GB), with `model_idle_seconds` 30, a prompt of 1,027 tokens and an answer of 4 tokens (27 December 2026, three daemon starts):
 
 | Moment | Time to the answer | Footprint |
 |---|---|---|
 | Before the first request | | 8 MB |
-| First request | 14.5 s | 20 GB |
-| Straight after | 1.4 s | |
-| After 12 s idle, in background priority | 1.0 s | 20 GB |
-| First request after an unload | 14.1 s | 85 MB before it |
+| First request after a start | 10.5, 17.1 and 19.5 s | 20 GB |
+| Straight after, with the prompt cached | 0.13 s | 20 GB |
+| After an unload | | 193 to 210 MB |
+| First request after an unload | 10.6 to 11.6 s | 20 GB |
 
-The two loads in this table include 4.7 to 4.8 s for the tokenizer at background priority. oiu loads it at normal priority, which takes about 0.7 s: after a start, the first token count of a prompt of 207,555 tokens takes 0.92 to 0.93 s, and the next one 0.19 to 0.20 s. The model takes 8.3 to 8.4 s. An unload gives all memory back. The default `model_idle_seconds` of 300 avoids this wait between two questions.
+Preparing the prompt takes 0.73 to 0.82 s of a first request, almost all of it for the tokenizer. Reading the prompt takes 0.9 to 1.6 s. The rest is the model load, 8.8 to 9.9 s in four of the six loads. The other two took 15.4 and 17.1 s, both right after a start, and the cause is not known. The default `model_idle_seconds` of 300 avoids this wait between two questions.
 
 ### Start on demand
 

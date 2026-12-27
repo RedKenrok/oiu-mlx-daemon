@@ -21,7 +21,7 @@ oiu stores the converted Qwen4 tokenizer on disk, so it does not have to convert
 
 ## Expected impact
 
-The tokenizer takes about 0.7 s, before a model load of 8.3 to 8.4 s ([measured](../technical/performance.md#loading-and-unloading-qwen4)). How much of this is the decoder is not known.
+The tokenizer takes about 0.7 s, before a model load of about 9 to 10 s ([measured](../technical/performance.md#loading-and-unloading-qwen4)). How much of this is the decoder is not known.
 
 ## Possible solutions
 
