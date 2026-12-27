@@ -44,7 +44,7 @@ struct CutOffToolCallHandlerTests {
         var handler = LoopAndStopTokenLoopHandler(
             base: TextToolTokenLoopHandler(tokenizer: tokenizer, format: format, tools: Self.tools),
             stopSequences: stopSequences,
-            outcome: OSAllocatedUnfairLock(initialState: LoopAndStopOutcome()))
+            textHoldsToolCalls: false, outcome: OSAllocatedUnfairLock(initialState: LoopAndStopOutcome()))
         var names: [String] = []
         var rejected = 0
         /// Records the tool calls among the events.

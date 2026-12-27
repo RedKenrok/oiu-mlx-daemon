@@ -325,6 +325,7 @@ extension EngineActor {
             let handler = LoopAndStopTokenLoopHandler(
                 base: baseHandler,
                 stopSequences: request.stopSequences,
+                textHoldsToolCalls: streamToolCallsIncrementally,
                 outcome: loopAndStopOutcome)
             let iteratorTracksReasoning = prefillOutcome.iterator.reasoningTokenCount != nil
             let tokenizer = context.tokenizer
@@ -1035,21 +1036,23 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
 
     private var base: TextToolTokenLoopHandler
     private var loopDetector = TokenLoopDetector()
-    private var stopFilter: StopSequenceFilter
+    private var stopFilter: AnswerStopFilter
     private let outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
     private var stoppedByFilter = false
     private var stoppedByLoop = false
     /// Whether the model ended the response itself, so that a call without its closing tag is complete.
     private var endedByModel = false
 
-    /// Creates a handler enforcing `stopSequences` and the loop detector over `base`.
+    /// Creates a handler enforcing `stopSequences` and the loop detector over `base`. `textHoldsToolCalls` says that `base` passes tool calls on as text.
     init(
         base: TextToolTokenLoopHandler,
         stopSequences: [String],
+        textHoldsToolCalls: Bool,
         outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
     ) {
         self.base = base
-        self.stopFilter = StopSequenceFilter(sequences: stopSequences)
+        self.stopFilter = AnswerStopFilter(
+            sequences: stopSequences, textHoldsToolCalls: textHoldsToolCalls)
         self.outcome = outcome
     }
 
@@ -1137,10 +1140,15 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
             outcome.withLock { $0.matchedStopSequence = matched }
             return .stop
         }
-        let trailing = filter.flush()
+        let (trailing, found) = filter.finish()
         stopFilter = filter
         if !trailing.isEmpty, !emit(.chunk(trailing)) {
             return .cancelled
+        }
+        if let found {
+            stoppedByFilter = true
+            outcome.withLock { $0.matchedStopSequence = found }
+            return .stop
         }
         return disposition
     }
@@ -1161,7 +1169,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     /// Applies `filter` to content chunks and flushes pending text before tool calls.
     private static func forwardEvent(
         _ event: Generation,
-        filter: inout StopSequenceFilter,
+        filter: inout AnswerStopFilter,
         matched: inout String?,
         emit: (sending Generation) -> Bool
     ) -> Bool {
@@ -1177,7 +1185,8 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
             }
             return true
         case .toolCall, .rejectedToolCall:
-            let trailing = filter.flush()
+            // Without tool calls in the text, nothing that was held back can complete a stop sequence.
+            let trailing = filter.finish().emit
             if !trailing.isEmpty, !emit(.chunk(trailing)) {
                 return false
             }
