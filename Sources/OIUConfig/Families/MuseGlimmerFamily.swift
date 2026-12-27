@@ -17,6 +17,8 @@ public struct MuseGlimmerFamily: ModelFamily, Equatable, Sendable {
     public var hasSlidingWindowLayers: Bool { true }
     public var writesRecipientFrames: Bool { true }
     public var toolParserRejectsMissingNullableArguments: Bool { true }
+    /// The large dense products. Those with 5-bit weights stay 16-bit, because MLX's kernel does not read them.
+    public var int8PrefillPaths: Set<Int8PrefillPath> { [.dense] }
 
     /// Parses JSON string tool-call arguments into ordered objects.
     public func normalizeMessage(_ message: OrderedJSON, index: Int) -> OrderedJSON {
