@@ -62,7 +62,7 @@ final class RequestCoordinator: Sendable {
             }
             daemonState.update { $0.waiting += 1 }
             idleMonitor.generationStarted()
-            priorityController.generationAdmitted()
+            priorityController.workStarted()
         }
 
         /// Transitions from waiting in the queue to active execution.
@@ -115,7 +115,7 @@ final class RequestCoordinator: Sendable {
             }
             if release.finishActivity {
                 idleMonitor.generationFinished()
-                priorityController.generationCompleted()
+                priorityController.workFinished()
             }
         }
     }

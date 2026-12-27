@@ -44,7 +44,7 @@ The legacy `/v1/completions` endpoint (for older tools) is still missing and is 
 
 ### Loading the tokenizer and the model at the same time
 
-The first Qwen4 request loads the tokenizer for 4.7 s, and then the model for 8.3 s ([performance](technical/performance.md#loading-and-unloading-qwen4)). Side by side, the load could take about 8 s. Open questions: a request that is refused after rendering, for example because its prompt is too long, would then load the model for nothing, and the tokenizer could instead stay in memory after an idle unload.
+The first Qwen4 request loads the tokenizer for about 0.7 s, and then the model for 8.3 s ([performance](technical/performance.md#loading-and-unloading-qwen4)). Side by side, the tokenizer would add no time. Open questions: a request that is refused after rendering, for example because its prompt is too long, would then load the model for nothing, and the tokenizer could instead stay in memory after an idle unload.
 
 ### Bonjour TXT records
 

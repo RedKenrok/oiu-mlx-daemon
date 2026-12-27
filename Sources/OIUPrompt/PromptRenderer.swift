@@ -198,8 +198,13 @@ public struct PromptRenderer: Sendable {
         let boundaries: [Int: Int]?
         var fellBack = false
         if let segmentedEncoder {
-            if let segments = PromptSegmenter.segments(of: text, request: adapted, render: { try self.renderText($0) })
-            {
+            // Only the message strings differ from the first render, so the tools and arguments are not converted again.
+            let segments = PromptSegmenter.segments(of: text, request: adapted) { marked in
+                try self.renderPrepared(
+                    messages: marked.messages.map(\.jinjaValue), baseContext: prepared.baseContext,
+                    generationPrompt: true)
+            }
+            if let segments {
                 let encoded = try segmentedEncoder.encode(segments, in: text)
                 baseTokens = encoded.tokens
                 boundaries = encoded.boundaries

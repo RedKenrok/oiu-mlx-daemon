@@ -133,7 +133,7 @@ public final class Server: Sendable {
     /// The sockets launchd handed over, or nil when the daemon creates its own.
     let sockets: LaunchdSockets?
     let idleMonitor = IdleMonitor()
-    /// Lowers process priority (`PRIO_DARWIN_BG`) while no generation runs and restores it on admission.
+    /// Lowers process priority (`PRIO_DARWIN_BG`) while no request is being worked on.
     let priorityController: ProcessPriorityController
     /// Optional test override for `model_idle_seconds`, allowing sub-second model unload tests.
     let modelIdleDurationOverride: Duration?
@@ -553,6 +553,8 @@ public final class Server: Sendable {
 
     /// Writes prompt caches newest first within the stop path's deadline once all connections have drained.
     private func finishStop(_ reason: ExitReason?) async {
+        // Background priority slows the disk, and the deadline would then cut off more of the writes.
+        priorityController.disableAndRestore()
         let deadline: ContinuousClock.Instant
         switch reason {
         case .memoryPressure:

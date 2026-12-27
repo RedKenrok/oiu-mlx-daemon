@@ -370,9 +370,13 @@ struct LazyModelTests {
         #expect(sawUnloaded)
         #expect(engine.persistCount.withLockedValue { $0 } >= 1)
         #expect(wiredReleased.withLockedValue { $0 } >= 1)
-        let unloadedState = DaemonState.report(cacheDirectory: configuration.cacheDirectory, pid: getpid())
-        #expect(unloadedState?["model_state"] as? String == "configured")
-        #expect(unloadedState?["model"] == nil)
+        // `/health` asks the host, and the state file follows a moment later.
+        let cacheDirectory = configuration.cacheDirectory
+        #expect(
+            await Self.eventually {
+                let state = DaemonState.report(cacheDirectory: cacheDirectory, pid: getpid())
+                return state?["model_state"] as? String == "configured" && state?["model"] == nil
+            })
 
         // A later generation reloads the model cleanly.
         let second = try await Self.sendHTTP(socketPath: configuration.socket, request: chatRequest)
@@ -383,8 +387,8 @@ struct LazyModelTests {
         try await running.value
     }
 
-    /// Background priority activates while idle, clears on generation admission before model load,
-    /// re-activates after generation completes, and works with the real macOS `PRIO_DARWIN_BG` syscall.
+    /// Background priority activates while idle, clears for each request before the model load,
+    /// re-activates after the last response, and works with the real macOS `PRIO_DARWIN_BG` syscall.
     @Test func processPriorityEntersBackgroundWhileIdleAndClearsBeforeLoad() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-prio-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
@@ -433,10 +437,22 @@ struct LazyModelTests {
         #expect(inBackgroundDuringLoad.withLockedValue { $0 } == false)
         #expect(await Self.eventually { inBackground.withLockedValue { $0 } == true })
 
+        // A request is parsed at normal priority too, also when it is then refused before it gets a place in the queue.
+        for path in ["/v1/chat/completions", "/v1/messages/count_tokens", "/v1/embeddings"] {
+            let before = transitions.withLockedValue { $0.count }
+            let refused = try await Self.sendHTTP(
+                socketPath: configuration.socket,
+                request: "POST \(path) HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1\r\n\r\n{")
+            #expect(refused.contains("400 Bad Request"))
+            #expect(
+                await Self.eventually { transitions.withLockedValue { Array($0.dropFirst(before)) } == [false, true] })
+        }
+
         server.stop()
         try await running.value
         #expect(inBackground.withLockedValue { $0 } == false)
-        #expect(transitions.withLockedValue { $0 } == [true, false, true, false])
+        #expect(
+            transitions.withLockedValue { $0 } == [true, false, true, false, true, false, true, false, true, false])
 
         // Verify the real Darwin `setpriority(PRIO_DARWIN_PROCESS, 0, PRIO_DARWIN_BG)` round trip.
         defer { ProcessPriorityController.setDarwinBackground(false) }

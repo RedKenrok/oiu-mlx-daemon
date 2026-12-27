@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Expected impact | High for the first answer after a load |
+| Expected impact | Low, at most about 0.7 s after a load |
 | Confidence | High on the mechanism, medium on the size |
 | Size of the change | Small |
 | Affects | Each load of Qwen4 |
@@ -21,7 +21,7 @@ oiu stores the converted Qwen4 tokenizer on disk, so it does not have to convert
 
 ## Expected impact
 
-The tokenizer takes 4.7 to 4.8 s of the 13 s load (measured). How much of this is the decoder is not known. A saving of up to about 3 s is a guess.
+The tokenizer takes about 0.7 s, before a model load of 8.3 to 8.4 s ([measured](../technical/performance.md#loading-and-unloading-qwen4)). How much of this is the decoder is not known.
 
 ## Possible solutions
 

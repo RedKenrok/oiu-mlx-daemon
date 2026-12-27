@@ -498,6 +498,8 @@ extension OrderedJSON {
                 }
                 if byte == UInt8(ascii: "\\") {
                     var buffer = utf8 ?? []
+                    // Without a second reference to the array, appending does not copy all of it.
+                    utf8 = nil
                     if runStart < index {
                         buffer.append(contentsOf: bytes[runStart..<index])
                     }

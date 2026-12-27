@@ -1,31 +1,27 @@
 # Performance review
 
-These reports describe 21 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
+These reports describe 18 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
 
 **The evidence comes from reading code, not from running models.** Each number says whether it is measured (from [performance](../technical/performance.md), a patch note or an upstream pull request), calculated, or a guess. Measure a problem before you build a solution for it. Line numbers refer to commit `ac1c064` with all patches applied.
 
 ## Recommended order
 
-1. **[Remove the coverage counters](coverage-in-release-builds.md), and then measure again.** They slow all CPU work, so they change the starting point of every other report.
-2. **Small changes with a clear effect:** [the priority during preparation](preparation-at-background-priority.md), [the penalty wrapper](penalty-disables-batched-verification.md), [the tokenizer cache](qwen4-tokenizer-cache-decoder.md) and [the JSON parser](json-parser-copies-at-escapes.md).
-3. **Larger work with a wide effect:** [sampling](sampling-sorts-the-vocabulary-twice.md) and [the reserved answer](answer-reservation-evicts-conversations.md).
-4. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
+1. **Small changes with a clear effect:** [the penalty wrapper](penalty-disables-batched-verification.md) and [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
+2. **Larger work with a wide effect:** [sampling](sampling-sorts-the-vocabulary-twice.md) and [the reserved answer](answer-reservation-evicts-conversations.md).
+3. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
 The other reports matter mainly for one model, one setting or one kind of request.
 
 ## Reports
 
-### Build and start of a request
+### Start of a request
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [Release builds contain code-coverage counters](coverage-in-release-builds.md) | High for CPU work, low to medium for decode | Small |
-| [Requests are prepared at background priority](preparation-at-background-priority.md) | High | Small |
-| [The Qwen4 tokenizer cache is read with a slow decoder](qwen4-tokenizer-cache-decoder.md) | High for the first answer after a load | Small |
-| [The whole conversation is tokenised again on every turn](conversation-is-tokenised-every-turn.md) | Medium to high on long conversations | Medium |
-| [The chat template is rendered four to five times per request](chat-template-is-rendered-repeatedly.md) | Medium | Small to medium |
+| [The Qwen4 tokenizer cache is read with a slow decoder](qwen4-tokenizer-cache-decoder.md) | Low, at most about 0.7 s after a load | Small |
+| [The whole conversation is tokenised again on every turn](conversation-is-tokenised-every-turn.md) | Low, at most 0.2 s for 207,000 tokens on an M6 | Medium |
+| [The chat template is rendered four to five times per request](chat-template-is-rendered-repeatedly.md) | Low on an M6, not measured on an M1 | Medium |
 | [Every image is decoded and scaled again on every turn](images-are-decoded-every-turn.md) | Medium with many screenshots, none otherwise | Medium |
-| [The JSON parser copies the whole string at every escape](json-parser-copies-at-escapes.md) | Low for normal files, medium for very large strings | Small |
 
 ### Prompt caches and memory
 

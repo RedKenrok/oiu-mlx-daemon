@@ -2,7 +2,7 @@
 
 | | |
 | --- | --- |
-| Expected impact | Medium to high on long conversations |
+| Expected impact | Low, at most 0.2 s for 207,000 tokens on an M6 |
 | Confidence | High on the behaviour, medium on the size |
 | Size of the change | Medium |
 | Affects | Every request, growing with its length |
@@ -21,7 +21,7 @@ There is a second cost. When a message contains the text of a special token, suc
 
 ## Expected impact
 
-Preparing 112,915 tokens takes 0.55 to 0.61 s (measured). The share of the tokenizer in this is not known. On the MacBook Air (M1, 8 GB), most of the time goes to the chat template instead (see [the template report](chat-template-is-rendered-repeatedly.md)).
+Preparing 207,555 tokens takes 0.18 to 0.19 s on the Mac mini (M6, 32 GB) ([measured](../technical/performance.md#turn-cache)). The share of the tokenizer in this is not known. The MacBook Air (M1, 8 GB) needs a new measurement.
 
 ## Possible solutions
 
