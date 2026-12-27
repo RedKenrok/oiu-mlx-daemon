@@ -26,7 +26,7 @@ The calibrated token limit is only slightly larger than the window. All other co
 - Qwen4 with a calibrated window of 122,880 tokens leaves about 6,500 tokens for all other conversations (calculated).
 - Qwen3.8 with a window of 59,392 tokens leaves about 0.3 GB (calculated).
 - Each switch between conversations costs one write and one read. For Qwen3.8 at 32,768 tokens, that is about 0.3 s plus 0.4 s (measured).
-- A model without the SSD cache loses the conversation (see [the report on Inkling 2](inkling2-has-no-ssd-cache.md)).
+- A model without the SSD cache loses the conversation.
 
 ## Possible solutions
 

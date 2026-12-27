@@ -170,7 +170,7 @@ def request_inputs(processor, template, request):
             content = parts
         messages.append({**message, "content": content})
     tokenizer = getattr(processor, "tokenizer", processor)
-    # Qwen3.5 and Qwen3.8 turn thinking off with the first. Qwen4 and Inkling 2 only read the second.
+    # Qwen3.5 and Qwen3.8 turn thinking off with the first. Qwen4 only reads the second.
     # Muse Glimmer cannot turn reasoning off, so it gets its lowest level.
     thinking = {"enable_thinking": False}
     if "assistant to=self" in template:
@@ -191,17 +191,13 @@ def request_inputs(processor, template, request):
 def answer_opening(template, message):
     """Return the text between the prompt and the answer.
 
-    Inkling 2 opens every answer with a message frame, and it reasons even at effort none. Muse Glimmer
-    addresses each message to a recipient, and its prompt ends inside the first header.
+    Muse Glimmer addresses each message to a recipient, and its prompt ends inside the first header.
     """
     reasoning = message.get("reasoning_content")
-    if "assistant to=self" in template:
-        thinking = f" to=self<|message|>{reasoning}<|eom|><|start|>assistant" if reasoning else ""
-        return thinking + " to=user<|message|>"
-    if "<|content_text|>" not in template:
+    if "assistant to=self" not in template:
         return ""
-    thinking = f"<|message_model|><|content_thinking|>{reasoning}<|end_message|>" if reasoning else ""
-    return thinking + "<|message_model|><|content_text|>"
+    thinking = f" to=self<|message|>{reasoning}<|eom|><|start|>assistant" if reasoning else ""
+    return thinking + " to=user<|message|>"
 
 
 def answer_logprobs(model, inputs, opening, answer, one_by_one):

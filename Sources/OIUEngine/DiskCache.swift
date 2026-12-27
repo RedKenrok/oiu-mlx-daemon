@@ -259,7 +259,7 @@ public final class DiskCache {
     }
 
     /// Whether the SSD cache can store these layers. It stores a layer either in token ranges or as
-    /// one copy per point, so it cannot store a `CacheList` that needs both, such as Inkling 2's.
+    /// one copy per point, so it cannot store a `CacheList` that needs both.
     static func supports(_ layers: [any KVCache], snapshotLayers: [Int]) -> Bool {
         layers.indices.allSatisfy { index in
             guard snapshotLayers.contains(index) else { return isTokenSegmentable(layers[index]) }

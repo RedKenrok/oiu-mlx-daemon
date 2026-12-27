@@ -166,7 +166,6 @@ public struct Settings {
             case "profile": return profile
             case "checkpoint": return "checkpoint limit in config.json"
             case "generation_config.json": return "generation_config.json"
-            case "family": return "default for this model family"
             default: return "default"
             }
         }

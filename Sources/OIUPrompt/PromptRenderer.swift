@@ -258,7 +258,7 @@ public struct PromptRenderer: Sendable {
                     suffix.isEmpty ? tokens.count : position(before: suffix, endingAt: tokens.count, in: tokens)
             }
             if let messagesEnd {
-                // A template without a generation prompt, such as Inkling 2's, ends with the messages.
+                // A template without a generation prompt ends with the messages.
                 // The model must still read one token to answer, so the cache resumes before the last one.
                 resumeLength = min(messagesEnd, tokens.count - 1)
                 if let boundaries {

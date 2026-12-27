@@ -9,7 +9,7 @@ OptiQ Qwen3.5 and Qwen3.8 checkpoints store their vision encoder in `optiq_visio
 ## The change
 
 - **OptiQ vision sidecar.** `MLXVLM.Qwen35` conforms to `AdditionalWeightFilesProviding` returning `["optiq_vision.safetensors"]`, loading vision weights lazily only on the first image request. `MLXVLM.Qwen35.prepare` also drops transient `precomputedPositionIds` from returned target state.
-- **Direct image prompt preparation.** New `ImagePromptPreparing` protocol and `PreparedImagePrompt` struct in `MLXLMCommon`, implemented by `Qwen3VLProcessor`, `Inkling2Processor`, and `MessageGeneratorUserInputProcessor`.
+- **Direct image prompt preparation.** New `ImagePromptPreparing` protocol and `PreparedImagePrompt` struct in `MLXLMCommon`, implemented by `Qwen3VLProcessor` and `MessageGeneratorUserInputProcessor`.
 
 ## Checks
 

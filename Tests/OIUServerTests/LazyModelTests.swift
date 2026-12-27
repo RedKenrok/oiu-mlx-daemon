@@ -293,6 +293,9 @@ struct LazyModelTests {
 
         let first = try await Self.sendHTTP(socketPath: configuration.socket, request: request)
         #expect(first.contains("500"))
+        // The client learns which model failed and where to find the reason.
+        #expect(first.contains("Could not load the model \\\"Alpha\\\""))
+        #expect(first.contains("oiu status"))
         let failedState = DaemonState.report(cacheDirectory: configuration.cacheDirectory, pid: getpid())
         #expect(failedState?["model"] == nil)
         #expect(failedState?["model_state"] as? String == "configured")
@@ -308,6 +311,12 @@ struct LazyModelTests {
 
         server.stop()
         try await running.value
+    }
+
+    /// The reason of a failed load names what mlx-swift-lm could not read.
+    @Test func loadErrorMessageNamesTheReason() {
+        let message = ModelHost.safeLoadErrorMessage(ModelFactoryError.unsupportedModelType("unknown_type"))
+        #expect(message == "model load failed: Unsupported model type: unknown_type")
     }
 
     /// Repeated `/health` polling does not keep a loaded model past `model_idle_seconds`: weights

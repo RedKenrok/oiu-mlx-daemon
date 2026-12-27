@@ -172,12 +172,6 @@ public struct ModelCatalog: Sendable {
                 model.sources[key] = "profile"
             }
         }
-        if (model.sources["mtp"] ?? "default") == "default", model.draftModel == nil,
-            !ModelFamilyRegistry.detect(in: folder).draftsByDefault
-        {
-            model.mtp = false
-            model.sources["mtp"] = "family"
-        }
         guard model.idleSeconds >= model.modelIdleSeconds else {
             throw ConfigurationError(message: "idle_seconds must be at least models.\(name).model_idle_seconds")
         }
@@ -409,8 +403,7 @@ public struct ModelCatalog: Sendable {
             let names = try? JSONSerialization.jsonObject(with: header) as? [String: Any]
         else { return false }
         return names.keys.contains { name in
-            // A DSpark drafter, such as Inkling 2's, has a Markov head and no `mtp` scope.
-            ["mtp.", "model.mtp.", "language_model.mtp.", "markov_head."].contains { name.hasPrefix($0) }
+            ["mtp.", "model.mtp.", "language_model.mtp."].contains { name.hasPrefix($0) }
         }
     }
 }

@@ -7,7 +7,7 @@ This page describes the machines, the models used during development, and the ca
 | Machine | Role |
 |---|---|
 | MacBook Air (M1, 8 GB) | Writing and testing the server, launchd, cache and SSD code with small models. Running uio against the large model on the Mac mini (M6, 32 GB) over HTTPS. |
-| Mac mini (M6, 32 GB) | Running the large models: Qwen4-35B-A3B, Qwen3.8-27B and Inkling 2 Mini. All their speed and memory measurements happen here. |
+| Mac mini (M6, 32 GB) | Running the large models: Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5. All their speed and memory measurements happen here. |
 
 The MacBook Air (M1, 8 GB) cannot hold the large models. So the engine works with any model that mlx-swift-lm supports, and changes are tested with small models first:
 

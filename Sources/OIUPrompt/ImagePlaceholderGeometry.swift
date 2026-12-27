@@ -8,8 +8,6 @@ import OIUProtocol
 public enum ImagePlaceholderGeometry: Sendable, Equatable {
     /// Qwen3-VL / Qwen3.5 / Qwen3.8 / Qwen4 smart-resize patch grid geometry.
     case qwen3VL(rule: QwenVLImageSizeRule, imageTokenId: Int)
-    /// Inkling 2 native-patch merge block geometry.
-    case inkling2(rule: Inkling2ImageSizeRule, imageTokenId: Int)
     /// Muse Glimmer merged-patch geometry, with a marker token before and after each image.
     case museGlimmer(rule: MuseGlimmerImageSizeRule, imageTokenId: Int, startTokenId: Int, endTokenId: Int)
     /// Gemma 4 aspect-ratio-preserving soft-token geometry.
@@ -28,11 +26,6 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
             (try? Data(contentsOf: configURL))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
         let rule = resolvedFamily.imageSizeRule(in: modelDirectory)
-
-        if let inklingRule = rule as? Inkling2ImageSizeRule, let modelConfig {
-            let imageTokenId = (modelConfig["image_token_id"] as? NSNumber)?.intValue ?? 200_054
-            return .inkling2(rule: inklingRule, imageTokenId: imageTokenId)
-        }
 
         if let museRule = rule as? MuseGlimmerImageSizeRule, modelConfig?["vision_config"] is [String: Any] {
             let imageTokenId =
@@ -112,7 +105,7 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
     /// The placeholder token ID repeated for each vision patch token.
     public var imageTokenId: Int {
         switch self {
-        case .qwen3VL(_, let id), .inkling2(_, let id), .gemma4(_, let id), .gemma3(_, let id),
+        case .qwen3VL(_, let id), .gemma4(_, let id), .gemma3(_, let id),
             .museGlimmer(_, let id, _, _):
             return id
         }
@@ -135,14 +128,6 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
             let gridHeight = target.height / rule.patchSize
             let gridWidth = target.width / rule.patchSize
             return (gridHeight * gridWidth) / (rule.mergeSize * rule.mergeSize)
-        case .inkling2(let rule, _):
-            guard width > 0, height > 0 else {
-                throw APIError.invalidRequest("Could not prepare image input: The image is empty.")
-            }
-            let block = rule.patchSize * rule.mergeSize
-            let rows = (height + block - 1) / block
-            let columns = (width + block - 1) / block
-            return rows * columns
         case .museGlimmer(let rule, _, _, _):
             let target = try rule.targetSize(width: width, height: height)
             let block = rule.patchSize * rule.mergeSize

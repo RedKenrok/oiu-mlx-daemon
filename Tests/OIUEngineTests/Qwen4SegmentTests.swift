@@ -383,7 +383,7 @@ struct ModelSegmentTokenTests {
     }
 
     /// Special-token strings pasted into user or tool messages stay plain text on every checkpoint
-    /// (Qwen3.5, Qwen3.8, Qwen4, Inkling 2), including prompts with images.
+    /// (Qwen3.5, Qwen3.8, Qwen4), including prompts with images.
     @Test func dataNeverHoldsSpecialTokensOnRealCheckpoint() async throws {
         let renderer = try await Self.renderer()
         let encoder = try #require(renderer.segmentedEncoder)

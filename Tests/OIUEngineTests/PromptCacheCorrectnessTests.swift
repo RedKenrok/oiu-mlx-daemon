@@ -43,14 +43,13 @@ enum TestCheckpoint {
         return (layers?.intValue ?? 0) > 0 || directory.map(ModelCatalog.hasMTPHead) ?? false
     }
 
-    /// Whether `kv_bits = 8` has a layer to store in 8 bits. Every attention layer of Inkling 2 pairs
-    /// its keys and values with a second cache, and those layers stay 16-bit. Qwen4 pairs them too,
-    /// but its kernels that read 8-bit rows are part of the speed patches.
+    /// Whether `kv_bits = 8` has a layer to store in 8 bits. Qwen4 pairs its keys and values with a
+    /// second cache, and its kernels that read 8-bit rows are part of the speed patches.
     static var hasEightBitCache: Bool {
         #if OIU_REQUIRED_PATCHES_ONLY
             if modelType.hasPrefix("qwen4") { return false }
         #endif
-        return !modelType.hasPrefix("inkling2")
+        return true
     }
 
     /// Whether the library knows how this model marks its reasoning. Gemma 3 does not reason.
@@ -581,7 +580,7 @@ struct PromptCacheCorrectnessTests {
         let prompt = try engine.renderer.render(request)
 
         let collected = OSAllocatedUnfairLock(initialState: (text: "", logprobs: [TokenLogProbability]()))
-        // Some models, such as Inkling 2, reason even at effort `none`, so the limit leaves room for that.
+        // Some models, such as Muse Glimmer, reason even at effort `none`, so the limit leaves room for that.
         let summary = try await engine.generate(prompt: prompt, request: request, maxTokens: 256) { event in
             switch event {
             case .content(let piece):

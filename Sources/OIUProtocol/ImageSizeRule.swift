@@ -276,33 +276,6 @@ public struct QwenVLImageSizeRule: ImageSizeRule, Equatable, Sendable {
     }
 }
 
-/// Image size rule for Inkling 2 (`Inkling2Processor`), which reads native merge blocks without downscaling below its patch budget.
-public struct Inkling2ImageSizeRule: ImageSizeRule, Equatable, Sendable {
-    public let patchSize: Int
-    public let mergeSize: Int
-
-    /// Creates an Inkling 2 image rule from `native_patch_size` and `adapter_merge_size`.
-    public init(patchSize: Int = 20, mergeSize: Int = 2) {
-        self.patchSize = patchSize
-        self.mergeSize = mergeSize
-    }
-
-    public var ruleName: String { "inkling2" }
-    public var scaleFilter: ImageScaleFilter { .catmullRom }
-
-    public var capabilityDescriptor: ImageSizeDescriptor? {
-        ImageSizeDescriptor(patchSize: patchSize, mergeSize: mergeSize)
-    }
-
-    /// Inkling 2 reads native resolution directly; only images above uio's fallback budget are shrunk on arrival.
-    public func targetSize(width: Int, height: Int) throws -> (width: Int, height: Int) {
-        guard width > 0, height > 0 else {
-            throw APIError.invalidRequest("Could not prepare image input: The image is empty.")
-        }
-        return FallbackImageSizeRule.claudeHigh.size(width: width, height: height)
-    }
-}
-
 /// Image size rule for Muse Glimmer (`MuseGlimmerProcessor`), which picks the grid of merged patches closest to the image's shape.
 public struct MuseGlimmerImageSizeRule: ImageSizeRule, Equatable, Sendable {
     public let patchSize: Int

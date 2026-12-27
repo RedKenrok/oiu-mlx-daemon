@@ -46,10 +46,6 @@ The legacy `/v1/completions` endpoint (for older tools) is still missing and is 
 
 The first Qwen4 request loads the tokenizer for 4.7 s, and then the model for 8.3 s ([performance](technical/performance.md#loading-and-unloading-qwen4)). Side by side, the load could take about 8 s. Open questions: a request that is refused after rendering, for example because its prompt is too long, would then load the model for nothing, and the tokenizer could instead stay in memory after an idle unload.
 
-### Decode kernels for several tokens on Inkling 2
-
-Checking 2 to 8 tokens costs Inkling 2 twice the time of one token, because the fused decode kernels take one token only. So its draft head makes decoding slower, and drafts are off by default ([performance](technical/performance.md#inkling-2-on-the-mac-mini-m6-32-gb)). Kernels for a few tokens would let the head pay off. This work belongs in mlx-swift-lm.
-
 ### Bonjour TXT records
 
 Clients on the network could read the version, the APIs and whether TLS is on from the Bonjour advertisement. launchd advertises the socket (`tls.bonjour`) while no daemon runs, but its `Bonjour` key only takes service names, not TXT records. A daemon that registers its own record is only visible while it runs, which hides oiu exactly when it is idle. So this waits for a way to attach TXT records to launchd's advertisement, or for a reason to accept the gap.

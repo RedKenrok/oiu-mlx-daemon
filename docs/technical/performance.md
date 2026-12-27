@@ -13,7 +13,6 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
-| Inkling 2 decode | Inkling-2-Mini-oQ4e-mtp, Mac mini (M6, 32 GB) | 33.0 to 36.4 tok/s, without drafts | [Inkling 2](#inkling-2-on-the-mac-mini-m6-32-gb) |
 | Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.9 to 11.1 tok/s, level with oMLX. Long prompts take about 20% longer | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
@@ -30,7 +29,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | mlx-lm | 0.32.2 with MLX 0.32.5 (Homebrew) on the MacBook Air (M1, 8 GB), 0.32.3.dev8 (from oMLX) on the Mac mini (M6, 32 GB) |
 | oMLX | 0.8.6rc1 for speed, 0.8.8 for image and embedding answers |
 
-Most Qwen4, Qwen3.8 and Inkling 2 runs use three requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, and an **edit** that renames a variable in a 160-line file and writes the whole file. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
+Most Qwen4 and Qwen3.8 runs use three requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, and an **edit** that renames a variable in a 160-line file and writes the whole file. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
 
 ## Qwen4 on the Mac mini (M6, 32 GB)
 
@@ -236,20 +235,6 @@ Tokens per second, with the accepted share of the drafts (22 December 2026). "Ch
 - **`mtp_drafts` 3 is the best setting for Qwen3.8.** It is 16 to 54% faster than the default of 1. The default stays 1, because Qwen4 does not gain from more drafts.
 - **The same request can give another text.** The step widths follow measured times, and bfloat16 rounding differs per width. So two runs can part where two tokens are almost equally likely. For the same reason, `seed` does not reproduce an answer with `mtp_drafts` above 1.
 
-## Inkling 2 on the Mac mini (M6, 32 GB)
-
-Inkling-2-Mini-oQ4e-mtp loads in 2.3 to 4.6 s and holds 15.6 GB, plus 0.44 GB with its DSpark draft head. It reads prompts at about 960 tokens per second. Decode in tokens per second, with the accepted share of the drafts (22 December 2026):
-
-| `mtp_drafts` | Story | Paragraph | Edit | Story, temperature 0.7 |
-|---|---|---|---|---|
-| off (default) | 35.6 to 36.4 | 33.0 to 33.9 | 33.2 to 34.0 | 34.3 to 36.1 |
-| 1 | 27.3 to 28.7 (55%) | 25.9 to 26.1 (78%) | 28.2 to 28.5 (84%) | 25.4 to 29.6 (54 to 60%) |
-| up to 3, chosen per step | 32.0 (43%) | 32.3 (69%) | 35.1 (68%) | 32.7 (47%) |
-| 7 | 18.9 (14%) | 22.8 (28%) | 24.4 (29%) | 19.0 (15%) |
-
-- **Drafts do not pay off.** A step of 2 to 8 tokens takes twice as long as a step of 1, because only single tokens use the fused decode kernels. The head also always computes its whole block of 8. Decode kernels for 2 to 8 tokens would change this.
-- **The turn cache works, the SSD cache is off.** In a live conversation, the third turn reused 803 of 930 tokens. The SSD cache cannot store layers that combine attention keys with convolution states.
-
 ## Muse Glimmer 1.5 on the Mac mini (M6, 32 GB)
 
 A dense 30B model, so every token reads all the weights. Requests through the daemon at temperature 0, one run each (23 December 2026):
@@ -404,14 +389,13 @@ The main agent did not compact its context in either run. The difference in time
 | Qwen3.8-27B-OptiQ-4bit | on | 16 | 59,392 | 354 s |
 | Qwen3.8-27B-OptiQ-4bit | off | 16 | 67,584 | 389 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 8 | 86,016 | 1,330 s |
-| Inkling-2-Mini-oQ4e-mtp | off | 16 | 133,120 | 389 s |
 
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
 - **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `required/0013`, the window with MTP is 8,192 instead of 26,624 tokens. Without `required/0007`, the 8-bit window is 32,768 instead of 76,800.
 
 ## Comparison table for the README
 
-The [README](../../README.md#performance) compares oiu, oiu with only the required patches (`PATCH_SET=required`) and oMLX on three models. `comparisons/readme-bench.sh` measured every row with two server starts:
+The [README](../../README.md#performance) compares oiu, oiu with only the required patches (`PATCH_SET=required`) and oMLX on two models. `comparisons/readme-bench.sh` measured every row with two server starts:
 
 - **Programs.** oiu from commit `4f09433`, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0.
 - **Dates.** The two oiu rows of Qwen4 are from 25 December 2026. All other rows are from 27 December 2026.
@@ -423,7 +407,6 @@ What the speed patches add:
 |---|---|---|---|
 | Qwen4 | 62.6 to 130 tok/s | 17.7 to 13.0 s | 1.37 to 1.07 s |
 | Qwen3.8 | 12.9 to 18.3 tok/s | about level | about level |
-| Inkling 2 | level | level | level |
 
 With INT8 prefill on, oMLX reads the two long Qwen4 prompts in 11.5 and 11.0 s, against 12.8 and 12.4 s without it.
 
@@ -531,7 +514,7 @@ The task was a small Go module: two packages written by two parallel subagents, 
 
 - **Smaller models are weaker agents.** The 9B model wrote the same module, but sent 6 tool calls with broken arguments and stopped at uio's step limit. The 4B model wrote Go code that did not compile.
 - **Set uio's `tools.timeout_seconds` high.** uio stops a Bash command after 60 s by default, and a queued subagent is a Bash command.
-- **Images work.** Inkling 2, Qwen4 and Qwen3.8 each described a screenshot, a diagram and a photo correctly, except for one letter.
+- **Images work.** Qwen4 and Qwen3.8 each described a screenshot, a diagram and a photo correctly, except for one letter.
 
 ### uio's evaluation tasks
 
@@ -540,7 +523,6 @@ The task was a small Go module: two packages written by two parallel subagents, 
 | Model | `kv_bits` | Passed |
 |---|---|---|
 | Qwen4-35B-A3B-oQ4e-mtp | 16 | 10 of 10 |
-| Inkling-2-Mini-oQ4e-mtp (`mtp` on) | 16 | 9 of 10 |
 | Qwen3.8-27B-OptiQ-4bit | 16 | 8 of 10 |
 | Qwen3.8-27B-OptiQ-4bit | 8 | 8 of 10 |
 | Qwen3.5-9B-OptiQ-4bit | 16 | 7 of 10 |
@@ -560,7 +542,6 @@ One attempt per task cannot separate two settings that differ by one task. The t
 | Qwen3.5-9B-OptiQ-4bit | 0.25 / 0.56 | 0.12 / 0.50 | 0.25 / 0.31 | 0.21 / 0.51 | 0.37 / 0.25 |
 | Qwen3.8-27B-OptiQ-4bit | 0.25 / 0.31 | 0.43 / 0.67 | 0.25 / 0.47 | 0.25 / 0.37 | 0.19 / 0.13 |
 | Qwen4-35B-A3B-oQ4e-mtp | 1.90 / 1.44 | 1.36 / 2.35 | 1.47 / 2.49 | 2.33 / 2.87 | 2.56 / 2.44 |
-| Inkling-2-Mini-oQ4e-mtp (memory only) | 1.55 / 3.00 | 0.66 / 1.57 | 1.74 / 5.65 | 5.51 / 5.71 | 1.15 / 2.96 |
 | Muse-Glimmer-1.5-30B-MLX-4bit | 0.25 / 0.27 | 0.13 / 0.16 | 0.20 / 0.25 | 0.24 / 0.30 | no head |
 | Muse-Glimmer-1.5-30B-oQ4e | 0.22 / 0.25 | 0.258 / 0.128 | 0.19 / 0.23 | 0.33 / 0.28 | no head |
 
@@ -598,11 +579,10 @@ oiu's greedy answers to three images, scored by oMLX 0.8.8 on the same weights (
 |---|---|---|
 | Qwen4-35B-A3B-oQ4e-mtp | 0.027 to 0.036 | 0.45 (0.88) / 0.92 (3.14) / 0.81 (1.13) |
 | Qwen3.8-27B-OptiQ-4bit | 0.006 to 0.014 | 0.38 (0.25) / 0.12 (0.21) / 0.09 (0.28) |
-| Inkling-2-Mini-oQ4e-mtp | 0.011 to 0.024 | 0.48 (0.37) / 0.22 (0.47) / 0.16 (0.23) |
 | Muse-Glimmer-1.5-30B-oQ4e | 0.0002 or less | 0.003 (0.001) / 0.001 (0.001) / 0.006 (0.001) |
 | Muse-Glimmer-1.5-30B-MLX-4bit | 0.005 to 0.010 | 0.25 (0.07) / 0.08 (0.03) / 0.16 (0.02) |
 
-Muse Glimmer is scored by oMLX 0.8.9. Four of the fifteen answers pass the strict check. The others miss it at a few positions. The mean differences are small, and the one changed top token of Muse Glimmer has a lead of only 0.25. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
+Muse Glimmer is scored by oMLX 0.8.9. Some answers miss the strict check at a few positions. The mean differences are small, and the one changed top token of Muse Glimmer has a lead of only 0.25. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
 
 ### Embeddings
 
