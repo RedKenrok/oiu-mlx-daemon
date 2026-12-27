@@ -5,21 +5,29 @@
 # rehearsed in a temporary worktree, and no tree changes until every series has passed, so an
 # interrupted or failed run never leaves one tree on a new series and the other on an old one.
 #
+# Each directory holds a file `series` with one patch per line, in the order of application: the set
+# (`required` or `speed`) and the file. With --required, the `speed` patches are left out.
+#
 # With --verify, it only checks: each tree is at the commit its parent pins, has no staged changes,
 # and holds exactly its commit plus its patches. It exits 1 and names the first difference otherwise.
 
 set -eu
 
 usage() {
-    echo "usage: $0 [--verify] <tree> <patch-dir> [<tree> <patch-dir> ...]" >&2
+    echo "usage: $0 [--verify] [--required] <tree> <patch-dir> [<tree> <patch-dir> ...]" >&2
     exit 2
 }
 
 verify=false
-if [ "${1:-}" = "--verify" ]; then
-    verify=true
+required_only=false
+while :; do
+    case "${1:-}" in
+        --verify) verify=true ;;
+        --required) required_only=true ;;
+        *) break ;;
+    esac
     shift
-fi
+done
 if [ "$#" -lt 2 ] || [ $(($# % 2)) -ne 0 ]; then
     usage
 fi
@@ -43,24 +51,31 @@ fail() {
     exit 1
 }
 
-# Lists the patch files of a directory in byte order, one per line. When `required/` or `speed/`
-# subdirectories exist, `required/*.patch` is listed first and `speed/*.patch` second, so required
-# patches always apply before speed patches. The C locale keeps the order the same on every Mac.
+# Lists the patches that the `series` file of a directory names, one path per line. It fails when the
+# file and the directory disagree, because a patch that nobody lists would silently not apply.
 patch_list() {
-    (LC_ALL=C
-    if [ -d "$1/required" ] || [ -d "$1/speed" ]; then
-        for sub in required speed; do
-            if [ -d "$1/$sub" ]; then
-                for patch in "$1/$sub"/*.patch; do
-                    if [ -f "$patch" ]; then printf '%s\n' "$patch"; fi
-                done
-            fi
-        done
-    else
-        for patch in "$1"/*.patch; do
-            if [ -f "$patch" ]; then printf '%s\n' "$patch"; fi
-        done
-    fi)
+    series="$1/series"
+    [ -f "$series" ] || fail "$1 has no series file"
+    lines=$(sed -e 's/#.*//' "$series" | awk 'NF')
+    [ -n "$lines" ] || fail "no patches found in $series"
+    # The required set must build without the speed set, so it cannot depend on a speed patch before it.
+    problem=$(printf '%s\n' "$lines" | awk '
+        NF != 2 || ($1 != "required" && $1 != "speed") { print "holds a line that is not a set and a file: " $0; exit }
+        seen[$2]++ { print "lists " $2 " twice"; exit }
+        $1 == "speed" { speed = $2 }
+        $1 == "required" && speed != "" { print "lists the required patch " $2 " after the speed patch " speed; exit }')
+    [ -z "$problem" ] || fail "$series $problem"
+    printf '%s\n' "$lines" | awk '{ print $2 }' | LC_ALL=C sort >"$state_dir/listed"
+    (cd "$1" && find . -name '*.patch' -type f) | cut -c 3- | LC_ALL=C sort >"$state_dir/present"
+    missing=$(LC_ALL=C comm -23 "$state_dir/listed" "$state_dir/present" | head -n 1)
+    [ -z "$missing" ] || fail "$series lists $missing, which does not exist"
+    unlisted=$(LC_ALL=C comm -13 "$state_dir/listed" "$state_dir/present" | head -n 1)
+    [ -z "$unlisted" ] || fail "$series does not list $unlisted"
+    while IFS= read -r patch; do
+        [ -f "$1/${patch%.patch}.md" ] || fail "$1/$patch has no note ${patch%.patch}.md"
+    done <"$state_dir/listed"
+    printf '%s\n' "$lines" | awk -v directory="$1" -v required_only="$required_only" '
+        required_only != "true" || $1 == "required" { print directory "/" $2 }'
 }
 
 # Prints one line per file that differs from HEAD: its checksum, whether it is executable, and its

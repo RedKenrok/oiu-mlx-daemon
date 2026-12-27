@@ -32,7 +32,7 @@ An M6 can gain less.
 ## Possible solutions
 
 1. **Take it with MLX 0.33.0** (see [the report on overhead per operation](mlx-overhead-per-operation.md)).
-2. **Backport the kernel.** A patch must then also update the generated copies in `vendor/mlx-swift/Source/Cmlx/mlx-generated/`, as `patches/mlx-swift/0001` does for the INT8 kernels.
+2. **Backport the kernel.** A patch must then also update the generated copies in `vendor/mlx-swift/Source/Cmlx/mlx-generated/`, as `patches/mlx-swift/int8-dense-products` does for the INT8 kernels.
 
 **Risk.** Real. The new kernel computes the inverse of a matrix in another way, so the rounding can differ. All checks in [correctness](../technical/correctness.md) apply.
 
@@ -42,4 +42,4 @@ The prompts of 21,004 and 31,580 tokens, and the kernel alone at 2,048 tokens.
 
 ## Related work
 
-`speed/0012` speeds up the steps around this kernel, so the gains add up. INT8 prefill concerns the projections of this layer, not the recurrence.
+`qwen4/prompt-gated-delta-net-kernels` speeds up the steps around this kernel, so the gains add up. INT8 prefill concerns the projections of this layer, not the recurrence.

@@ -12,7 +12,7 @@ The daemon runs one request at a time. Batching runs several requests in one for
 Deferred until upstream `mlx-swift-lm` adds native batching support. Checking `vendor/mlx-swift-lm` showed that batching is not a small change:
 
 - `mlx-swift-lm` has no `BatchGenerator`, `BatchKVCache` or `BatchRotatingKVCache` (only `ArraysCache` implements `filter(batchIndices:)` and `extend(other:)`, and `RoPEApplication.swift` defines a `BatchPositionedKVCache` protocol). Building continuous batching today would require a multi-thousand-line patch to `mlx-swift-lm` plus major scheduler and turn-cache changes in `oiu`.
-- Qwen4's fused decode, sparse attention and PLE kernels (`Qwen4Exp.swift` and `Qwen4ExpKernels.swift`) assume batch size 1 (`B == 1`), and MTP wide-verify checkpoints (`MambaCache`, `speed/0001`–`0003`) also run on batch size 1 only. Batching on Qwen4 would bypass those fast paths and disable MTP drafting unless they were rewritten too.
+- Qwen4's fused decode, sparse attention and PLE kernels (`Qwen4Exp.swift` and `Qwen4ExpKernels.swift`) assume batch size 1 (`B == 1`), and MTP wide-verify checkpoints (`MambaCache`, `common/mamba-speculative-checkpoints`, `qwen35/mtp-wide-verify`, `qwen4/mtp-wide-verify`) also run on batch size 1 only. Batching on Qwen4 would bypass those fast paths and disable MTP drafting unless they were rewritten too.
 
 One request at a time was fast enough for a uio task with two parallel subagents on Qwen4: a subagent waited at most 18 s ([performance](technical/performance.md#uio-with-qwen4-on-the-mac-mini-m6-32-gb)). Revisit this once `mlx-swift-lm` gains native batched KV caches and generation.
 
@@ -28,7 +28,7 @@ oiu keeps one model in memory. On a Mac with 64 GB or more, two programs that us
 
 ### Offering patches upstream
 
-oiu does not offer its patches to mlx-swift-lm or MLX for now. mlx-swift-lm's policy asks the contributor to understand and own every line and to open each pull request by hand. Candidates, if that changes: `required/0006` (the conv-state leak), `required/0004` (the XML parameter close), `required/0005` as a setting, `required/0002` (`TokenSegmentableKVCache`), and a small hook protocol so `ContextCopyProposer` (`speed/0004`) could live in oiu.
+oiu does not offer its patches to mlx-swift-lm or MLX for now. mlx-swift-lm's policy asks the contributor to understand and own every line and to open each pull request by hand. Candidates, if that changes: `common/copy-conv-state-out-of-prompt-chunk` (the conv-state leak), `common/qwen-xml-literal-parameter-close` (the XML parameter close), `common/rejected-tool-call-preview-limit` as a setting, `common/token-segmentable-caches` (`TokenSegmentableKVCache`), and a small hook protocol so `ContextCopyProposer` (`common/mtp-context-copy`) could live in oiu.
 
 ### More endpoints
 

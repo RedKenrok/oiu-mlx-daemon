@@ -32,7 +32,7 @@ Lower peak memory allows a longer context window. It is not known whether the st
 ## Possible solutions
 
 1. **Pass `forceFused: true` above a size limit.** This is a small change. The rules of MLX suggest that the fused kernel is slower for these shapes, so it trades speed for memory.
-2. **Split the queries into tiles above a size limit**, as `required/0007` does for the 8-bit cache, but without a wait after each small tile.
+2. **Split the queries into tiles above a size limit**, as `common/tiled-quantized-prefill-attention` does for the 8-bit cache, but without a wait after each small tile.
 
 **Risk.** The rounding changes, so the checks in [correctness](../technical/correctness.md) apply.
 
@@ -42,4 +42,4 @@ Peak memory and time of a 300-token turn on 50,000 cached tokens with Qwen3.8. T
 
 ## Related work
 
-`required/0007` solves the same problem for the 8-bit cache only. One of the review agents judged that the fused paths cover all shapes that oiu uses. The rules in the MLX source do not support that for steps of 9 to 511 tokens.
+`common/tiled-quantized-prefill-attention` solves the same problem for the 8-bit cache only. One of the review agents judged that the fused paths cover all shapes that oiu uses. The rules in the MLX source do not support that for steps of 9 to 511 tokens.

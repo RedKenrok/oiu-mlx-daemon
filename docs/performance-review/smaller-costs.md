@@ -40,6 +40,6 @@ Each item below is real, but its expected gain is low. The reviewers estimate ea
 
 ## Long text prompts on Qwen3.5 and Qwen3.8 miss the fast rotary path
 
-**Problem.** The chunked prompt path always passes position numbers (`vendor/mlx-swift-lm/Libraries/MLXVLM/Models/Qwen35.swift:2495`). The fast path of `speed/0015` needs them to be absent (line 608). A guess is 1% or less of the prompt time.
+**Problem.** The chunked prompt path always passes position numbers (`vendor/mlx-swift-lm/Libraries/MLXVLM/Models/Qwen35.swift:2495`). The fast path of `qwen35/vlm-verify-rope-and-kv8` needs them to be absent (line 608). A guess is 1% or less of the prompt time.
 
 **Solutions.** Pass a single offset when the rest of the prompt has no image or video. The test `vlmFast1DRopeMatches3DMRopeOnEqualAxes` already compares the two paths.

@@ -24,7 +24,7 @@ Thinking budgets take the same slow path, because `ThinkingBudgetProcessor` does
 
 ## Expected impact
 
-Qwen3.5-4B and 9B take the slow path by default, because their `generation_config.json` sets `presence_penalty` to 1.5. Qwen4 and Qwen3.8 set no penalty, so they are affected only by an explicit penalty or budget. The note of `speed/0005` reports 10 to 14.6% faster sampled decode on Qwen3.5-0.8B from that patch as a whole. The loss per extra wait is a guess of 0.2 to 0.5 ms.
+Qwen3.5-4B and 9B take the slow path by default, because their `generation_config.json` sets `presence_penalty` to 1.5. Qwen4 and Qwen3.8 set no penalty, so they are affected only by an explicit penalty or budget. The note of `common/mtp-round-pipelining` reports 10 to 14.6% faster sampled decode on Qwen3.5-0.8B from that patch as a whole. The loss per extra wait is a guess of 0.2 to 0.5 ms.
 
 ## Possible solutions
 

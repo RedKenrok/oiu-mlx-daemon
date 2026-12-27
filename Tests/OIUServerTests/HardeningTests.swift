@@ -95,8 +95,9 @@ struct HardeningTests {
 
     /// The zeros behind failed arrays are shared by every reader, so a reader must be able to read
     /// a large failed array in full, keep its pointer while it reads a second failed array, and read
-    /// a view that walks backwards. MLX patch 0002 hands out one read-only mapping for this, from
-    /// its middle, so none of these reads leaves it or sees a pointer move.
+    /// a view that walks backwards. The patch `mlx/zeros-for-arrays-without-a-buffer` hands out one
+    /// read-only mapping for this, from its middle, so none of these reads leaves it or sees a
+    /// pointer move.
     @Test func failedArraysShareZerosThatEveryReaderCanUse() {
         let failure = MLXFailure()
         let (small, smallAfterLarge, large, reversed) = Stream.withNewDefaultStream(device: .gpu) {
@@ -121,8 +122,8 @@ struct HardeningTests {
         #expect((MLXArray([1, 2, 3] as [Float]) * 2).asArray(Float.self) == [2, 4, 6])
     }
 
-    /// MLX patch 0001 counts the buffers that wrap memory the caller owns, such as a file-backed
-    /// table, apart from MLX's own buffers. The tests build without `NDEBUG`, so MLX's asserts run:
+    /// The patch `mlx/reuse-buffers-beside-file-backed-tables` counts the buffers that wrap memory
+    /// the caller owns, such as a file-backed table, apart from MLX's own buffers. The tests build without `NDEBUG`, so MLX's asserts run:
     /// freeing a wrapped buffer checks that the count does not drop below zero, and the next MLX
     /// allocation checks that the count is not larger than all active memory. A count that does not
     /// go back down when a wrapped buffer is freed ends this test process.
