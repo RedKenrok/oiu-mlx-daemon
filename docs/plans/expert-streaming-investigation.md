@@ -55,16 +55,11 @@ Magnitude used a 4,096-token prompt and draft tokens. Its 2-bit file is about ha
 
 ## Steps
 
-### 1. Give Mistral and Qwen4 the same uio task
+### 1. Find a task that Mistral solves and Qwen4 does not
 
-The speed of both models with streamed experts is in [performance](../technical/performance.md#expert-streaming-with-omlx). What Mistral's answers are worth is still open. A slower model is only useful if it solves tasks that Qwen4 does not.
+Both models pass the uio acceptance task, and Mistral needs about eight times as long ([performance](../technical/performance.md#expert-streaming-with-omlx)). A slower model is only useful if it solves tasks that Qwen4 does not. Qwen4 passes all 10 tasks of uio's evaluation suite, so that suite cannot show it either. This needs harder tasks, which the user chooses.
 
-Run the uio acceptance task (the Go module with two subagents) on both models with oMLX. Two problems can stop the task before it says anything about the model:
-
-- oMLX could not parse a tool call of Mistral, whose arguments held a long shell command. Keep the raw tool call to see whether the model or the parser is wrong.
-- oMLX ran out of GPU memory (`kIOGPUCommandBufferCallbackErrorOutOfMemory`) on Qwen4 with the MTP head and the n-gram table on the SSD.
-
-Use a uio build that reserves a twelfth of the window for the next step (uio commit `22f412d` or later). An older build compacts after about 2,000 tokens with this task's settings.
+Mistral also leaves out a closing bracket in some tool calls. If oiu gets this model, forced tool-call syntax or a repair of that one mistake would keep those calls.
 
 ### 2. Record which experts Qwen4 picks
 

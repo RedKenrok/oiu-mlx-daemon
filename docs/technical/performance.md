@@ -208,6 +208,16 @@ Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp), without its MTP head a
 - **35% is too much for long prompts of Mistral.** oMLX had to give back 3.75 GB of expert memory to make room for the prompt, so it was slower than 28%.
 - **Swap stayed level** in every streamed run. It grew by 221 MB during the Qwen4 run with the MTP head and without streaming. Two other runs with those settings gave the same speeds within 3%, so the row stands.
 
+Both models pass the uio acceptance task on oMLX: a Go module with two parallel subagents, at effort `high` (uio 0.1.1-rc.4, one run each). Mistral ran with 35% of its experts in memory. Qwen4 ran with its MTP head and without expert streaming:
+
+| Model | Passed | Time | Dropped tool calls |
+|---|---|---|---|
+| Mistral 5 Nano | yes | 1,105 s | 4 of 30 answers |
+| Qwen4-35B-A3B | yes | 132 s | 0 |
+
+- **Mistral writes invalid tool calls.** In all four dropped calls, the list of commands has no closing bracket before the next argument, as in `{"commands": ["go test", "timeout_seconds": 60}`. So the model is wrong, and not oMLX's parser. Mistral started a subagent again when the first one had written no files.
+- **This task does not show that Mistral is the better model.** Qwen4 solves it too, in about an eighth of the time.
+
 The two basic costs, measured with `oiu-compare`:
 
 | Cost | Result |
