@@ -205,7 +205,10 @@ public struct PromptRenderer: Sendable {
                     generationPrompt: true)
             }
             if let segments {
-                let encoded = try segmentedEncoder.encode(segments, in: text)
+                let pieces =
+                    family.supportsQwenXMLToolSchema
+                    ? PromptSegmenter.joiningToolCallBodies(segments, in: text) : segments
+                let encoded = try segmentedEncoder.encode(pieces, in: text)
                 baseTokens = encoded.tokens
                 boundaries = encoded.boundaries
             } else {

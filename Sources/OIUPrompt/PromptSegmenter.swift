@@ -232,6 +232,34 @@ enum PromptSegmenter {
         return segments
     }
 
+    /// Turns the body of each Qwen XML tool call into one data piece, from after `<tool_call>\n` up to `</tool_call>`.
+    ///
+    /// Qwen4's own encoder reads the body in one go, and the model writes it that way. With a cut around each argument, a value that ends with a newline would give two newline tokens instead of one, so the prompt would differ from what the model wrote. Only control pieces are searched for the tags, so tags inside an argument cannot end the body early. The examples in the tool instructions stay as they are, because they open and close within one control piece.
+    static func joiningToolCallBodies(_ segments: [PromptSegment], in text: String) -> [PromptSegment] {
+        let opening = "<tool_call>\n"
+        var joined: [PromptSegment] = []
+        var bodyStart: String.Index?
+        for segment in segments {
+            var range = segment.range
+            if let start = bodyStart {
+                guard segment.control, let close = text[range].range(of: "</tool_call>") else { continue }
+                joined.append(PromptSegment(range: start..<close.lowerBound, control: false))
+                bodyStart = nil
+                range = close.lowerBound..<range.upperBound
+            }
+            if segment.control, let last = text[range].range(of: opening + "<function=", options: .backwards),
+                text[last.upperBound..<range.upperBound].range(of: "</tool_call>") == nil
+            {
+                let start = text.index(last.lowerBound, offsetBy: opening.count)
+                bodyStart = start
+                range = range.lowerBound..<start
+            }
+            joined.append(PromptSegment(range: range, control: segment.control))
+        }
+        // A body that never closes is not a tool call, so the pieces stay as they were.
+        return bodyStart == nil ? joined : segments
+    }
+
     /// Matches `expected` literally at `cursor`, appending a control segment when non-empty.
     private static func matchControl(
         _ expected: String, in text: String, cursor: inout String.Index, segments: inout [PromptSegment]
