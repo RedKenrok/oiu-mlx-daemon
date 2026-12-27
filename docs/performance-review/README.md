@@ -7,7 +7,6 @@ These reports describe 18 performance problems in oiu and in the patched `vendor
 ## Recommended order
 
 1. **A small change:** [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
-2. **Larger work with a wide effect:** [sampling](sampling-sorts-the-vocabulary-twice.md) and [the reserved answer](answer-reservation-evicts-conversations.md).
 3. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
 The other reports matter mainly for one model, one setting or one kind of request.
@@ -35,7 +34,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | Report | Expected impact | Change |
 | --- | --- | --- |
 | [A thinking budget makes MTP check its drafts one by one](thinking-budget-disables-batched-verification.md) | Low with a thinking budget, none otherwise | Small to medium |
-| [Default sampling sorts the whole vocabulary twice per row](sampling-sorts-the-vocabulary-twice.md) | Medium to high for sampled requests | Medium |
 | [Copying from the conversation works only with an MTP head](copies-need-a-draft-head.md) | Not measured for edits on models without a head, none for prose | Medium |
 | [JSON constraints do much CPU work per token](json-constraint-cost-per-token.md) | Low to medium | Medium |
 | [The pinned MLX has a known slowdown per operation](mlx-overhead-per-operation.md) | Low to medium for decode | Medium |

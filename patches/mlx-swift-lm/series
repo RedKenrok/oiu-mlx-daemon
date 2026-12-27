@@ -43,3 +43,4 @@ speed qwen4/decode-hot-path.patch
 speed common/eight-bit-list-caches.patch
 speed qwen4/8-bit-key-value-cache.patch
 speed common/map-unaligned-tables.patch
+speed common/top-k-from-best-blocks.patch
