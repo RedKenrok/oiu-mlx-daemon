@@ -248,7 +248,7 @@ public final class DiskCache {
     /// SSD cache.
     static func fingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
-        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Bool = false,
+        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Int8PrefillPath? = nil,
         lmPatches: String = BuildInfo.mlxSwiftLMPatches,
         mlxPatches: String = BuildInfo.mlxPatches
     ) throws -> String {

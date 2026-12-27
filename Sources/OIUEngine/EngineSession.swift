@@ -31,6 +31,7 @@ extension EngineActor {
         if let cached = self.vocabularyTable {
             return cached
         }
+        let writesRecipientFrames = family.writesRecipientFrames
         let built = await container.perform { context -> VocabularyTokenTable in
             var eosIDs = Set(
                 context.configuration.extraEOSTokens.compactMap {
@@ -38,6 +39,10 @@ extension EngineActor {
                 })
             if let eos = context.tokenizer.eosTokenId {
                 eosIDs.insert(eos)
+            }
+            // The tokenizer's own end token ends a document, not a turn.
+            if writesRecipientFrames, let endOfTurn = context.tokenizer.convertTokenToId("<|eot|>") {
+                eosIDs.insert(endOfTurn)
             }
             return VocabularyTokenTable(tokenizer: context.tokenizer, eosTokenIDs: eosIDs)
         }
@@ -91,6 +96,7 @@ extension EngineActor {
         let family = self.family
         let needsVocabularyTable: Bool = {
             if request.structuredOutput != .none { return true }
+            if family.writesRecipientFrames, request.toolChoice != .auto, request.toolChoice != .none { return true }
             if case .named(let toolName) = request.toolChoice,
                 let parametersSchema = request.toolParametersSchema(named: toolName)
             {
@@ -384,6 +390,11 @@ extension EngineActor {
                                 name: call.function.name, arguments: Engine.encode(call.function.arguments)))
                         return
                     }
+                    if rejected.format == .atem, rejected.toolName == "commentary", !rejected.isPreviewTruncated {
+                        // Muse Glimmer addresses text between tool calls to `commentary`, which the decoder takes for a tool.
+                        await onEvent(.content(rejected.rawTextPreview))
+                        return
+                    }
                     // The model wrote something shaped like a tool call that does
                     // not parse. Passing its text on keeps the answer complete.
                     log("rejected tool call: \(rejected.reason.rawValue) \(rejected.detail ?? "")")
@@ -573,6 +584,10 @@ extension Engine {
         tokenizer: any Tokenizer,
         vocabularyTable: VocabularyTokenTable?
     ) -> (any LogitProcessor)? {
+        if family.writesRecipientFrames, let vocabularyTable, let frames = RecipientFrameTokens(tokenizer: tokenizer) {
+            return makeRecipientFrameProcessor(
+                request: request, frames: frames, tokenizer: tokenizer, vocabularyTable: vocabularyTable)
+        }
         switch request.toolChoice {
         case .required:
             let prefix = family.forcedToolCallPrefix(named: nil)
@@ -654,6 +669,58 @@ extension Engine {
             reasoningStartTokenIDs: reasoningStarts)
     }
 
+    /// Builds the output constraint of a model that addresses each message to a recipient.
+    private static func makeRecipientFrameProcessor(
+        request: ChatRequest,
+        frames: RecipientFrameTokens,
+        tokenizer: any Tokenizer,
+        vocabularyTable: VocabularyTokenTable
+    ) -> (any LogitProcessor)? {
+        let target: RecipientFrameConstraintProcessor.Target
+        switch (request.toolChoice, request.structuredOutput) {
+        case (.named(let name), _):
+            target = .toolCall(names: [name], endsTurn: true)
+        case (.required, _):
+            let names = (request.tools ?? []).compactMap { ($0["function"] ?? $0)["name"]?.string }
+            guard !names.isEmpty else { return nil }
+            target = .toolCall(names: names, endsTurn: false)
+        case (_, .none):
+            return nil
+        case (_, .jsonObject):
+            target = .json(jsonAnswerProcessor(.jsonObject(), table: vocabularyTable))
+        case (_, .jsonSchema(_, let schema, _)):
+            target = .json(jsonAnswerProcessor(.jsonSchema(schema), table: vocabularyTable))
+        }
+        return RecipientFrameConstraintProcessor(
+            table: vocabularyTable, tokens: frames, tokenizer: tokenizer, target: target)
+    }
+
+    /// Builds a JSON constraint for text that holds only the answer, without reasoning.
+    private static func jsonAnswerProcessor(
+        _ automaton: JSONSchemaAutomaton, table: VocabularyTokenTable
+    ) -> JSONConstrainedLogitProcessor {
+        JSONConstrainedLogitProcessor(
+            table: table, automaton: automaton, delimiters: nil, primedInsideReasoning: false,
+            reasoningStartTokenIDs: [])
+    }
+
+    /// Builds the processor that ends the reasoning after `maximumTokens`, or returns `nil` when the tokenizer cannot write the model's markers.
+    static func makeThinkingBudgetProcessor(
+        maximumTokens: Int, reasoning: ReasoningConfig, tokenizer: any Tokenizer
+    ) -> ThinkingBudgetProcessor? {
+        var reasoning = reasoning
+        // The budget compares token IDs, and Muse Glimmer writes this marker after a space, which gives another token. Without the space, the budget would never start to count.
+        if reasoning.startDelimiter == OnyxReasoningProtocol.frames.startDelimiter {
+            reasoning.startDelimiter = " " + reasoning.startDelimiter
+        }
+        guard
+            let configuration = try? ThinkingBudgetConfiguration(
+                maximumTokenCount: maximumTokens, minimumAnswerTokenCount: 0,
+                transitionOverride: reasoning.budgetTransition ?? .immediate)
+        else { return nil }
+        return try? ThinkingBudgetProcessor(configuration: configuration, reasoning: reasoning, tokenizer: tokenizer)
+    }
+
     /// Builds the combined logit processor (penalties plus optional Anthropic thinking budget and output constraints)
     /// wrapped in `WholePromptProcessor` so cached prompts still expose the full prompt tokens.
     fileprivate static func makeLogitProcessor(
@@ -669,15 +736,11 @@ extension Engine {
         if let penalty = GenerationComponents().logitProcessor(parameters: parameters, model: model) {
             processors.append(penalty)
         }
-        if let budget = thinkingBudgetTokens, let reasoning = reasoningConfig {
-            let transition = reasoning.budgetTransition ?? .immediate
-            if let budgetConfig = try? ThinkingBudgetConfiguration(
-                maximumTokenCount: budget, minimumAnswerTokenCount: 0, transitionOverride: transition),
-                let budgetProcessor = try? ThinkingBudgetProcessor(
-                    configuration: budgetConfig, reasoning: reasoning, tokenizer: tokenizer)
-            {
-                processors.append(budgetProcessor)
-            }
+        if let budget = thinkingBudgetTokens, let reasoning = reasoningConfig,
+            let budgetProcessor = makeThinkingBudgetProcessor(
+                maximumTokens: budget, reasoning: reasoning, tokenizer: tokenizer)
+        {
+            processors.append(budgetProcessor)
         }
         if let extraProcessor {
             processors.append(extraProcessor)
@@ -753,15 +816,11 @@ extension Engine {
                 if let penalty = penaltyParameters.processor() {
                     processors.append(penalty)
                 }
-                if let budget = budgetTokens, let reasoning {
-                    let transition = reasoning.budgetTransition ?? .immediate
-                    if let budgetConfig = try? ThinkingBudgetConfiguration(
-                        maximumTokenCount: budget, minimumAnswerTokenCount: 0, transitionOverride: transition),
-                        let budgetProcessor = try? ThinkingBudgetProcessor(
-                            configuration: budgetConfig, reasoning: reasoning, tokenizer: tokenizer)
-                    {
-                        processors.append(budgetProcessor)
-                    }
+                if let budget = budgetTokens, let reasoning,
+                    let budgetProcessor = Engine.makeThinkingBudgetProcessor(
+                        maximumTokens: budget, reasoning: reasoning, tokenizer: tokenizer)
+                {
+                    processors.append(budgetProcessor)
                 }
                 if let constraintRequest, let constraintPrompt, let constraintFamily,
                     let extra = Engine.makeOutputConstraintProcessor(

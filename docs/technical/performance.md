@@ -8,13 +8,16 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | --- | --- | --- | --- |
 | Qwen4 decode | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 55 to 130 tok/s, level with or faster than oMLX | [Qwen4](#qwen4-on-the-mac-mini-m6-32-gb) |
 | Qwen4 long prompts (21,000 to 32,000 tokens) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1,547 to 1,584 tok/s, 2 to 5% behind oMLX without INT8 prefill | [Prompt attention](#tensor-unit-attention-based-on-omlx) |
+| Qwen3.8 INT8 prefill (opt-in) | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | Prompts 26 to 32% faster | [INT8 dense products](#int8-prefill-with-mlxs-dense-products) |
 | Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Prompts 3 to 6% faster | [INT8 prefill](#int8-prefill-ported-from-omlx) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
 | Inkling 2 decode | Inkling-2-Mini-oQ4e-mtp, Mac mini (M6, 32 GB) | 33.0 to 36.4 tok/s, without drafts | [Inkling 2](#inkling-2-on-the-mac-mini-m6-32-gb) |
+| Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.9 to 11.1 tok/s, level with oMLX. Long prompts take about 20% longer | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
+| Qwen4 8-bit KV cache | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Context window 210,944 instead of 122,880 tokens, and long prompts 5 to 13% faster | [Qwen4 with an 8-bit cache](#qwen4-with-an-8-bit-cache) |
 | Idle memory under launchd | Any model | About 0 MB, against about 415 MB for oMLX in headless mode | [Start on demand](#start-on-demand) |
 
 ## Setup
@@ -106,7 +109,78 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 | 16-bit prefill | 1.39 to 1.45 s | 13.27 to 13.35 s | 20.38 to 20.43 s |
 | 8-bit experts | 1.31 to 1.33 s | 12.63 to 12.91 s | 19.33 to 19.44 s |
 
-The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default, and a [plan](../plans/int8-prefill-more.md) holds ways to gain more. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
+The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
+
+### INT8 prefill with MLX's dense products
+
+MLX has its own INT8 path for dense products, which oiu adds to the pinned MLX with a [patch](../../patches/mlx/0003-int8-dense-products.md). `int8_prefill` turns it on for Qwen3.5 and Qwen3.8. One build with the setting off and on, on the Mac mini (M6, 32 GB) (27 December 2026). Each row is one prompt:
+
+| Model | Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
+|---|---|---|---|---|
+| Qwen3.8-27B-OptiQ-4bit | 1,379 | 5.37 s | 3.83 s | -29% |
+| Qwen3.8-27B-OptiQ-4bit | 1,495 | 5.90 s | 4.17 s | -29% |
+| Qwen3.8-27B-OptiQ-4bit | 4,015 | 15.92 s | 10.77 s | -32% |
+| Qwen3.8-27B-OptiQ-4bit | 4,165 | 15.52 s | 10.93 s | -30% |
+| Qwen3.8-27B-OptiQ-4bit | 21,098 | 84.43 s | 62.87 s | -26% |
+| Qwen3.8-27B-OptiQ-4bit | 21,424 | 88.47 s | 63.32 s | -28% |
+| Qwen3.5-9B-OptiQ-4bit | 1,379 | 1.49 s | 1.09 s | -27% |
+| Qwen3.5-9B-OptiQ-4bit | 1,495 | 1.62 s | 1.18 s | -27% |
+| Qwen3.5-9B-OptiQ-4bit | 4,015 | 4.35 s | 3.08 s | -29% |
+| Qwen3.5-9B-OptiQ-4bit | 4,165 | 4.17 s | 3.11 s | -25% |
+| Qwen3.5-9B-OptiQ-4bit | 21,098 | 24.27 s | 18.10 s | -25% |
+| Qwen3.5-9B-OptiQ-4bit | 21,424 | 24.92 s | 18.42 s | -26% |
+
+Decode stays 16-bit. Teacher forcing over 4,000 prompt and 128 answer tokens, against 16-bit prefill with the same prompt chunks. The limits come from the difference between chunks of 512 and 2,048 tokens:
+
+| Model | Prompt chunk | Mean difference of the answer tokens (limit) | Largest difference of the answer tokens (limit) | Largest difference of any top token (limit) |
+|---|---|---|---|---|
+| Qwen3.8-27B-OptiQ-4bit | 2,048 | 0.010 (0.014) | 0.13 (0.16) | 1.12 (1.37) |
+| Qwen3.8-27B-OptiQ-4bit | 512 | 0.012 (0.014) | 0.12 (0.16) | 0.81 (1.37) |
+| Qwen3.5-9B-OptiQ-4bit | 2,048 | 0.008 (0.015) | 0.14 (0.24) | 0.81 (0.50) |
+| Qwen3.5-9B-OptiQ-4bit | 512 | 0.012 (0.015) | 0.11 (0.24) | 0.75 (0.50) |
+| Qwen3.5-4B-OptiQ-4bit | 2,048 | 0.015 (0.024) | 0.10 (0.18) | 1.00 (0.75) |
+| Qwen3.5-4B-OptiQ-4bit | 512 | 0.012 (0.024) | 0.12 (0.18) | 0.50 (0.75) |
+
+- **Qwen3.8-27B passes the full check** in [correctness](correctness.md).
+- **Qwen3.5-9B and 4B miss one limit.** The answer tokens stay within their limits. The largest difference of any top token does not, but every difference above that limit belongs to a token with a probability below 0.1%.
+- **No top token with a clear lead changed** on any of the three. At most two near ties flipped per row, with a lead of at most 0.125.
+
+On Qwen4, `int8_prefill` does not use this path yet. An experimental build with it (25 December 2026). Each cell is one prompt:
+
+| Build | 21,109 tokens | 21,435 tokens | 32,278 tokens | 33,798 tokens |
+|---|---|---|---|---|
+| 16-bit prefill | 13.46 s | 13.46 s | 21.22 s | 21.98 s |
+| 8-bit experts (`int8_prefill`) | 12.76 s | 12.81 s | 19.87 s | 20.85 s |
+| 8-bit dense products | 12.70 s | 12.74 s | 19.92 s | 20.79 s |
+| Both | 12.11 s | 12.17 s | 18.78 s | 19.76 s |
+
+Each part alone saves 5 to 6%, and both together save 10 to 12%.
+
+The path helps large products and slows down small ones. This is the median time of one product for 2,048 rows, over three runs:
+
+| Product | 16-bit | INT8 | Change |
+|---|---|---|---|
+| Qwen4 `q_proj`, `in_proj_qkv` (2,048 to 8,192) | 3.61 ms | 2.67 ms | -26% |
+| Qwen4 `in_proj_z` (2,048 to 4,096) | 1.92 ms | 1.51 ms | -21% |
+| Qwen4 `o_proj`, `out_proj` (4,096 to 2,048) | 1.94 ms | 1.63 ms | -16% |
+| Qwen4 `k_proj`, `v_proj` (2,048 to 512) | 0.34 ms | 0.40 to 0.42 ms | +16 to 22% |
+| Qwen4 indexer `index_qk_proj` (2,048 to 640) | 0.40 ms | 0.46 ms | +14% |
+| Qwen4 shared expert `gate`, `up`, `down` | 0.34 to 0.36 ms | 0.36 to 0.43 ms | +7 to 22% |
+| Qwen4 hyper-connection `input_mix_weight_down` (8,192 to 256) | 0.73 to 0.76 ms | 1.06 to 1.07 ms | +40 to 47% |
+| Qwen3.8-27B `down_proj` (17,408 to 5,120) | 41.4 ms | 19.9 to 20.1 ms | -51 to -52% |
+| Qwen3.8-27B `gate_proj`, `up_proj` (5,120 to 17,408) | 19.4 to 21.1 ms | 14.5 to 15.2 ms | -25 to -28% |
+
+On the two measured Qwen4 layers, the products that get slower take back 0.90 of 1.66 ms and 1.14 of 1.24 ms. On Qwen3.8-27B nearly every product gains, and the dense products of a layer take 37 to 41% less time together.
+
+Teacher forcing of Qwen4 over 4,000 prompt and 128 answer tokens, against 16-bit prefill. No top token with a clear lead changed. Two or three near ties flipped per build, with a lead of at most 0.5, and another prompt chunk size alone flips five:
+
+| Build | Mean difference of the answer tokens (limit 0.064) | Largest difference of the answer tokens (limit 1.12) | Largest difference of any top token (limit 2.50) |
+|---|---|---|---|
+| 8-bit experts | 0.023 | 0.19 | 4.88 |
+| 8-bit dense products | 0.022 | 0.47 | 2.69 |
+| Both | 0.030 | 0.38 | 4.00 |
+
+The answer tokens stay within their limits. All three builds miss the limit for the largest difference of any top token, so none of them passes the full check in [correctness](correctness.md). Every difference above that limit belongs to a token with a log-probability of -14 or lower, which is less than one in a million.
 
 ### Qwen4 prompt attention on Apple M1 to M4
 
@@ -229,6 +303,49 @@ The two basic costs, measured with `oiu-compare`:
 
 These costs give an estimate for a decode step of Qwen4 with 25% of its experts in memory, without the MTP head: 21.8 ms for the model itself, 5.2 ms for 40 waits and 8.5 ms to read 72 MB. That is 35 ms, or about 28 tokens per second, against 26.5 measured in oMLX. This is a calculation. It takes oMLX's own time without streaming as the time of the model, and it assumes that no read overlaps with GPU work.
 
+## Muse Glimmer 1.5 on the Mac mini (M6, 32 GB)
+
+A dense 30B model, so every token reads all the weights. Requests through the daemon at temperature 0, one run each (23 December 2026):
+
+| | Muse-Glimmer-1.5-30B-MLX-4bit | Muse-Glimmer-1.5-30B-oQ4e |
+|---|---|---|
+| Load | 3.6 s | 3.5 s |
+| Weights without / with the vision encoder | 15.7 / 19.5 GB | 16.7 / 20.6 GB |
+| Decode | 6.5 to 9.6 tok/s | 6.8 to 9.1 tok/s |
+| Fresh prompt of 14,116 tokens | 63.4 s (223 tok/s) | 59.8 s (236 tok/s) |
+| Next turn, 14,114 of 14,130 tokens reused | 0.60 s | 0.62 s |
+
+- **The effort decides the waiting time.** One small riddle took 137 and 121 reasoning tokens at `low`, and 623 and 674 at `xhigh`, the default. That is about 25 against 75 to 107 seconds.
+- **Both follow a tool task.** Each listed a folder, read a file and answered in three requests. Both described the three images in `comparisons/images/` correctly.
+- **A large image and a long text fit together.** A prompt of 32,852 tokens, of which 4,096 are one image of 1,792 by 1,792 pixels, peaked at 24 GB with oQ4e, within the default working set of 26.8 GB.
+- **oiu needs less memory than oMLX for long text.** oiu loads the vision encoder only for images, so a text prompt of 19,101 tokens peaks at 19 GB with oQ4e. oMLX 0.8.9 holds 20 GB before the prompt, and its memory guard stopped the same prompt at 17,440 tokens while other programs were open.
+
+oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server starts each (25 December 2026). oMLX ran without its image encoder (`skip_vision_encoder`) and without INT8 prefill:
+
+| Request | oiu | oMLX |
+|---|---|---|
+| Story | 9.1 to 9.2 tok/s | 9.2 tok/s |
+| Paragraph | 9.0 tok/s | 9.0 tok/s |
+| Edit | 8.9 tok/s | 8.9 tok/s |
+| Time to the first token, prompt of 4,169 tokens | 19.0 to 19.2 s | 17.1 s |
+| Time to the first token, prompt of 19,101 tokens | 84.9 to 87.3 s | 71.5 to 72.2 s |
+| Time to the first token, second turn of the agent session | 5.3 s | 4.3 s |
+| Footprint after the long prompt | 17 GB | 17 to 18 GB |
+
+- **Decode is level.** Memory bandwidth limits both programs.
+- **Long prompts are slower in oiu.** The prompt of 19,101 tokens takes about 20% longer, and the second turn about 22%. oMLX has prompt kernels for this model that oiu does not have: for quantised products, for the sliding window, and for normalisation.
+
+The uio acceptance task passes at every effort: a Go module with two parallel subagents, on Muse-Glimmer-1.5-30B-oQ4e (uio 0.1.1-rc.4, one run each, 27 December 2026). The totals cover the main agent and the subagents:
+
+| Effort | Passed | Time | Requests | Generated tokens | Of which reasoning | Prefill in total |
+|---|---|---|---|---|---|---|
+| `low` | yes | 571 s | 14 | 4,543 | 76 | 49 s |
+| `medium` | yes | 985 s | 24 | 7,866 | 870 | 80 s |
+| `xhigh` (default) | yes | 1,391 s | 21 | 11,406 | 4,448 | 78 s |
+
+- **Decode takes most of the time.** It is 90 to 94% of each run, at 8.7 to 8.9 tokens per second.
+- **`low` is enough for this task.** `xhigh` took 2.4 times as long for the same result.
+
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
 Decode of 128 tokens (21 December 2026):
@@ -250,7 +367,7 @@ The 4B model reads prompts at about 143 tokens per second here, and the 0.8B mod
 
 ### Long prompt repeatability
 
-On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.9 tokens per second in five of six runs, with a peak memory of 4,822 MiB. The sixth run reached only 66 tokens per second, while macOS swapped heavily. Its cause is unknown ([investigation](../plans/speed-investigation.md)).
+On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.9 tokens per second in five of six runs, with a peak memory of 4,822 MiB. The sixth run reached only 66 tokens per second, while macOS swapped heavily. Its cause is unknown.
 
 ### Fused projections in the Qwen3.5 drafter
 
@@ -285,6 +402,46 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (
 - **The 8-bit cache helps to fit a longer prompt, not to answer faster.** Prompts take 11 to 22% longer, and decoding is 9 to 19% slower.
 - **The answers stay close.** Over 127 answer positions, 4 top tokens changed on the 0.8B model and 2 on the 4B model. [Configuration](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) has the drift per model.
 
+### Qwen4 with an 8-bit cache
+
+Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`speed/0022`), so it does not follow the pattern above. One build at both widths, with the MTP head, on the Mac mini (M6, 32 GB) (25 and 27 December 2026). Each row is one prompt of source code:
+
+| Prompt tokens | Time to the first token, 16 / 8 bits | Decode, 16 / 8 bits (tok/s) | Footprint after, 16 / 8 bits |
+|---|---|---|---|
+| 1,211 | 1.00 / 0.95 s | 53.3 / 59.8 | 21 / 20 GB |
+| 1,410 | 1.14 / 1.06 s | 52.0 / 54.3 | 20 / 20 GB |
+| 4,143 | 3.24 / 2.91 s | 53.1 / 57.4 | 21 / 21 GB |
+| 4,801 | 3.08 / 2.98 s | 56.6 / 55.1 | 21 / 21 GB |
+| 21,135 | 13.35 / 12.60 s | 55.2 / 55.8 | 22 / 21 GB |
+| 21,804 | 13.61 / 12.91 s | 56.1 / 57.3 | 21 / 21 GB |
+| 61,993 | 44.20 / 39.61 s | 53.4 / 56.8 | 23 / 22 GB |
+| 65,284 | 45.93 / 41.71 s | 52.6 / 53.3 | 24 / 23 GB |
+| 94,084 | 69.05 / 60.85 s | 52.5 / 53.4 | 24 / 23 GB |
+| 105,265 | 77.98 / 67.68 s | 50.7 / 52.1 | 24 / 23 GB |
+
+- **Long prompts are faster in 8 bits.** Prompts of about 21,000 tokens take 5 to 6% less time, prompts of 62,000 to 65,000 tokens 9 to 10% less, and prompts of 94,000 to 105,000 tokens 12 to 13% less. Attention on long prompts waits for memory, and the 8-bit rows are about half as large.
+- **Decode is about level.** Nine of the ten prompts decoded faster in 8 bits. The answers differ in text and in accepted drafts, so small differences say little.
+- **The context window grows by 72%.** [Calibration](#calibration) finds 210,944 tokens in 8 bits, against 122,880 in 16 bits.
+
+Teacher forcing over 128 answer tokens. The limit is twice the difference between prompt chunks of 512 and 2,048 tokens. No top token with a clear lead changed in any row. One to four near ties flipped per row, with a lead of at most 0.5, and another prompt chunk size alone flips five at 4,000 tokens and one at 24,000:
+
+| Comparison | Prompt tokens | Mean difference of the answer tokens (limit) | Largest difference of the answer tokens (limit) | Largest difference of any top token (limit) |
+|---|---|---|---|---|
+| 8 against 16 bits | 4,000 | 0.024 (0.064) | 0.37 (1.12) | 1.94 (2.50) |
+| 8 against 16 bits, steps of two tokens | 4,000 | 0.020 (0.064) | 0.33 (1.12) | 1.86 (2.50) |
+| 8 against 16 bits | 24,000 | 0.007 (0.016) | 0.23 (0.41) | 2.56 (5.12) |
+| 8 against 16 bits, steps of two tokens | 24,000 | 0.009 (0.016) | 0.18 (0.41) | 3.00 (5.12) |
+| 8 bits, kernels against plain MLX | 4,000 | 0.020 (0.046) | 0.17 (0.69) | 3.25 (4.00) |
+
+Both widths pass the uio acceptance task: a Go module with two parallel subagents, at effort `high` (uio 0.1.1-rc.4, one run each, 27 December 2026). The totals cover the main agent and the subagents:
+
+| `kv_bits` | Passed | Time | Requests | Generated tokens | Prefill in total | Decode per request (tok/s) |
+|---|---|---|---|---|---|---|
+| 8 | yes | 117 s | 18 | 5,456 | 10.2 s | 56 to 88 |
+| 16 | yes | 201 s | 25 | 8,001 | 13.7 s | 53 to 110 |
+
+The main agent did not compact its context in either run. The difference in time does not come from the cache width: the 16-bit run wrote 47% more tokens, and it also waited for `sleep` commands that the model started itself.
+
 ## Calibration
 
 `oiu calibrate --dry-run` on Qwen3.5-4B on the MacBook Air (M1, 8 GB), and on the other models on the Mac mini (M6, 32 GB) with a working set of 26.8 GB:
@@ -295,6 +452,7 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (
 | Qwen3.5-4B-OptiQ-4bit | off | 16 | 31,744 | 957 s |
 | Qwen3.5-4B-OptiQ-4bit | off | 8 | 76,800 | 2,115 s |
 | Qwen4-35B-A3B-oQ4e-mtp | on | 16 | 122,880 | 155 s |
+| Qwen4-35B-A3B-oQ4e-mtp | on | 8 | 210,944 | 204 s |
 | Qwen4-35B-A3B-oQ4e-mtp | off | 16 | 169,984 | 188 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 16 | 59,392 | 354 s |
 | Qwen3.8-27B-OptiQ-4bit | off | 16 | 67,584 | 389 s |
@@ -303,6 +461,24 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (
 
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
 - **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `required/0013`, the window with MTP is 8,192 instead of 26,624 tokens. Without `required/0007`, the 8-bit window is 32,768 instead of 76,800.
+
+## Comparison table for the README
+
+The [README](../../README.md#performance) compares oiu, oiu with only the required patches (`PATCH_SET=required`) and oMLX on three models. `comparisons/readme-bench.sh` measured every row with two server starts:
+
+- **Programs.** oiu from commit `4f09433`, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0.
+- **Dates.** The two oiu rows of Qwen4 are from 25 December 2026. All other rows are from 27 December 2026.
+- **Prompts.** The long prompt has 20,075 to 25,716 tokens, depending on the model and the run. The agent turn is the time to the first token of the second turn of the agent session. Memory is the footprint after the long prompt.
+
+What the speed patches add:
+
+| Model | Edit | Long prompt | Agent turn |
+|---|---|---|---|
+| Qwen4 | 62.6 to 130 tok/s | 17.7 to 13.0 s | 1.37 to 1.07 s |
+| Qwen3.8 | 12.9 to 18.3 tok/s | about level | about level |
+| Inkling 2 | level | level | level |
+
+With INT8 prefill on, oMLX reads the two long Qwen4 prompts in 11.5 and 11.0 s, against 12.8 and 12.4 s without it.
 
 ## Start-up and memory
 
@@ -438,6 +614,10 @@ One attempt per task cannot separate two settings that differ by one task. The t
 | Qwen3.8-27B-OptiQ-4bit | 0.25 / 0.31 | 0.43 / 0.67 | 0.25 / 0.47 | 0.25 / 0.37 | 0.19 / 0.13 |
 | Qwen4-35B-A3B-oQ4e-mtp | 1.90 / 1.44 | 1.36 / 2.35 | 1.47 / 2.49 | 2.33 / 2.87 | 2.56 / 2.44 |
 | Inkling-2-Mini-oQ4e-mtp (memory only) | 1.55 / 3.00 | 0.66 / 1.57 | 1.74 / 5.65 | 5.51 / 5.71 | 1.15 / 2.96 |
+| Muse-Glimmer-1.5-30B-MLX-4bit | 0.25 / 0.27 | 0.13 / 0.16 | 0.20 / 0.25 | 0.24 / 0.30 | no head |
+| Muse-Glimmer-1.5-30B-oQ4e | 0.22 / 0.25 | 0.258 / 0.128 | 0.19 / 0.23 | 0.33 / 0.28 | no head |
+
+Muse-Glimmer-1.5-30B-oQ4e misses the branch limit by 1% (0.2583 against 0.2563), so the test reports a failure there. The cache is exact: a fresh read that splits the prompt at the same positions gives the same numbers bit for bit, so the difference is only the rounding of other chunk sizes. On conv08, where 13,610 of 14,118 tokens came from the cache and its window of 2,048 tokens is full, it passes with 1.14 against a noise of 2.27.
 
 Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 tokens:
 
@@ -446,6 +626,7 @@ Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 
 | Qwen3.5-0.8B, conv03 | 0.50 (0.97) | 0 |
 | Qwen3.5-0.8B, conv08 | 0.65 (1.25) | 0 |
 | Qwen3.5-4B, conv03 | 2.00 (3.25) | 0 |
+| Muse-Glimmer-1.5-30B-MLX-4bit, conv06 (7,154 tokens, 64 answer tokens) | 0.92 (2.27) | 0 |
 
 - **Qwen3.8 passes too,** on conv03 and conv08, with answer steps of 1 and 2 tokens. No top token changes where its lead is above the noise.
 - **Qwen4 is checked against itself,** because mlx-lm cannot load it in 32 GB. The prompt kernels were compared with a run without them over 4,000 prompt tokens. The largest difference was 3.13 against a limit of 3.75, and no top token changed. Decode steps of 8 and 16 tokens also pass.
@@ -454,7 +635,7 @@ Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 
 
 ### Chat templates
 
-oiu's rendering gives the same text and the same tokens as Python `transformers` for all 9 conversations in `Tests/Fixtures/conversations/` that both can render. mlx-swift-lm's own path differs in all 8 conversations with tools, because swift-jinja sorts the keys of plain Swift dictionaries. The tenth conversation has a `system` message in the middle, which the template refuses, so the daemon turns it into a user message.
+oiu's rendering gives the same text and the same tokens as Python `transformers` for all 9 conversations in `Tests/Fixtures/conversations/` that both can render. mlx-swift-lm's own path differs in all 8 conversations with tools, because swift-jinja sorts the keys of plain Swift dictionaries. The tenth conversation has a `system` message in the middle, which the template refuses, so the daemon turns it into a user message. Muse Glimmer's template accepts it, and all 10 conversations render to the same text and tokens as in Python.
 
 For Qwen4, the tokens equal those of the checkpoint's own encoder for all six session turns and four effort requests.
 
@@ -471,8 +652,10 @@ oiu's greedy answers to three images, scored by oMLX 0.8.8 on the same weights (
 | Qwen4-35B-A3B-oQ4e-mtp | 0.027 to 0.036 | 0.45 (0.88) / 0.92 (3.14) / 0.81 (1.13) |
 | Qwen3.8-27B-OptiQ-4bit | 0.006 to 0.014 | 0.38 (0.25) / 0.12 (0.21) / 0.09 (0.28) |
 | Inkling-2-Mini-oQ4e-mtp | 0.011 to 0.024 | 0.48 (0.37) / 0.22 (0.47) / 0.16 (0.23) |
+| Muse-Glimmer-1.5-30B-oQ4e | 0.0002 or less | 0.003 (0.001) / 0.001 (0.001) / 0.006 (0.001) |
+| Muse-Glimmer-1.5-30B-MLX-4bit | 0.005 to 0.010 | 0.25 (0.07) / 0.08 (0.03) / 0.16 (0.02) |
 
-Three of the nine answers pass the strict check. The other six miss it at one or two positions where the two best tokens are close together. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
+Muse Glimmer is scored by oMLX 0.8.9. Four of the fifteen answers pass the strict check. The others miss it at a few positions. The mean differences are small, and the one changed top token of Muse Glimmer has a lead of only 0.25. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
 
 ### Embeddings
 

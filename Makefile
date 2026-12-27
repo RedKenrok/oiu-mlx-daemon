@@ -21,11 +21,12 @@ OIU_BINARY ?= $(DERIVED_DATA)/Build/Products/Release/oiu
 
 # mlx-swift-lm and mlx-swift are submodules at pinned commits, with the changes the daemon needs
 # kept as patch files. Each pair below names a source tree and its patch folder: MLX itself is a
-# submodule of mlx-swift, so its patches apply in that nested tree. scripts/apply-vendor-patches.sh
+# submodule of mlx-swift, so its patches apply in that nested tree. mlx-swift keeps generated copies
+# of MLX's kernels, so a kernel change needs a patch in both. scripts/apply-vendor-patches.sh
 # records the submodule commit, the patch checksum and the checksums of the patched files, refuses
-# to overwrite unexpected local edits, and rehearses both series in temporary worktrees before
-# either tree changes.
-PATCHED := vendor/mlx-swift-lm $(LM_PATCH_DIR) vendor/mlx-swift/Source/Cmlx/mlx patches/mlx
+# to overwrite unexpected local edits, and rehearses every series in temporary worktrees before
+# any tree changes.
+PATCHED := vendor/mlx-swift-lm $(LM_PATCH_DIR) vendor/mlx-swift patches/mlx-swift vendor/mlx-swift/Source/Cmlx/mlx patches/mlx
 
 # Expands inside recipes (after `vendor` writes `.oiu-patches`) to embed the pinned vendor commits
 # and patch series checksums into CLaunch's build metadata.
@@ -54,9 +55,11 @@ metal-toolchain:
 
 # The program ends up in .build/xcode/Build/Products/Release, next to the shaders it loads. MLX's
 # C++ code runs extra checks on every operation unless NDEBUG is set, and SwiftPM does not set it
-# for a Release build. These checks took about 5% of a Qwen4 decode step.
+# for a Release build. These checks took about 5% of a Qwen4 decode step. The generated package
+# scheme also turns code coverage on, which adds a counter to most branches, so it is turned off here.
 build: vendor metal-toolchain
 	$(XCODEBUILD) -scheme oiu-Package -configuration Release build \
+		CLANG_COVERAGE_MAPPING=NO CLANG_ENABLE_CODE_COVERAGE=NO ENABLE_CODE_COVERAGE=NO \
 		"GCC_PREPROCESSOR_DEFINITIONS=\$$(inherited) NDEBUG=1 $(BUILD_METADATA_DEFS)" \
 		"OTHER_SWIFT_FLAGS=\$$(inherited) $(EXTRA_SWIFT_FLAGS)"
 
@@ -117,6 +120,6 @@ hooks:
 publish:
 	@sh scripts/publish.sh '$(VERSION)'
 
-# Repeats only the tap update of a published final release.
+# Repeats only the tap update of a published release.
 publish-tap:
 	@sh scripts/publish-tap.sh '$(VERSION)'

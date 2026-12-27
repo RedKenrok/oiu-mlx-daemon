@@ -171,23 +171,35 @@ def request_inputs(processor, template, request):
         messages.append({**message, "content": content})
     tokenizer = getattr(processor, "tokenizer", processor)
     # Qwen3.5 and Qwen3.8 turn thinking off with the first. Qwen4 and Inkling 2 only read the second.
+    # Muse Glimmer cannot turn reasoning off, so it gets its lowest level.
     thinking = {"enable_thinking": False}
-    if "enable_thinking" not in template:
+    if "assistant to=self" in template:
+        thinking = {"reasoning_effort": "low"}
+    elif "enable_thinking" not in template:
         thinking = {"reasoning_effort": "off" if "'off'" in template or '"off"' in template else "none"}
     formatted = tokenizer.apply_chat_template(
         messages, chat_template=template, tokenize=False, add_generation_prompt=True, **thinking
     )
-    return prepare_inputs(processor, images=images or None, prompts=formatted)
+    inputs = prepare_inputs(processor, images=images or None, prompts=formatted)
+    # A template that writes the start token itself can get a second one from the processor.
+    tokens = inputs["input_ids"]
+    if tokenizer.bos_token_id is not None and tokens[0, :2].tolist() == [tokenizer.bos_token_id] * 2:
+        inputs["input_ids"] = tokens[:, 1:]
+    return inputs
 
 
 def answer_opening(template, message):
     """Return the text between the prompt and the answer.
 
-    Inkling 2 opens every answer with a message frame, and it reasons even at effort none.
+    Inkling 2 opens every answer with a message frame, and it reasons even at effort none. Muse Glimmer
+    addresses each message to a recipient, and its prompt ends inside the first header.
     """
+    reasoning = message.get("reasoning_content")
+    if "assistant to=self" in template:
+        thinking = f" to=self<|message|>{reasoning}<|eom|><|start|>assistant" if reasoning else ""
+        return thinking + " to=user<|message|>"
     if "<|content_text|>" not in template:
         return ""
-    reasoning = message.get("reasoning_content")
     thinking = f"<|message_model|><|content_thinking|>{reasoning}<|end_message|>" if reasoning else ""
     return thinking + "<|message_model|><|content_text|>"
 

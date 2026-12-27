@@ -17,7 +17,7 @@
 | `make test-vendor` | Runs the tests of the patched mlx-swift-lm that guard oiu's patches (`scripts/test-vendor.sh --patched-mlx`), linked to the patched `vendor/mlx-swift`, the MLX that oiu ships. It fails when a selected test did not run. Without `--patched-mlx`, the script links upstream mlx-swift instead, to check that the patches still work there. |
 | `make hooks` | Turns on the Git hook in `.githooks/pre-commit`, which runs `make lint` and `make test` before each commit. A commit of only Markdown files gets `make check-docs` instead. |
 | `make publish` | Checks, builds and publishes a release (see [releases](#releases)). |
-| `make publish-tap` | Repeats only the Homebrew tap update of a published final release. |
+| `make publish-tap` | Repeats only the Homebrew tap update of a published release. |
 | `make vendor` | Checks out the submodules and applies the patches (see [dependencies](#dependencies)). |
 | `make verify-vendor` | Checks, without changing anything, that each submodule is at its pinned commit and holds exactly its commit plus its patches. |
 | `make lint` | Checks the Swift sources with `swift-format` and the rules in `.swift-format`. |
@@ -55,7 +55,7 @@ There is no CI, because the GPU and timing tests need a real Mac. `scripts/publi
 2. It runs `make check` and `make package` with the version and the full commit ID, so the archive holds the program that passed the checks.
 3. It runs `brew audit --strict` on the formula. It then installs and tests a copy of the formula that points to the local archive. The copy is called `oiu-release-check`, is not linked, and is removed again, so an installed oiu stays as it is.
 4. It writes the notes with `scripts/release-notes.sh`, and creates the tag and the GitHub release together. The release holds the archive, its manifest, `SHA256SUMS` and `oiu.rb`.
-5. For a final version, `scripts/publish-tap.sh` commits the formula to `RedKenrok/homebrew-tap`.
+5. `scripts/publish-tap.sh` commits the formula to `RedKenrok/homebrew-tap`. A final version updates `oiu` and `oiu-rc`. A prerelease updates only `oiu-rc`, which people install by choice. `oiu-rc` never moves to an older version, so a patch release leaves testers of a later candidate alone.
 
 After a failure in steps 1 to 4, fix the cause and run the same command again. If only step 5 failed, run `make publish-tap VERSION=X.Y.Z`. Never move or delete the tag of a published final release: publish a new patch version instead.
 
@@ -68,6 +68,7 @@ Nothing proposes dependency updates automatically. Check the Swift packages by h
 - `Sources/oiu/`: the lightweight command-line entry point (zero MLX or Metal linkage; dispatches `serve` and `calibrate` to sibling `oiud`).
 - `Sources/oiud/`: the MLX-linked daemon entry point for `serve` and `calibrate`.
 - `Sources/CLaunch/`: C bridge for `launch_activate_socket` and compile-time version strings.
+- `Sources/CMLXConfiguration/`: C++ bridge to MLX's run-time settings.
 - `Sources/OIUProtocol/`: Foundation-only request/response parsers and wire types (zero external dependencies).
 - `Sources/OIUConfig/`: configuration loading, settings editing, model catalog, daemon state and logging.
 - `Sources/OIUNetwork/`: SwiftNIO Unix-socket probes, streaming `oiu bench` timing, and TLS context validation (no MLX).
@@ -82,9 +83,9 @@ Nothing proposes dependency updates automatically. Check the Swift packages by h
 
 ## Dependencies
 
-mlx-swift-lm is a git submodule in `vendor/mlx-swift-lm`, pinned to a commit on upstream `ml-explore/mlx-swift-lm` `main`, so a change in the library never arrives by accident. `Package.swift` uses it as a local package. The patches in `patches/mlx-swift-lm/` are split into `required/` (changes oiu needs to compile and run) and `speed/` (optional speed patches and fused prompt kernels, with every Qwen4 prompt kernel in its own file behind `Qwen4PromptKernels` runtime switches). `make build` and `make test` first run `make vendor`, which checks out the submodule when it is missing and applies `required/` followed by `speed/` via `scripts/apply-vendor-patches.sh`. Running `make PATCH_SET=required test` applies only `required/` and passes `-DOIU_REQUIRED_PATCHES_ONLY`, proving oiu still compiles and passes tests even if a speed kernel waits on a rebase. Each tree keeps a stamp in `.oiu-patches` with its commit, a checksum of the patch series, and a checksum of every patched file. Both series are rehearsed in temporary worktrees before either tree changes. The [patches README](../../patches/README.md) lists all patches, and [mlx-swift-lm](mlx-swift-lm.md) explains the pin history.
+mlx-swift-lm is a git submodule in `vendor/mlx-swift-lm`, pinned to a commit on upstream `ml-explore/mlx-swift-lm` `main`, so a change in the library never arrives by accident. `Package.swift` uses it as a local package. The patches in `patches/mlx-swift-lm/` are split into `required/` (changes oiu needs to compile and run) and `speed/` (optional speed patches and fused prompt kernels, with every Qwen4 prompt kernel in its own file behind `Qwen4PromptKernels` runtime switches). `make build` and `make test` first run `make vendor`, which checks out the submodule when it is missing and applies `required/` followed by `speed/` via `scripts/apply-vendor-patches.sh`. Running `make PATCH_SET=required test` applies only `required/` and passes `-DOIU_REQUIRED_PATCHES_ONLY`, proving oiu still compiles and passes tests even if a speed kernel waits on a rebase. Each tree keeps a stamp in `.oiu-patches` with its commit, a checksum of the patch series, and a checksum of every patched file. Every series is rehearsed in a temporary worktree before any tree changes. The [patches README](../../patches/README.md) lists all patches, and [mlx-swift-lm](mlx-swift-lm.md) explains the pin history.
 
-mlx-swift is a submodule in `vendor/mlx-swift`, pinned to the release that mlx-swift-lm requires, with its own submodules MLX and mlx-c. `Package.swift` overrides mlx-swift as a local package. SwiftPM prints a `Conflicting identity for mlx-swift` warning because `vendor/mlx-swift-lm/Package.swift` references `github.com/ml-explore/mlx-swift` by URL while `oiu` references `vendor/mlx-swift` locally; watch this warning on every Xcode update in case SwiftPM escalates it to an error. The patches in `patches/mlx/` apply in `vendor/mlx-swift/Source/Cmlx/mlx` with their own `.oiu-patches` stamp. Both vendor commits and patch hashes are compiled into `oiu --version --json`, the startup log banner, `DiskCache.fingerprint`, and the release manifest.
+mlx-swift is a submodule in `vendor/mlx-swift`, pinned to the release that mlx-swift-lm requires, with its own submodules MLX and mlx-c. `Package.swift` overrides mlx-swift as a local package. SwiftPM prints a `Conflicting identity for mlx-swift` warning because `vendor/mlx-swift-lm/Package.swift` references `github.com/ml-explore/mlx-swift` by URL while `oiu` references `vendor/mlx-swift` locally; watch this warning on every Xcode update in case SwiftPM escalates it to an error. The patches in `patches/mlx-swift/` apply in `vendor/mlx-swift`, and those in `patches/mlx/` in `vendor/mlx-swift/Source/Cmlx/mlx`, each with their own `.oiu-patches` stamp. mlx-swift compiles a generated copy of MLX's kernel text, so a kernel change in `patches/mlx/` needs a partner in `patches/mlx-swift/`. Both vendor commits and patch hashes are compiled into `oiu --version --json`, the startup log banner, `DiskCache.fingerprint`, and the release manifest.
 
 ### Routine for updating a vendor submodule or patch
 
@@ -106,12 +107,16 @@ To run mlx-swift-lm's own tests on a patched clone directly, run `xcodebuild tes
 - `readme-bench.sh MODEL oiu|oiu-baseline|omlx [RUNS]` measures decode, the second turn of an agent session, a cold prompt of about 21,000 tokens and the footprint. It starts a fresh server for each run and writes JSON lines to `comparisons/out/readme-bench/`. For oMLX it starts a temporary server with a random API key, sets the model settings of `OMLX_MODEL_SETTINGS` (by default INT8 prefill off), gives it an empty prompt cache, and restores oMLX's settings at the end. `SERVER_LOG_FILE` keeps oMLX's log lines about memory and expert offload. To repeat the table in the README after a release, run the three programs on each model, one after another, on a Mac that runs nothing else. `oiu-baseline` needs `make PATCH_SET=required build` first, and `make vendor` afterwards puts the full patch set back.
 - `source-prompt.sh OFFSET CHARACTERS MAX_TOKENS` writes a chat request with a slice of MLX's C++ source text. About 3,400 characters give 1,000 Qwen4 tokens. The same offset gives the same text, until MLX is updated.
 - `stream-time.sh BODY TARGET` sends one streamed request to oiu (`unix:SOCKET`) or to an oMLX URL. It prints the token counts, the prefill time and the decode speed, from curl's own timestamps, so both servers are measured in the same way.
-- `engine/` is the Swift program `oiu-compare`, a package of its own. Its commands `render`, `sequence` and `logits` write what mlx-swift-lm renders and predicts. It uses the patched submodules, so run `make vendor` first and build it with `xcodebuild`:
+- `engine/` is the Swift program `oiu-compare`, a package of its own. Its commands `render`, `sequence` and `logits` write what mlx-swift-lm renders and predicts. Its command `products` times every dense product of some layers (`--layers 0,3 --rows 512,2048`) and reads only their tensors. `ssd-read` times random reads of a file past the file cache (`--file PATH --block-kb 1770`), and `gpu-wait` times what a wait for the GPU after each step costs. It uses the patched submodules, so run `make vendor` first and build it with `xcodebuild`:
 
 ```sh
 cd comparisons/engine
 xcodebuild build -scheme oiu-compare -configuration Release -destination platform=macOS -derivedDataPath .build/xcode -skipPackagePluginValidation -skipMacroValidation 'GCC_PREPROCESSOR_DEFINITIONS=$(inherited) NDEBUG=1'
 ```
+
+Its `logits` and `sequence` commands take `--factory vlm` for a model that only MLXVLM has, such as Muse Glimmer.
+
+`sequence` and `logits` load the tokenizer with swift-transformers, which needs a `tokenizer.json` and a known `tokenizer_class`. The Qwen4 checkpoint has neither. Give them a folder with a copy of the checkpoint (`cp -c` makes an APFS clone, which takes no space), the `tokenizer.json` that oiu writes to `tokenizers/` in its cache directory, and `"tokenizer_class": "PreTrainedTokenizer"` in `tokenizer_config.json`.
 
 For a quick measurement of a running daemon, use `oiu bench`.
 

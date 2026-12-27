@@ -119,7 +119,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `mtp_drafts` | `--mtp-drafts` | 1 | live | Maximum tokens the MTP head drafts per model step, from 1 to 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
 | `copy_drafts` | `--copy-drafts` | true | live | Draft tokens by copying repeated spans of the conversation when MTP is active. |
 | `kv_bits` | `--kv-bits` | 16 | restart | Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift). |
-| `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen4 only; faster, with small measured drift). |
+| `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8 and Qwen4; faster, with small measured drift). |
 | `prompt_kernels` | `--prompt-kernels` | all that beat MLX on this GPU | live | Enabled Qwen4 prompt-step Metal kernels, comma-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). |
 | `embedding_storage` | `--embedding-storage` | `auto` | restart | Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto. |
 | `wire_memory` | `--wire-memory` | true | restart | Keep MLX weight and cache buffers wired up to the GPU working set between requests. |
@@ -130,7 +130,14 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 
 ## 8-bit KV cache (`kv_bits = 8`)
 
-Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), MTP drafter caches, and Qwen4's sparse attention layers stay 16-bit. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
+Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), MTP drafter caches, and the attention layers of Inkling 2 stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. That takes the cache from 23,200 to 13,600 bytes per token (-41.4%). A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. On Qwen4, 8 bits changed no top token with a clear lead over 128 answer tokens, and long prompts were read 5 to 13% faster ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)). On the Mac mini (M6, 32 GB), its calibrated context window is 210,944 tokens at 8 bits and 122,880 at 16 bits. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
+
+**Recommended for Qwen4.** On an M5 or newer Mac, set 8 bits for Qwen4 and calibrate again. The default stays 16 bits, because one setting covers all models and others get slower. The speed on M1 to M4 is not measured.
+
+```toml
+[models."Qwen4-35B-A3B-oQ4e-mtp"]
+kv_bits = 8
+```
 
 On an 8 GB Mac with `Qwen3.5-4B-OptiQ-4bit` (`mtp = false`), `kv_bits = 8` cuts attention KV bytes per token by 46.9% and raises the calibrated `context_window` from `31,744` tokens to **`76,800` tokens** (2.42x, enabled by 64-row query tiling in `required/0007` for `head_dim = 256` prefill).
 
@@ -142,22 +149,31 @@ Measured drift against 16-bit KV caches (teacher forcing across agent, file-edit
 | Qwen3.5-4B-OptiQ-4bit | 32,768 -> 17,408 (-46.9%) | 0.0002 to 0.0084 | 0.0386 | 2 of 127 | not measured |
 | Qwen3.5-9B-OptiQ-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 32,768 -> 17,408 (-46.9%) | 0.0002 to 0.0110 | 0.0612 | 1 of 127 | 6 of 10 (16-bit: 7 of 10) |
 | Qwen3.8-27B-OptiQ-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 65,536 -> 34,816 (-46.9%) | 0.0007 to 0.0098 | 0.0611 | 0 of 127 | 8 of 10 (16-bit: 8 of 10) |
+| Muse-Glimmer-1.5-30B-MLX-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0007 to 0.0086 | 0.0488 | 0 of 125 | not measured |
+| Muse-Glimmer-1.5-30B-oQ4e (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0034 to 0.0118 | 0.1178 | 3 of 125 | not measured |
 | Inkling 2 | unchanged: no layer uses an 8-bit cache | | | | |
 | Gemma | not measured | not measured | not measured | not measured | not measured |
 
-The pass rates come from one attempt per task, so a difference of one task says little ([performance](../technical/performance.md#uios-evaluation-tasks)). At long context an 8-bit cache is slower: prompts take 11 to 22% longer and decoding is 9 to 19% slower ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). So use it when the prompt does not fit otherwise, not for speed.
+The pass rates come from one attempt per task, so a difference of one task says little ([performance](../technical/performance.md#uios-evaluation-tasks)). At long context an 8-bit cache is slower on Qwen3.5 and Qwen3.8: prompts take 11 to 22% longer and decoding is 9 to 19% slower ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). So use it there when the prompt does not fit otherwise, not for speed.
 
 ## INT8 prefill (`int8_prefill = true`)
 
-Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. Each prompt step of at least 128 tokens rounds each token row of the activations of the routed experts to 8-bit integers, with one scale per row (`max|x| / 127`). The expert gate, up and down products then run on the integer path of the GPU's tensor units (`speed/0020`, based on oMLX). Decoding, MTP verify steps, the MTP head, the router, the attention, the shared expert and the output layer stay 16-bit.
+Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
+
+- **Qwen3.5 and Qwen3.8: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/0003-int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and weights in groups of 64 or more. Each group of the activations gets its own scale. Prompts are read 25 to 32% faster.
+- **Qwen4: the routed experts**, with a kernel based on oMLX (`speed/0020`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router, the attention, the shared expert and the output layer stay 16-bit. Prompts are read 3 to 6% faster.
+
+Decoding and MTP verify steps stay 16-bit.
 
 It works only where all of these hold, and the daemon log says why when it does not (`INT8 prefill: on (...)` when it does):
 
-- The model family names the projections that may be rounded (`ModelFamily.int8PrefillProjections`). Only Qwen4 does so far: the routed experts' gate and up products, with 4-bit or 8-bit affine weights in groups of 64. The down product follows when the gate and up products are rounded.
+- The model family has a measured path (`ModelFamily.int8PrefillPath`): Qwen3.5, Qwen3.8 and Qwen4.
 - The GPU has tensor units (M5 and newer).
-- The build has the speed patches (not `PATCH_SET=required`), and the `experts` prompt kernel is on.
+- The build has the speed patches (not `PATCH_SET=required`). On Qwen4, the `experts` prompt kernel is also on.
 
 A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
+
+On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,098 tokens takes 62.9 s instead of 84.4 s, and the answers pass the full drift check. Qwen3.5-9B and 4B stay within the limits for the answer tokens, but miss the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
 
 Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)):
 

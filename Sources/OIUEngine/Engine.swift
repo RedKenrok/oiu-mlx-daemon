@@ -116,7 +116,7 @@ actor EngineActor {
         residentTokenLimit: Int?,
         hasDrafter: Bool,
         effectiveKVBits: Int? = nil,
-        int8Prefill: Bool = false,
+        int8Prefill: Int8PrefillPath? = nil,
         family: any ModelFamily = GenericFamily(),
         settings: MLXProcessSettings
     ) async throws -> EngineActor {
@@ -548,7 +548,10 @@ public final class Engine: Sendable {
     ) async throws -> GenerationSummary {
         let parameters = sampling.parameters(
             for: request, maxTokens: maxTokens, prefillStepSize: prefillStepSize, kvBits: kvBits)
-        let tools = request.tools?.compactMap { $0.plainValue as? [String: any Sendable] }
+        let parserTools =
+            renderer.family.toolParserRejectsMissingNullableArguments
+            ? request.tools.map(Self.toolsAllowingMissingNullableArguments) : request.tools
+        let tools = parserTools?.compactMap { $0.plainValue as? [String: any Sendable] }
         stopKeepingWarm()
         lastActive.withLockedValue { $0 = .now }
         // A long request counts as work until its end, not only from its start. Restart keep-warm

@@ -3,6 +3,7 @@ import Jinja
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 import OrderedCollections
 import Tokenizers
 
@@ -238,6 +239,7 @@ func render(_ arguments: Arguments) async throws {
         if case .object(let extra)? = ordered[.string("kwargs")] {
             for (key, value) in extra { if case .string(let name) = key { context[name] = value } }
         }
+        if let bos = tokenizer.bosToken { context["bos_token"] = .string(bos) }
         if let eos = tokenizer.eosToken { context["eos_token"] = .string(eos) }
         let text = try template.render(context)
         report["ordered"] = ["text": text, "tokens": tokenizer.encode(text: text, addSpecialTokens: false)]
@@ -251,7 +253,8 @@ func render(_ arguments: Arguments) async throws {
 /// lookup tables stay in the checkpoint file, as in the daemon, so Qwen4 fits on a 32 GB Mac.
 /// `--prompt-kernels all` or `none` turns the Qwen4 prompt-step kernels on or off, so a run with
 /// them can be compared with a run without them. `int8` adds the 8-bit expert kernels to `all`,
-/// and `int8-groups` adds them with one activation scale per group of 64.
+/// and `int8-groups` adds them with one activation scale per group of 64. `--factory vlm` loads the
+/// model from MLXVLM, for models that MLXLLM does not have, such as Muse Glimmer.
 func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
     let directory = URL(fileURLWithPath: arguments.string("model"))
     switch arguments.values["prompt-kernels"] {
@@ -262,12 +265,15 @@ func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
     case let other?: fatalError("--prompt-kernels must be all, none, int8 or int8-groups, not \(other)")
     }
     let backedGigabytes = arguments.int("backed-gb", default: 0)
+    // Named here because the general `loadModel` would prefer MLXVLM for every model that both have.
+    let factory: any ModelFactory =
+        arguments.values["factory"] == "vlm" ? VLMModelFactory.shared : LLMModelFactory.shared
     let context =
         backedGigabytes > 0
-        ? try await loadModel(
+        ? try await factory.load(
             from: LocalFilesOnly(), using: TransformersLoader(),
             configuration: ModelConfiguration(directory: directory, embeddingStorage: .backed))
-        : try await loadModel(from: directory, using: TransformersLoader())
+        : try await factory.load(from: directory, using: TransformersLoader())
     // MLX counts file-backed tables as active memory and waits for the GPU above its limit.
     Memory.memoryLimit += backedGigabytes << 30
     return context
@@ -295,7 +301,8 @@ func sequence(_ arguments: Arguments) async throws {
 /// log-probability of the token that actually follows. "answer-chunk" sets
 /// the chunk size from the last prompt token on. A size of 1 reads the answer
 /// one token at a time, as decoding does, so kernels that only run for a few
-/// tokens are part of the check.
+/// tokens are part of the check. "kv-bits 8" stores the keys and values in 8 bits, as the
+/// daemon does with `kv_bits = 8`.
 func logits(_ arguments: Arguments) async throws {
     let context = try await loadForcingModel(arguments)
     let input = try JSONSerialization.jsonObject(
@@ -305,7 +312,13 @@ func logits(_ arguments: Arguments) async throws {
     let chunk = arguments.int("chunk", default: 512)
     let answerChunk = arguments.int("answer-chunk", default: chunk)
 
-    let cache = try context.model.newCache(parameters: nil)
+    var cache = try context.model.newCache(parameters: nil)
+    if arguments.int("kv-bits", default: 16) == 8 {
+        for index in cache.indices where type(of: cache[index]) == KVCacheSimple.self {
+            cache[index] = QuantizedKVCache(groupSize: 64, bits: 8)
+        }
+        quantizeQwen4KeyValueCaches(cache)
+    }
     var state: LMOutput.State? = nil
     var topIds: [[Int]] = [], topLogprobs: [[Float]] = [], targetLogprobs: [Float] = []
     var offset = 0
@@ -430,6 +443,59 @@ func gpuWait(_ arguments: Arguments) {
     }
 }
 
+/// Times every dense product of the layers in "layers" (such as "0,3") on random prompt rows, for each
+/// row count in "rows", and prints one JSON line per product. It reads only those tensors, so it
+/// needs little memory. Run it with `MLX_ENABLE_INT8_QMM=1` to time MLX's 8-bit products, on an MLX
+/// that has them.
+func products(_ arguments: Arguments) throws {
+    let directory = URL(fileURLWithPath: arguments.string("model"))
+    /// Reads one JSON file of the checkpoint.
+    func json(_ name: String) throws -> [String: Any] {
+        try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appending(path: name))) as! [String: Any]
+    }
+    let files = try json("model.safetensors.index.json")["weight_map"] as! [String: String]
+    let quantization = try json("config.json")["quantization"] as! [String: Any]
+    let layers = arguments.string("layers").split(separator: ",").map { ".layers.\($0)." }
+    let rowCounts = arguments.string("rows").split(separator: ",").compactMap { Int($0) }
+    let names = files.keys.filter { name in
+        name.hasSuffix(".scales") && !name.contains("ngram") && (layers.contains { name.contains($0) })
+    }.map { String($0.dropLast(".scales".count)) }.sorted()
+    var shards: [String: [String: MLXArray]] = [:]
+    /// The tensor `name`, read lazily from its file.
+    func tensor(_ name: String) throws -> MLXArray {
+        let file = files[name]!
+        if shards[file] == nil { shards[file] = try loadArrays(url: directory.appending(path: file)) }
+        return shards[file]![name]!
+    }
+    for name in names {
+        let (weight, scales, biases) = try (tensor("\(name).weight"), tensor("\(name).scales"), tensor("\(name).biases"))
+        // Routed experts hold one matrix per expert and run in their own kernels.
+        guard weight.ndim == 2 else { continue }
+        eval(weight, scales, biases)
+        let own = quantization[name] as? [String: Any]
+        let groupSize = own?["group_size"] as? Int ?? quantization["group_size"] as! Int
+        let inputs = scales.dim(1) * groupSize
+        let bits = weight.dim(1) * 32 / inputs
+        for rows in rowCounts {
+            let x = MLXRandom.normal([1, rows, inputs]).asType(scales.dtype)
+            eval(x)
+            var times: [Double] = []
+            for round in 0 ..< 25 {
+                let start = ContinuousClock.now
+                eval(quantizedMM(x, weight, scales: scales, biases: biases, transpose: true, groupSize: groupSize, bits: bits))
+                let duration = start.duration(to: .now)
+                // The first rounds compile the kernel and wake the GPU.
+                if round >= 5 { times.append(Double(duration.components.attoseconds) / 1e15) }
+            }
+            times.sort()
+            print(
+                String(
+                    format: "{\"name\":\"%@\",\"rows\":%d,\"inputs\":%d,\"outputs\":%d,\"bits\":%d,\"group\":%d,\"median_ms\":%.4f,\"minimum_ms\":%.4f}",
+                    name, rows, inputs, weight.dim(0), bits, groupSize, times[times.count / 2], times[0]))
+        }
+    }
+}
+
 // MARK: - Main
 
 let commandLine = CommandLine.arguments
@@ -438,7 +504,8 @@ switch commandLine.count > 1 ? commandLine[1] : "" {
 case "render": try await render(arguments)
 case "logits": try await logits(arguments)
 case "sequence": try await sequence(arguments)
+case "products": try products(arguments)
 case "ssd-read": try ssdRead(arguments)
 case "gpu-wait": gpuWait(arguments)
-default: print("usage: oiu-compare render|logits|sequence|ssd-read|gpu-wait --name value ...")
+default: print("usage: oiu-compare render|logits|sequence|products|ssd-read|gpu-wait --name value ...")
 }

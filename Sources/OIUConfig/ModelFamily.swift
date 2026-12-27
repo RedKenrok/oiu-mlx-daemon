@@ -26,12 +26,29 @@ public struct TemplateThinkingResult: Equatable, Sendable {
     }
 }
 
+/// The products of a prompt step that `int8_prefill` runs with 8-bit activations. The raw value is part
+/// of the SSD cache fingerprint.
+public enum Int8PrefillPath: String, Equatable, Sendable {
+    /// The routed experts, with oiu's kernel (`speed/0020`).
+    case experts
+    /// The large dense products, with MLX's own kernel (`patches/mlx/0003`).
+    case dense
+
+    /// The products in words, for the log.
+    public var summary: String {
+        switch self {
+        case .experts: "routed experts"
+        case .dense: "dense products"
+        }
+    }
+}
+
 /// Encapsulates all model-family-specific conventions so adding a new family is one file plus tests.
 ///
 /// Selected once from the checkpoint's `config.json` (`model_type` and `architectures`) and logged
 /// at model load (`model family: ...`).
 public protocol ModelFamily: Sendable {
-    /// Short stable identifier logged at load (for example `"qwen35"`, `"qwen4"`, `"inkling2"`, `"gemma"`, `"generic"`).
+    /// Short stable identifier logged at load (for example `"qwen35"`, `"qwen4"`, `"inkling2"`, `"muse_glimmer"`, `"gemma"`, `"generic"`).
     var identifier: String { get }
     /// Human-readable family name used in user-facing descriptions.
     var displayName: String { get }
@@ -46,9 +63,8 @@ public protocol ModelFamily: Sendable {
     var draftsByDefault: Bool { get }
     /// Whether speculative verify warm-up should run after a short 16-token prompt instead of an empty cache.
     var warmUpNeedsPrimedCache: Bool { get }
-    /// The projections whose activations `int8_prefill` may round to 8 bits, by module path below a
-    /// decoder layer. A family that names none keeps 16-bit prefill.
-    var int8PrefillProjections: [String] { get }
+    /// The products that `int8_prefill` runs with 8-bit activations, or nil to keep 16-bit prefill.
+    var int8PrefillPath: Int8PrefillPath? { get }
     /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
     var hasSlidingWindowLayers: Bool { get }
 
@@ -79,6 +95,14 @@ public protocol ModelFamily: Sendable {
     /// True when this family emits Qwen XML tool calls (`<tool_call>\n<function=NAME>\n<parameter=KEY>...`)
     /// so forced named tool calls can constrain parameter tags and typed values against the tool schema.
     var supportsQwenXMLToolSchema: Bool { get }
+
+    /// True when this family addresses every message to a recipient (`to=user<|message|>...`), so a
+    /// forced tool call or structured answer must start after the header of the right frame.
+    var writesRecipientFrames: Bool { get }
+
+    /// True when the family's tool-call parser refuses a call that leaves out a required field, even
+    /// when the field accepts `null`.
+    var toolParserRejectsMissingNullableArguments: Bool { get }
 }
 
 extension ModelFamily {
@@ -105,8 +129,8 @@ extension ModelFamily {
     /// Default warm-up does not require a primed prefix before verify steps.
     public var warmUpNeedsPrimedCache: Bool { false }
 
-    /// No projections: a family uses INT8 prefill only after its drift has been measured.
-    public var int8PrefillProjections: [String] { [] }
+    /// No path: a family uses INT8 prefill only after its drift has been measured.
+    public var int8PrefillPath: Int8PrefillPath? { nil }
 
     /// Default families do not require sliding-window snapshot handling beyond standard `KVCache.isTrimmable`.
     public var hasSlidingWindowLayers: Bool { false }
@@ -142,6 +166,12 @@ extension ModelFamily {
     public var forcedJSONToolArgumentsSuffix: String? {
         (preferredToolCallFormat == "json" || preferredToolCallFormat == "gemma") ? "}\n</tool_call>" : nil
     }
+
+    /// Most families write the answer and tool calls without a recipient.
+    public var writesRecipientFrames: Bool { false }
+
+    /// Most tool-call parsers accept a call without all required fields.
+    public var toolParserRejectsMissingNullableArguments: Bool { false }
 
     /// True for Qwen XML families (`qwen3_5`), whose forced named tool calls accept Qwen XML parameter constraints.
     public var supportsQwenXMLToolSchema: Bool {
@@ -180,6 +210,12 @@ public enum ModelFamilyRegistry {
             || normalizedArchitectures.contains(where: { $0.contains("inkling2") })
         {
             return Inkling2Family()
+        }
+        // Not `muse` alone: other Muse models do not share these conventions.
+        if normalizedType.hasPrefix("muse_glimmer")
+            || normalizedArchitectures.contains(where: { $0.contains("museglimmer") })
+        {
+            return MuseGlimmerFamily()
         }
         if normalizedType.hasPrefix("gemma")
             || normalizedType == "diffusion_gemma"

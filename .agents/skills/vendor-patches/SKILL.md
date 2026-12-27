@@ -7,6 +7,7 @@ description: How to update, test, and regenerate patches in patches/mlx-swift-lm
 
 1. Never edit files directly in `vendor/mlx-swift-lm` or `vendor/mlx-swift/Source/Cmlx/mlx` without a plan to regenerate the exact patch file, because `scripts/apply-vendor-patches.sh` refuses to overwrite unexpected local changes.
 2. `patches/mlx-swift-lm/` is split into `required/` (patches oiu needs to compile and run) and `speed/` (optional speed patches and fused prompt kernels, with every Qwen4 prompt kernel in its own file behind `Qwen4PromptKernels`). `scripts/apply-vendor-patches.sh` applies `required/` in order and then `speed/` in order.
+   `patches/mlx/` applies to `vendor/mlx-swift/Source/Cmlx/mlx`, and `patches/mlx-swift/` to `vendor/mlx-swift`. mlx-swift compiles a generated copy of MLX's kernel text, so a kernel change in `patches/mlx/` needs a partner in `patches/mlx-swift/`.
 3. Create a temporary detached worktree from the submodule's `HEAD` (or target upstream commit):
    ```sh
    tmp=$(mktemp -d /tmp/vendor-patch.XXXXXX)

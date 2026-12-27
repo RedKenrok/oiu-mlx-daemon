@@ -15,7 +15,7 @@ let package = Package(
         // patches/mlx-swift-lm, which `make` applies. docs/technical/mlx-swift-lm.md says what to check before
         // moving it.
         .package(path: "vendor/mlx-swift-lm"),
-        // Pinned like mlx-swift-lm, with the patches in patches/mlx for the MLX submodule inside it.
+        // Pinned like mlx-swift-lm, with the patches in patches/mlx-swift, and those in patches/mlx for the MLX submodule inside it.
         // mlx-swift-lm asks for mlx-swift by URL, and this local copy takes its place.
         .package(path: "vendor/mlx-swift"),
         .package(url: "https://github.com/huggingface/swift-transformers", from: "1.4.0"),
@@ -29,6 +29,8 @@ let package = Package(
     targets: [
         // A C wrapper around launch_activate_socket, which Swift cannot import directly.
         .target(name: "CLaunch"),
+        // A C++ wrapper around MLX's run-time settings, which mlx-c and mlx-swift do not offer.
+        .target(name: "CMLXConfiguration"),
         // Pure Foundation protocol parsers and response formatters (zero external SwiftPM dependencies).
         .target(
             name: "OIUProtocol",
@@ -60,6 +62,7 @@ let package = Package(
         .target(
             name: "OIUEngine",
             dependencies: [
+                "CMLXConfiguration",
                 "OIUProtocol",
                 "OIUConfig",
                 "OIUPrompt",
@@ -155,6 +158,7 @@ let package = Package(
         .testTarget(
             name: "OIUEngineTests",
             dependencies: [
+                "CMLXConfiguration",
                 "OIUProtocol",
                 "OIUConfig",
                 "OIUPrompt",

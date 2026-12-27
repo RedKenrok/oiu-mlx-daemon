@@ -1,7 +1,6 @@
 # Feature requests and open ideas
 
-The requests describe proposed behaviour, not implemented features. The [documentation index](README.md) describes the current daemon. The [plan index](plans/README.md) lists the recommended implementation order of the work that has a design.
-
+The requests describe proposed behaviour, not implemented features. The [documentation index](README.md) describes the current daemon.
 ## Deferred
 
 These ideas are not prioritised. Each one keeps its open questions until it is picked up again.
@@ -16,6 +15,12 @@ Deferred until upstream `mlx-swift-lm` adds native batching support. Checking `v
 - Qwen4's fused decode, sparse attention and PLE kernels (`Qwen4Exp.swift` and `Qwen4ExpKernels.swift`) assume batch size 1 (`B == 1`), and MTP wide-verify checkpoints (`MambaCache`, `speed/0001`–`0003`) also run on batch size 1 only. Batching on Qwen4 would bypass those fast paths and disable MTP drafting unless they were rewritten too.
 
 One request at a time was fast enough for a uio task with two parallel subagents on Qwen4: a subagent waited at most 18 s ([performance](technical/performance.md#uio-with-qwen4-on-the-mac-mini-m6-32-gb)). Revisit this once `mlx-swift-lm` gains native batched KV caches and generation.
+
+### Drafts for Muse Glimmer 1.5
+
+The model decodes at 6.5 to 9.6 tokens per second, and drafts are the only way to make it clearly faster, because memory bandwidth limits single tokens. Meta publishes a drafter (`Muse-Glimmer-1.5-30B-assistant`, 2.8B parameters, DFlash-2), and oMLX supports it.
+
+Deferred until upstream `mlx-swift-lm` has a DFlash-2 drafter to use or build on. Open question: rejected drafts must be taken back from sliding-window layers of 2,048 tokens.
 
 ### Several models in memory
 

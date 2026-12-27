@@ -17,7 +17,8 @@ There is one folder per patched source tree. `mlx-swift-lm/` splits its patches 
 |---|---|---|
 | `mlx-swift-lm/required/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Features and bug fixes oiu needs to compile, fit, and serve accurately (`PATCH_SET=required`). Generic library patches come first, followed by model-specific patches. |
 | `mlx-swift-lm/speed/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Optional speed patches: multi-model MTP wide verify and context copy first, then Qwen4 decode, lookahead, and per-file prompt kernels (`PATCH_SET=all`, the default). |
-| `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety. |
+| `mlx-swift/` | `vendor/mlx-swift` (0.33.1) | The generated kernel text that belongs to a kernel change in `mlx/`. |
+| `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety, and upstream's INT8 products. |
 
 A patch may depend on earlier patches in the same series, so `scripts/apply-vendor-patches.sh` applies `required/` in order and then `speed/` in order. When the series changes, `make` resets the tree and applies every patch again. [Development](../docs/technical/development.md#dependencies) explains how to update and rebase patches.
 
@@ -40,6 +41,7 @@ A patch may depend on earlier patches in the same series, so `scripts/apply-vend
 | [0013](mlx-swift-lm/required/0013-mtp-prefill-memory-and-last-token-logits.md) | [MIT](LICENSE-MIT) | Evaluates Qwen3.5 VLM emitted hidden chunks during MTP prefill, keeps `lastTokenOnly` logits projection during prefill, and copies/frees full-prompt hidden buffers after drafter preparation. |
 | [0014](mlx-swift-lm/required/0014-inkling2-omlx-layout.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: loads Inkling 2 checkpoints that oMLX quantised, by splitting their stacked projections and message gates in `Inkling2FusedCheckpoint.swift`. |
 | [0015](mlx-swift-lm/required/0015-inkling2-dspark-resume.md) | [MIT](LICENSE-MIT) | Conforms the Inkling 2 DSpark draft to `ResumableMTPDrafterModel` for cross-turn drafting. |
+| [0016](mlx-swift-lm/required/0016-muse-glimmer-image-prompt.md) | [MIT](LICENSE-MIT) | Conforms `MuseGlimmerProcessor` to `ImagePromptPreparing` for direct image prompt preparation. |
 
 ## mlx-swift-lm/speed
 
@@ -66,6 +68,7 @@ A patch may depend on earlier patches in the same series, so `scripts/apply-vend
 | [0019](mlx-swift-lm/speed/0019-qwen4-prompt-attention-nax.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: tensor-unit indexer scores, top-k, and block attention in `Qwen4ExpPromptAttentionNAX.swift`, used on M5 and newer. |
 | [0020](mlx-swift-lm/speed/0020-qwen4-int8-prefill-experts.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: opt-in 8-bit activations for the routed expert products of long Qwen4 prompt steps in `Qwen4ExpPromptInt8.swift`, on M5 and newer (`Qwen4PromptKernels.int8Experts`). |
 | [0021](mlx-swift-lm/speed/0021-qwen4-decode-hot-path.md) | [MIT](LICENSE-MIT) | Reads Qwen4 n-gram rows of decode and verify steps directly from the file-backed shards on the CPU, and prepares the Qwen4 MTP head's fused projections through the `MTPDrafterPreparing` hook. |
+| [0022](mlx-swift-lm/speed/0022-qwen4-8-bit-key-value-cache.md) | [Apache-2.0](LICENSE-APACHE) | Lets the Qwen4 prompt and decode attention kernels read 8-bit keys and values from a `QuantizedKVCache`, and adds `quantizeQwen4KeyValueCaches` to give the attention layers such a cache (`kv_bits = 8`). |
 
 ## mlx
 
@@ -73,3 +76,10 @@ A patch may depend on earlier patches in the same series, so `scripts/apply-vend
 |---|---|---|
 | [0001](mlx/0001-reuse-buffers-beside-file-backed-tables.md) | [MIT](LICENSE-MIT) | Keeps MLX's buffer cache working when a file-backed table counts as active memory. |
 | [0002](mlx/0002-zeros-for-arrays-without-a-buffer.md) | [MIT](LICENSE-MIT) | Returns read-only zeros from one shared mapping instead of a null pointer when a caller reads an array left without a buffer after an error. |
+| [0003](mlx/0003-int8-dense-products.md) | [MIT](LICENSE-MIT) | Adds upstream MLX's INT8 path for dense quantized products on M5 and newer GPUs, off by default (`int8_prefill`). |
+
+## mlx-swift
+
+| Patch | Licence | What it does |
+|---|---|---|
+| [0001](mlx-swift/0001-int8-dense-products.md) | [MIT](LICENSE-MIT) | Adds the kernels of MLX patch 0003 to the generated kernel text of mlx-swift. |

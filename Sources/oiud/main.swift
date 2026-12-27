@@ -76,7 +76,8 @@ func serve(arguments: [String]) async throws {
             // A second signal exits at once with 128 + signal (130 for SIGINT, 143 for SIGTERM),
             // removing only the Unix socket this daemon created.
             server.removeOwnedSocket()
-            exit(Commands.forcedExitCode(for: signalNumber))
+            // `exit` would first destroy MLX's and Metal's global objects, while the generation thread still uses them. That crashes with a segmentation fault instead of this status.
+            _exit(Commands.forcedExitCode(for: signalNumber))
         }
         source.resume()
         signalSources.append(source)

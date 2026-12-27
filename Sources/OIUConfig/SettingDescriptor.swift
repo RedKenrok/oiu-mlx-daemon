@@ -346,7 +346,7 @@ public struct SettingDescriptor: Sendable {
             defaultValue: { Configuration().int8Prefill }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen4 only; faster, with small measured drift)."
+                "Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8 and Qwen4; faster, with small measured drift)."
         ),
         SettingDescriptor(
             key: "prompt_kernels", flag: "prompt-kernels",

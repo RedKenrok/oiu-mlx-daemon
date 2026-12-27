@@ -10,6 +10,8 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
     case qwen3VL(rule: QwenVLImageSizeRule, imageTokenId: Int)
     /// Inkling 2 native-patch merge block geometry.
     case inkling2(rule: Inkling2ImageSizeRule, imageTokenId: Int)
+    /// Muse Glimmer merged-patch geometry, with a marker token before and after each image.
+    case museGlimmer(rule: MuseGlimmerImageSizeRule, imageTokenId: Int, startTokenId: Int, endTokenId: Int)
     /// Gemma 4 aspect-ratio-preserving soft-token geometry.
     case gemma4(rule: Gemma4ImageSizeRule, imageTokenId: Int)
     /// Gemma 3 fixed soft-tokens-per-image geometry (`mm_tokens_per_image`).
@@ -30,6 +32,17 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
         if let inklingRule = rule as? Inkling2ImageSizeRule, let modelConfig {
             let imageTokenId = (modelConfig["image_token_id"] as? NSNumber)?.intValue ?? 200_054
             return .inkling2(rule: inklingRule, imageTokenId: imageTokenId)
+        }
+
+        if let museRule = rule as? MuseGlimmerImageSizeRule, modelConfig?["vision_config"] is [String: Any] {
+            let imageTokenId =
+                (modelConfig?["image_token_id"] as? NSNumber)?.intValue ?? tokenizer.convertTokenToId("<|patch|>")
+            if let imageTokenId, let startTokenId = tokenizer.convertTokenToId("<|image_start|>"),
+                let endTokenId = tokenizer.convertTokenToId("<|image_end|>")
+            {
+                return .museGlimmer(
+                    rule: museRule, imageTokenId: imageTokenId, startTokenId: startTokenId, endTokenId: endTokenId)
+            }
         }
 
         if let qwenRule = rule as? QwenVLImageSizeRule,
@@ -99,10 +112,20 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
     /// The placeholder token ID repeated for each vision patch token.
     public var imageTokenId: Int {
         switch self {
-        case .qwen3VL(_, let id), .inkling2(_, let id), .gemma4(_, let id), .gemma3(_, let id):
+        case .qwen3VL(_, let id), .inkling2(_, let id), .gemma4(_, let id), .gemma3(_, let id),
+            .museGlimmer(_, let id, _, _):
             return id
         }
     }
+
+    /// The tokens that the model expects directly before and after the vision tokens of each image. The template does not write them.
+    private var markers: (start: [Int], end: [Int]) {
+        if case .museGlimmer(_, _, let start, let end) = self { return ([start], [end]) }
+        return ([], [])
+    }
+
+    /// How many tokens `expand` adds on each side of an image, outside its range.
+    public var markerTokensPerSide: Int { markers.start.count }
 
     /// Computes how many expanded vision tokens one image of dimensions `width` by `height` takes.
     public func tokenCount(width: Int, height: Int) throws -> Int {
@@ -120,6 +143,10 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
             let rows = (height + block - 1) / block
             let columns = (width + block - 1) / block
             return rows * columns
+        case .museGlimmer(let rule, _, _, _):
+            let target = try rule.targetSize(width: width, height: height)
+            let block = rule.patchSize * rule.mergeSize
+            return (target.height / block) * (target.width / block)
         case .gemma4(let rule, _):
             let target = try rule.targetSize(width: width, height: height)
             let patchHeight = target.height / rule.patchSize
@@ -134,7 +161,8 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
     }
 
     /// Expands each image placeholder token in `baseTokens` according to the pixel dimensions of each image,
-    /// without decoding pixels or building any MLX arrays.
+    /// without decoding pixels or building any MLX arrays. Each range covers the vision tokens of one image, without
+    /// the marker tokens around them.
     public func expand(
         dimensions: [(width: Int, height: Int)], in baseTokens: [Int]
     ) throws -> (tokens: [Int], imageRanges: [Range<Int>]) {
@@ -144,6 +172,7 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
         var ranges: [Range<Int>] = []
         var imageIndex = 0
         let padId = imageTokenId
+        let markers = self.markers
         for token in baseTokens {
             guard token == padId else {
                 expanded.append(token)
@@ -153,9 +182,11 @@ public enum ImagePlaceholderGeometry: Sendable, Equatable {
                 throw APIError.invalidRequest(
                     "Could not prepare image input: The prompt has more image tokens than images.")
             }
+            expanded.append(contentsOf: markers.start)
             let start = expanded.count
             expanded.append(contentsOf: repeatElement(padId, count: counts[imageIndex]))
             ranges.append(start..<expanded.count)
+            expanded.append(contentsOf: markers.end)
             imageIndex += 1
         }
         guard imageIndex == counts.count else {
