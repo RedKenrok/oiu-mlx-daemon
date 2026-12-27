@@ -119,8 +119,10 @@ extension EngineActor {
         }
 
         // Evict cold caches to stay within calibrated token limits and 95% of the GPU working set.
+        let answerReservation = AnswerReservation(
+            reservedTokens: governor.reservedAnswerTokens(maxTokens: maxTokens), maxTokens: maxTokens)
         governor.makeRoomForRequest(
-            prompt: prompt, key: request.promptCacheKey, answerTokens: maxTokens,
+            prompt: prompt, key: request.promptCacheKey, answerTokens: answerReservation.reservedTokens,
             cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval,
             activeMemory: Memory.activeMemory)
 
@@ -333,7 +335,13 @@ extension EngineActor {
                 base: baseHandler,
                 stopSequences: request.stopSequences,
                 textHoldsToolCalls: streamToolCallsIncrementally,
-                outcome: loopAndStopOutcome)
+                outcome: loopAndStopOutcome,
+                reservation: answerReservation,
+                makeRoom: { generatedTokens, growingTokens in
+                    governor.makeRoomForAnswer(
+                        heldTokens: prompt.cacheKeys.count + generatedTokens, growingTokens: growingTokens,
+                        cache: cache, hasDrafter: drafter != nil, activeMemory: Memory.activeMemory)
+                })
             let iteratorTracksReasoning = prefillOutcome.iterator.reasoningTokenCount != nil
             let tokenizer = context.tokenizer
             let includeLogprobs = request.logprobs
@@ -551,6 +559,7 @@ extension EngineActor {
             if hasSpeculative, failure.message == nil { Engine.keepDrafterState(handoff.continuation, in: entry) }
             cache.finish(lease, prefillCompleted: prefillCompleted, failure: failure)
             try failure.check(promptTokens: prompt.tokens.count)
+            governor.recordAnswer(tokens: summary.generatedTokens)
             // The generation has ended, so the proposer's counts and loop/stop outcome are final.
             #if !OIU_REQUIRED_PATCHES_ONLY
                 summary.copiedTokens = copies?.proposedCount ?? 0
@@ -1094,22 +1103,28 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     private var loopDetector = TokenLoopDetector()
     private var stopFilter: AnswerStopFilter
     private let outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
+    private var reservation: AnswerReservation?
+    private let makeRoom: (_ generatedTokens: Int, _ growingTokens: Int) -> Void
     private var stoppedByFilter = false
     private var stoppedByLoop = false
     /// Whether the model ended the response itself, so that a call without its closing tag is complete.
     private var endedByModel = false
 
-    /// Creates a handler enforcing `stopSequences` and the loop detector over `base`. `textHoldsToolCalls` says that `base` passes tool calls on as text.
+    /// Creates a handler enforcing `stopSequences` and the loop detector over `base`. `textHoldsToolCalls` says that `base` passes tool calls on as text. `makeRoom` runs on the generation thread between two tokens, each time the answer needs more room than `reservation` holds.
     init(
         base: any AnswerTokenLoopHandler,
         stopSequences: [String],
         textHoldsToolCalls: Bool,
-        outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
+        outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>,
+        reservation: AnswerReservation? = nil,
+        makeRoom: @escaping (_ generatedTokens: Int, _ growingTokens: Int) -> Void = { _, _ in }
     ) {
         self.base = base
         self.stopFilter = AnswerStopFilter(
             sequences: stopSequences, textHoldsToolCalls: textHoldsToolCalls)
         self.outcome = outcome
+        self.reservation = reservation
+        self.makeRoom = makeRoom
     }
 
     var additionalStopTokenIDs: Set<Int> { base.additionalStopTokenIDs }
@@ -1127,6 +1142,9 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
             stoppedByLoop = true
             outcome.withLock { $0.loopDetected = true }
             return .stop
+        }
+        if let growingTokens = reservation?.addToken() {
+            makeRoom(reservation?.generatedTokens ?? 0, growingTokens)
         }
         guard stopFilter.isActive else {
             let disposition = base.onToken(token, logProbabilities: logProbabilities, emit: emit)

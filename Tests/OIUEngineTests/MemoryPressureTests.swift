@@ -147,6 +147,58 @@ struct MemoryPressureTests {
         #expect(cache.entries.map(\.tokens.count) == [20])
     }
 
+    /// An answer gets the room of the longest recent answer, and never more than it may write.
+    @Test func reservesTheLongestRecentAnswer() {
+        let governor = EngineMemoryGovernor(
+            backedTableBytes: 0, cacheBudgetBytes: 0, residentTokenLimit: nil, memoryGuard: .balanced,
+            workingSetBytes: nil)
+        #expect(governor.reservedAnswerTokens(maxTokens: 100_000) == AnswerReservation.stepTokens)
+        #expect(governor.reservedAnswerTokens(maxTokens: 100) == 100)
+        governor.recordAnswer(tokens: 9000)
+        governor.recordAnswer(tokens: 20)
+        #expect(governor.reservedAnswerTokens(maxTokens: 100_000) == 9000)
+        // The long answer counts until enough newer ones have followed.
+        for _ in 1..<EngineMemoryGovernor.recentAnswerCount { governor.recordAnswer(tokens: 20) }
+        #expect(governor.reservedAnswerTokens(maxTokens: 100_000) == AnswerReservation.stepTokens)
+    }
+
+    /// A long answer gets more room before its reservation runs out, up to its longest length.
+    @Test func growsTheReservationInSteps() {
+        let step = AnswerReservation.stepTokens
+        var reservation = AnswerReservation(reservedTokens: step, maxTokens: 2 * step + 100)
+        var growth: [Int: Int] = [:]
+        for token in 1...reservation.maxTokens {
+            if let tokens = reservation.addToken() { growth[token] = tokens }
+            #expect(reservation.reservedTokens >= token)
+        }
+        let margin = AnswerReservation.marginTokens
+        #expect(growth == [step - margin: step + margin, 2 * step - margin: margin + 100])
+        // An answer that has all of its room from the start asks for nothing.
+        var short = AnswerReservation(reservedTokens: 10, maxTokens: 10)
+        #expect((1...10).allSatisfy { _ in short.addToken() == nil })
+    }
+
+    /// While an answer grows, the oldest entries leave memory for the token limit and for the working set.
+    @Test func makesRoomWhileAnAnswerGrows() {
+        /// Returns the token counts of the entries that stay when an answer with 50 tokens in memory may add 20.
+        func kept(residentTokenLimit: Int?, workingSetBytes: Int?, activeMemory: Int) -> [Int] {
+            let cache = PromptCache(budget: Int.max)
+            cache.store(Self.entry(tokens: Array(100..<130), lastUse: 1))
+            cache.store(Self.entry(tokens: Array(200..<220), lastUse: 2))
+            let governor = EngineMemoryGovernor(
+                backedTableBytes: 0, cacheBudgetBytes: 0, residentTokenLimit: residentTokenLimit,
+                memoryGuard: .balanced, workingSetBytes: workingSetBytes)
+            governor.recordMeasurements(from: cache)
+            governor.makeRoomForAnswer(
+                heldTokens: 50, growingTokens: 20, cache: cache, hasDrafter: false, activeMemory: activeMemory)
+            return cache.entries.map(\.tokens.count).sorted()
+        }
+        #expect(kept(residentTokenLimit: 120, workingSetBytes: nil, activeMemory: 0) == [20, 30])
+        #expect(kept(residentTokenLimit: 119, workingSetBytes: nil, activeMemory: 0) == [20])
+        #expect(kept(residentTokenLimit: nil, workingSetBytes: 1 << 20, activeMemory: 0) == [20, 30])
+        #expect(kept(residentTokenLimit: nil, workingSetBytes: 1 << 20, activeMemory: 1 << 20) == [])
+    }
+
     /// Before a request, the oldest entries leave memory until they held the bytes that the
     /// step needs, counting every byte of an entry, but the entry the request continues stays.
     @Test func makesRoomInBytesForAStep() {

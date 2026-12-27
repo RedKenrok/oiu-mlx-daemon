@@ -7,8 +7,7 @@ These reports describe performance problems in oiu and in the patched `vendor/` 
 ## Recommended order
 
 1. **A small change:** [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
-2. **Larger work with a wide effect:** [the reserved answer](answer-reservation-evicts-conversations.md).
-3. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
+2. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
 The other reports matter mainly for one model, one setting or one kind of request.
 
@@ -27,7 +26,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [The longest possible answer is reserved, which pushes other conversations out](answer-reservation-evicts-conversations.md) | High with a calibrated limit and on Qwen3.8, low on Qwen4 without calibration | Medium |
 | [An embedding batch runs as one padded pass without a limit](embedding-batch-without-limit.md) | High for embedding batches, none for chat | Small to medium |
 
 ### Decode
