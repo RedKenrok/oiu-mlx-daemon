@@ -8,6 +8,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | --- | --- | --- | --- |
 | Qwen4 decode | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 55 to 130 tok/s, level with or faster than oMLX | [Qwen4](#qwen4-on-the-mac-mini-m6-32-gb) |
 | Qwen4 long prompts (21,000 to 32,000 tokens) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1,547 to 1,584 tok/s, 2 to 5% behind oMLX without INT8 prefill | [Prompt attention](#tensor-unit-attention-based-on-omlx) |
+| Qwen3.8 INT8 prefill (opt-in) | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | Prompts 26 to 32% faster | [INT8 dense products](#int8-prefill-with-mlxs-dense-products) |
 | Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Prompts 3 to 6% faster | [INT8 prefill](#int8-prefill-ported-from-omlx) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
@@ -108,7 +109,41 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 
 The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default, and a [plan](../plans/int8-prefill-more.md) holds ways to gain more. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
 
-MLX has its own INT8 path for dense products (`MLX_ENABLE_INT8_QMM`), which the pinned MLX does not include. An experimental build with that path, on the same Mac (25 December 2026). Each cell is one prompt:
+### INT8 prefill with MLX's dense products
+
+MLX has its own INT8 path for dense products, which oiu adds to the pinned MLX with a [patch](../../patches/mlx/0003-int8-dense-products.md). `int8_prefill` turns it on for Qwen3.5 and Qwen3.8. One build with the setting off and on, on the Mac mini (M6, 32 GB) (27 December 2026). Each row is one prompt:
+
+| Model | Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
+|---|---|---|---|---|
+| Qwen3.8-27B-OptiQ-4bit | 1,379 | 5.37 s | 3.83 s | -29% |
+| Qwen3.8-27B-OptiQ-4bit | 1,495 | 5.90 s | 4.17 s | -29% |
+| Qwen3.8-27B-OptiQ-4bit | 4,015 | 15.92 s | 10.77 s | -32% |
+| Qwen3.8-27B-OptiQ-4bit | 4,165 | 15.52 s | 10.93 s | -30% |
+| Qwen3.8-27B-OptiQ-4bit | 21,098 | 84.43 s | 62.87 s | -26% |
+| Qwen3.8-27B-OptiQ-4bit | 21,424 | 88.47 s | 63.32 s | -28% |
+| Qwen3.5-9B-OptiQ-4bit | 1,379 | 1.49 s | 1.09 s | -27% |
+| Qwen3.5-9B-OptiQ-4bit | 1,495 | 1.62 s | 1.18 s | -27% |
+| Qwen3.5-9B-OptiQ-4bit | 4,015 | 4.35 s | 3.08 s | -29% |
+| Qwen3.5-9B-OptiQ-4bit | 4,165 | 4.17 s | 3.11 s | -25% |
+| Qwen3.5-9B-OptiQ-4bit | 21,098 | 24.27 s | 18.10 s | -25% |
+| Qwen3.5-9B-OptiQ-4bit | 21,424 | 24.92 s | 18.42 s | -26% |
+
+Decode stays 16-bit. Teacher forcing over 4,000 prompt and 128 answer tokens, against 16-bit prefill with the same prompt chunks. The limits come from the difference between chunks of 512 and 2,048 tokens:
+
+| Model | Prompt chunk | Mean difference of the answer tokens (limit) | Largest difference of the answer tokens (limit) | Largest difference of any top token (limit) |
+|---|---|---|---|---|
+| Qwen3.8-27B-OptiQ-4bit | 2,048 | 0.010 (0.014) | 0.13 (0.16) | 1.12 (1.37) |
+| Qwen3.8-27B-OptiQ-4bit | 512 | 0.012 (0.014) | 0.12 (0.16) | 0.81 (1.37) |
+| Qwen3.5-9B-OptiQ-4bit | 2,048 | 0.008 (0.015) | 0.14 (0.24) | 0.81 (0.50) |
+| Qwen3.5-9B-OptiQ-4bit | 512 | 0.012 (0.015) | 0.11 (0.24) | 0.75 (0.50) |
+| Qwen3.5-4B-OptiQ-4bit | 2,048 | 0.015 (0.024) | 0.10 (0.18) | 1.00 (0.75) |
+| Qwen3.5-4B-OptiQ-4bit | 512 | 0.012 (0.024) | 0.12 (0.18) | 0.50 (0.75) |
+
+- **Qwen3.8-27B passes the full check** in [correctness](correctness.md).
+- **Qwen3.5-9B and 4B miss one limit.** The answer tokens stay within their limits. The largest difference of any top token does not, but every difference above that limit belongs to a token with a probability below 0.1%.
+- **No top token with a clear lead changed** on any of the three. At most two near ties flipped per row, with a lead of at most 0.125.
+
+On Qwen4, `int8_prefill` does not use this path yet. An experimental build with it (25 December 2026). Each cell is one prompt:
 
 | Build | 21,109 tokens | 21,435 tokens | 32,278 tokens | 33,798 tokens |
 |---|---|---|---|---|
@@ -134,16 +169,6 @@ The path helps large products and slows down small ones. This is the median time
 | Qwen3.8-27B `gate_proj`, `up_proj` (5,120 to 17,408) | 19.4 to 21.1 ms | 14.5 to 15.2 ms | -25 to -28% |
 
 On the two measured Qwen4 layers, the products that get slower take back 0.90 of 1.66 ms and 1.14 of 1.24 ms. On Qwen3.8-27B nearly every product gains, and the dense products of a layer take 37 to 41% less time together.
-
-Whole prompts of Qwen3.8-27B-OptiQ-4bit gain much more than those of Qwen4. The same build with the path off and on, on the same Mac (27 December 2026). Each cell is one prompt:
-
-| Build | 4,015 tokens | 4,165 tokens | 21,098 tokens | 21,424 tokens |
-|---|---|---|---|---|
-| 16-bit prefill | 16.60 s | 15.29 s | 86.43 s | 87.54 s |
-| 8-bit dense products | 10.95 s | 10.92 s | 63.56 s | 63.38 s |
-| Change | -34% | -29% | -26% | -28% |
-
-The drift of Qwen3.8-27B with this path is not measured.
 
 Teacher forcing of Qwen4 over 4,000 prompt and 128 answer tokens, against 16-bit prefill. No top token with a clear lead changed. Two or three near ties flipped per build, with a lead of at most 0.5, and another prompt chunk size alone flips five:
 

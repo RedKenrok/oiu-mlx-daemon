@@ -91,7 +91,7 @@ public enum CacheDirectorySupport {
     /// Computes the semantic checkpoint fingerprint used for SSD cache isolation and calibration freshness.
     public static func checkpointFingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
-        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Bool = false,
+        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Int8PrefillPath? = nil,
         lmPatches: String = BuildInfo.mlxSwiftLMPatches,
         mlxPatches: String = BuildInfo.mlxPatches
     ) throws -> String {
@@ -99,7 +99,7 @@ public enum CacheDirectorySupport {
         // A cache built from 8-bit activations holds other numbers than one built from 16-bit ones,
         // so the two never share a cache. Without the setting the text stays as before, so existing
         // caches stay valid.
-        let int8 = int8Prefill ? " int8=experts" : ""
+        let int8 = int8Prefill.map { " int8=\($0.rawValue)" } ?? ""
         hasher.update(
             data: Data(
                 "oiu prompt cache \(ssdCacheFormat) lm=\(lmPatches) mlx=\(mlxPatches) kv=\(kvBits ?? 16)\(int8)\n".utf8)

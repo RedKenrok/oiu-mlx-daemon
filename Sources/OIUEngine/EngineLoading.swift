@@ -1,3 +1,4 @@
+import CMLXConfiguration
 import Foundation
 import MLX
 import MLXLLM
@@ -197,7 +198,9 @@ extension Engine {
         let int8Prefill = resolveInt8Prefill(requested: configuration.int8Prefill, family: renderer.family)
         applyPromptKernels(
             configuration.promptKernels, isDefault: (configuration.sources["prompt_kernels"] ?? "default") == "default",
-            int8Prefill: int8Prefill)
+            int8Prefill: int8Prefill == .experts)
+        // Set on every load, because another model may have turned it on in this process.
+        oiu_set_mlx_int8_products(int8Prefill == .dense)
         let effectiveKVBits = resolveKVBits(requested: configuration.kvBits, family: renderer.family)
         let drafterContainer =
             configuration.mtp
@@ -412,29 +415,27 @@ extension Engine {
         #endif
     }
 
-    /// Whether 8-bit prompt activations run for `family`: the user asked for them, the family names
-    /// projections that may be rounded (`ModelFamily.int8PrefillProjections`), and the GPU has the
-    /// integer path of tensor units (M5 and newer). Otherwise the prompt stays 16-bit, with a log
-    /// line that says why.
-    static func resolveInt8Prefill(requested: Bool, family: any ModelFamily) -> Bool {
-        guard requested else { return false }
+    /// The products that run with 8-bit prompt activations for `family`: the user asked for them, the
+    /// family names a path (`ModelFamily.int8PrefillPath`), and the GPU has the integer path of tensor
+    /// units (M5 and newer). Otherwise nil: the prompt stays 16-bit, with a log line that says why.
+    static func resolveInt8Prefill(requested: Bool, family: any ModelFamily) -> Int8PrefillPath? {
+        guard requested else { return nil }
         #if OIU_REQUIRED_PATCHES_ONLY
             log("int8_prefill needs the speed patches; this build has only the required ones", category: .engine)
-            return false
+            return nil
         #else
-            guard !family.int8PrefillProjections.isEmpty else {
+            guard let path = family.int8PrefillPath else {
                 log(
                     "int8_prefill is not measured for the \(family.displayName) family yet; using 16-bit prefill",
                     category: .engine)
-                return false
+                return nil
             }
             guard Qwen4PromptKernels.int8Available else {
                 log("int8_prefill needs an M5 or newer GPU; using 16-bit prefill", category: .engine)
-                return false
+                return nil
             }
-            log(
-                "INT8 prefill: on (\(family.int8PrefillProjections.joined(separator: ", ")))", category: .engine)
-            return true
+            log("INT8 prefill: on (\(path.summary))", category: .engine)
+            return path
         #endif
     }
 
@@ -469,7 +470,7 @@ extension Engine {
     /// model's cache layers.
     static func openDiskCache(
         _ configuration: Configuration, modelDirectory: URL, container: ModelContainer,
-        hasLoadedDrafter: Bool = false, effectiveKVBits: Int? = nil, int8Prefill: Bool = false
+        hasLoadedDrafter: Bool = false, effectiveKVBits: Int? = nil, int8Prefill: Int8PrefillPath? = nil
     ) async throws -> DiskCache? {
         guard configuration.ssdCacheGB > 0 else { return nil }
         let supported = try await container.perform { context in

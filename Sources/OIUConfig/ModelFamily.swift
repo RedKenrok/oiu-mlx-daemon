@@ -26,6 +26,23 @@ public struct TemplateThinkingResult: Equatable, Sendable {
     }
 }
 
+/// The products of a prompt step that `int8_prefill` runs with 8-bit activations. The raw value is part
+/// of the SSD cache fingerprint.
+public enum Int8PrefillPath: String, Equatable, Sendable {
+    /// The routed experts, with oiu's kernel (`speed/0020`).
+    case experts
+    /// The large dense products, with MLX's own kernel (`patches/mlx/0003`).
+    case dense
+
+    /// The products in words, for the log.
+    public var summary: String {
+        switch self {
+        case .experts: "routed experts"
+        case .dense: "dense products"
+        }
+    }
+}
+
 /// Encapsulates all model-family-specific conventions so adding a new family is one file plus tests.
 ///
 /// Selected once from the checkpoint's `config.json` (`model_type` and `architectures`) and logged
@@ -46,9 +63,8 @@ public protocol ModelFamily: Sendable {
     var draftsByDefault: Bool { get }
     /// Whether speculative verify warm-up should run after a short 16-token prompt instead of an empty cache.
     var warmUpNeedsPrimedCache: Bool { get }
-    /// The projections whose activations `int8_prefill` may round to 8 bits, by module path below a
-    /// decoder layer. A family that names none keeps 16-bit prefill.
-    var int8PrefillProjections: [String] { get }
+    /// The products that `int8_prefill` runs with 8-bit activations, or nil to keep 16-bit prefill.
+    var int8PrefillPath: Int8PrefillPath? { get }
     /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
     var hasSlidingWindowLayers: Bool { get }
 
@@ -105,8 +121,8 @@ extension ModelFamily {
     /// Default warm-up does not require a primed prefix before verify steps.
     public var warmUpNeedsPrimedCache: Bool { false }
 
-    /// No projections: a family uses INT8 prefill only after its drift has been measured.
-    public var int8PrefillProjections: [String] { [] }
+    /// No path: a family uses INT8 prefill only after its drift has been measured.
+    public var int8PrefillPath: Int8PrefillPath? { nil }
 
     /// Default families do not require sliding-window snapshot handling beyond standard `KVCache.isTrimmable`.
     public var hasSlidingWindowLayers: Bool { false }

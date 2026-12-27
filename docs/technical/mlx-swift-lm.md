@@ -41,7 +41,7 @@ The daemon mostly connects parts that mlx-swift-lm already has, and fills the ga
 
 ## Patches
 
-The daemon keeps its changes to mlx-swift-lm as patch files split into `patches/mlx-swift-lm/required/` and `patches/mlx-swift-lm/speed/`, which `make` applies to the submodule. Two changes to MLX itself live in `patches/mlx/` (see [things to know](#things-to-know)). The [patches README](../../patches/README.md) lists them, and each patch has a markdown file next to it that explains what it changes and why, written so that it can be offered upstream. [Development](development.md#dependencies) explains how to change one.
+The daemon keeps its changes to mlx-swift-lm as patch files split into `patches/mlx-swift-lm/required/` and `patches/mlx-swift-lm/speed/`, which `make` applies to the submodule. Changes to MLX itself live in `patches/mlx/` (see [things to know](#things-to-know)), and changes to mlx-swift in `patches/mlx-swift/`. The [patches README](../../patches/README.md) lists them, and each patch has a markdown file next to it that explains what it changes and why, written so that it can be offered upstream. [Development](development.md#dependencies) explains how to change one.
 
 ## Things to know
 

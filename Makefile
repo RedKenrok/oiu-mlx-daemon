@@ -21,11 +21,12 @@ OIU_BINARY ?= $(DERIVED_DATA)/Build/Products/Release/oiu
 
 # mlx-swift-lm and mlx-swift are submodules at pinned commits, with the changes the daemon needs
 # kept as patch files. Each pair below names a source tree and its patch folder: MLX itself is a
-# submodule of mlx-swift, so its patches apply in that nested tree. scripts/apply-vendor-patches.sh
+# submodule of mlx-swift, so its patches apply in that nested tree. mlx-swift keeps generated copies
+# of MLX's kernels, so a kernel change needs a patch in both. scripts/apply-vendor-patches.sh
 # records the submodule commit, the patch checksum and the checksums of the patched files, refuses
-# to overwrite unexpected local edits, and rehearses both series in temporary worktrees before
-# either tree changes.
-PATCHED := vendor/mlx-swift-lm $(LM_PATCH_DIR) vendor/mlx-swift/Source/Cmlx/mlx patches/mlx
+# to overwrite unexpected local edits, and rehearses every series in temporary worktrees before
+# any tree changes.
+PATCHED := vendor/mlx-swift-lm $(LM_PATCH_DIR) vendor/mlx-swift patches/mlx-swift vendor/mlx-swift/Source/Cmlx/mlx patches/mlx
 
 # Expands inside recipes (after `vendor` writes `.oiu-patches`) to embed the pinned vendor commits
 # and patch series checksums into CLaunch's build metadata.

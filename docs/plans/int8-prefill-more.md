@@ -1,6 +1,6 @@
 # More INT8 prefill for Qwen4
 
-`int8_prefill` (`speed/0020`, based on oMLX) rounds only the routed expert activations of Qwen4 to 8-bit integers. It reads long prompts 3 to 6% faster, against 10 to 15% for oMLX's INT8 prefill ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)). This plan rounds more of the prompt step, to find out how much faster prompts get. The user then decides whether the setting becomes the default on M5 and newer GPUs.
+On Qwen4, `int8_prefill` (`speed/0020`, based on oMLX) rounds only the routed expert activations to 8-bit integers. It reads long prompts 3 to 6% faster, against 10 to 15% for oMLX's INT8 prefill ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)). On Qwen3.5 and Qwen3.8, the setting uses MLX's own INT8 products and gives 25 to 32%. This plan uses those products for Qwen4 too. The user then decides whether the setting becomes the default on M5 and newer GPUs.
 
 A patch may be heavily based on oMLX when that makes oiu faster. Such a patch uses the Apache License 2.0 and says so in the Licence section of its note ([patches](../../patches/README.md)).
 
@@ -14,9 +14,7 @@ On Apple M5 and newer GPUs (Metal 4 tensor units), long prompt steps (`rows = 1,
 
 ## MLX's own INT8 products
 
-MLX has an INT8 path for dense products (`MLX_ENABLE_INT8_QMM=1`, off by default): [#4802](https://github.com/ml-explore/mlx/pull/4802), with fixes in [#5115](https://github.com/ml-explore/mlx/pull/5115). It takes 4-, 6- and 8-bit affine weights in groups of 64 or more, for prompt steps of at least 32 rows. The MLX that oiu pins (`cfc675e9`) does not have it yet, but the changes apply to it without conflicts. So no new kernels are needed for the dense projections. In `Qwen4-35B-A3B-oQ4e` they all have 8-bit weights.
-
-An experimental build with this path reads prompts of 21,000 to 34,000 tokens 5 to 6% faster, and 10 to 12% faster together with the 8-bit experts. On Qwen3.8-27B, the same path alone reads prompts of 4,000 to 21,000 tokens 26 to 34% faster. It speeds up the large products and slows down the small ones ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)).
+oiu already carries MLX's INT8 path for dense products ([patch](../../patches/mlx/0003-int8-dense-products.md)). In `Qwen4-35B-A3B-oQ4e`, the dense projections all have 8-bit weights, which this path can read. An experimental build with it reads prompts of 21,000 to 34,000 tokens 5 to 6% faster, and 10 to 12% faster together with the 8-bit experts. It speeds up the large products and slows down the small ones ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
 
 ## What to report
 
@@ -27,8 +25,8 @@ An experimental build with this path reads prompts of 21,000 to 34,000 tokens 5 
 ## Steps
 
 1. **Time oMLX on the same day.** Run it with `a8_prefill_enabled` on and off on the same prompts.
-2. **Choose the products.** MLX has one switch for the whole process, so give the choice to the caller instead. On Qwen4, use the path for `q_proj`, `o_proj`, `in_proj_qkv`, `in_proj_z` and `out_proj`. Leave out `k_proj`, `v_proj`, the indexer, the shared expert and the hyper-connections, because they get slower. On Qwen3.8-27B, use it for all dense products of the prompt step, as in the timed build.
-3. **Check the drift.** Qwen3.8-27B is not checked yet, and it gains the most, so start there. On Qwen4, check it again with the chosen products. The largest difference of any top token is above the limit, for the 8-bit experts too, but only at tokens with a probability below one in a million. With the chosen products the indexer reads its input in 16 bits, which may lower the drift.
-4. **Package it.** Take the MLX changes as a patch in `patches/mlx/`. mlx-swift keeps a generated copy of the kernel text (`mlx-generated/quantized_nax.cpp`), so either the patch scripts learn to patch that tree too, or oiu waits until mlx-swift moves to an MLX with this path. Let `int8_prefill` turn it on.
-5. **Fused dense `gate + up + SiLU` prefill kernel for Qwen3.8-27B.** `speed/0016` fuses `gate_proj + up_proj` into one product followed by a separate `split` and `swiGLU`. That writes and reads a `[512, 34,816]` tensor again (about 35 MB per layer). A fused kernel computes `silu(gate) * up` in registers before it writes `[512, 17,408]`. The INT8 path already gives 26 to 34%, so do this only if the user wants more.
-6. **Decide the default.** Run uio's evaluation suite. Give the user the results above. The user decides whether `int8_prefill` is on by default on GPUs with tensor units.
+2. **Choose the products on Qwen4.** `oiu_set_mlx_int8_products` switches the path for the whole process, and MLX reads it when it encodes a product. So the choice needs a flag per product instead. Use the path for `q_proj`, `o_proj`, `in_proj_qkv`, `in_proj_z` and `out_proj`. Leave out `k_proj`, `v_proj`, the indexer, the shared expert and the hyper-connections, because they get slower.
+3. **Check the drift on Qwen4.** The largest difference of any top token is above the limit, for the 8-bit experts too, but only at tokens with a probability below one in a million. With the chosen products the indexer reads its input in 16 bits, which may lower the drift.
+4. **Try a fused dense `gate + up + SiLU` prefill kernel for Qwen3.8-27B.** `speed/0016` fuses `gate_proj + up_proj` into one product followed by a separate `split` and `swiGLU`. That writes and reads a `[512, 34,816]` tensor again (about 35 MB per layer). A fused kernel computes `silu(gate) * up` in registers before it writes `[512, 17,408]`.
+5. **Decide the default.** Run uio's evaluation suite with the setting on and off, on Qwen3.8 and Qwen4. The user decides from the results whether `int8_prefill` is on by default on GPUs with tensor units.
+6. **Drop the patches.** Remove `patches/mlx/0003` and `patches/mlx-swift/0001` once mlx-swift moves to an MLX with this path.

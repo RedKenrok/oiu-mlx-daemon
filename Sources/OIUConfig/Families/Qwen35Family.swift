@@ -23,6 +23,8 @@ public struct Qwen35Family: ModelFamily, Equatable, Sendable {
         return "<tool_call>\n<function="
     }
     public var auxiliaryMTPFiles: [String] { ["optiq/mtp.safetensors"] }
+    /// Nearly every product of these models is dense and large enough to gain.
+    public var int8PrefillPath: Int8PrefillPath? { .dense }
 
     /// Maps `developer` at index 0 to `system`, later `system`/`developer` messages to `user`, and
     /// parses JSON string tool-call arguments into ordered objects.

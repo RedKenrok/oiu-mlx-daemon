@@ -1,3 +1,4 @@
+import CMLXConfiguration
 import Foundation
 import MLX
 import MLXLMCommon
@@ -340,7 +341,10 @@ struct FeatureSettingsTests {
         let externalPrint = try DiskCache.fingerprint(modelDirectory: small, drafterDirectory: externalDrafter)
         let kv8Print = try DiskCache.fingerprint(modelDirectory: small, kvBits: 8)
         let otherPatchPrint = try DiskCache.fingerprint(modelDirectory: small, lmPatches: "different-lm-hash")
-        let int8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: true)
+        let int8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: .experts)
+        let denseInt8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: .dense)
+        #expect(int8Print != denseInt8Print)
+        #expect(basePrint != denseInt8Print)
         #expect(basePrint != auxPrint)
         #expect(basePrint != externalPrint)
         #expect(auxPrint != externalPrint)
@@ -419,17 +423,47 @@ struct FeatureSettingsTests {
         #expect(String(describing: int8Row["value"] ?? "") == "true")
     }
 
-    /// Only a family with measured projections, on a GPU with tensor units, turns INT8 prefill on.
+    /// Only a family with a measured path, on a GPU with tensor units, turns INT8 prefill on.
     @Test func int8PrefillNeedsAMeasuredFamily() {
-        #expect(!Engine.resolveInt8Prefill(requested: false, family: Qwen4Family()))
-        #expect(!Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()))
-        #expect(!Engine.resolveInt8Prefill(requested: true, family: GenericFamily()))
+        #expect(Engine.resolveInt8Prefill(requested: false, family: Qwen4Family()) == nil)
+        #expect(Engine.resolveInt8Prefill(requested: false, family: Qwen35Family()) == nil)
+        #expect(Engine.resolveInt8Prefill(requested: true, family: GenericFamily()) == nil)
         #if OIU_REQUIRED_PATCHES_ONLY
-            #expect(!Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()))
+            #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == nil)
+            #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == nil)
         #else
+            let available = Qwen4PromptKernels.int8Available
             #expect(
-                Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == Qwen4PromptKernels.int8Available)
+                Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == (available ? .experts : nil))
+            #expect(
+                Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == (available ? .dense : nil))
         #endif
+    }
+
+    /// MLX's INT8 path follows the switch, stays close to the 16-bit product, and leaves steps of a few
+    /// tokens alone.
+    @Test func denseInt8ProductsFollowTheSwitch() {
+        defer { oiu_set_mlx_int8_products(false) }
+        let weight = MLXRandom.normal([4_096, 1_024], key: MLXRandom.key(1)).asType(.bfloat16)
+        let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)
+        /// Multiplies `rows` rows of fixed input by the weight, with the INT8 path on or off.
+        func product(rows: Int, int8: Bool) -> MLXArray {
+            oiu_set_mlx_int8_products(int8)
+            let input = MLXRandom.normal([rows, 1_024], key: MLXRandom.key(2)).asType(.bfloat16)
+            let result = quantizedMM(
+                input, quantizedWeight, scales: scales, biases: biases, transpose: true, groupSize: 64, bits: 4
+            ).asType(.float32)
+            eval(result)
+            return result
+        }
+        let reference = product(rows: 512, int8: false)
+        let rounded = product(rows: 512, int8: true)
+        let error = (sqrt(square(rounded - reference).mean()) / sqrt(square(reference).mean())).item(Float.self)
+        #expect(error < 0.02)
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            #expect((error > 0) == Qwen4PromptKernels.int8Available)
+        #endif
+        #expect(arrayEqual(product(rows: 16, int8: true), product(rows: 16, int8: false)).item(Bool.self))
     }
 
     /// Verifies `PromptCache.Entry.bytes` deduplicates shared snapshot arrays and counts backing
