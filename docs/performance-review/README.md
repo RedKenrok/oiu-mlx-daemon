@@ -1,16 +1,15 @@
 # Performance review
 
-These reports describe 24 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
+These reports describe 21 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
 
 **The evidence comes from reading code, not from running models.** Each number says whether it is measured (from [performance](../technical/performance.md), a patch note or an upstream pull request), calculated, or a guess. Measure a problem before you build a solution for it. Line numbers refer to commit `ac1c064` with all patches applied.
 
 ## Recommended order
 
 1. **[Remove the coverage counters](coverage-in-release-builds.md), and then measure again.** They slow all CPU work, so they change the starting point of every other report.
-2. **Small changes with a clear effect:** [the priority during preparation](preparation-at-background-priority.md), [the penalty wrapper](penalty-disables-batched-verification.md), [the branch copy](branch-copies-whole-conversation.md), [the tokenizer cache](qwen4-tokenizer-cache-decoder.md) and [the JSON parser](json-parser-copies-at-escapes.md).
-3. **Small fixes to the caches:** [the stable start](ssd-cache-drops-stable-start.md) and [the waiting entries](evicted-entries-cannot-be-found.md). Both can be tested without a model.
-4. **Larger work with a wide effect:** [sampling](sampling-sorts-the-vocabulary-twice.md) and [the reserved answer](answer-reservation-evicts-conversations.md).
-5. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
+2. **Small changes with a clear effect:** [the priority during preparation](preparation-at-background-priority.md), [the penalty wrapper](penalty-disables-batched-verification.md), [the tokenizer cache](qwen4-tokenizer-cache-decoder.md) and [the JSON parser](json-parser-copies-at-escapes.md).
+3. **Larger work with a wide effect:** [sampling](sampling-sorts-the-vocabulary-twice.md) and [the reserved answer](answer-reservation-evicts-conversations.md).
+4. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
 The other reports matter mainly for one model, one setting or one kind of request.
 
@@ -32,10 +31,7 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [A branch copies the whole conversation instead of the shared start](branch-copies-whole-conversation.md) | High for memory | Small |
 | [The longest possible answer is reserved, which pushes other conversations out](answer-reservation-evicts-conversations.md) | High with a calibrated limit and on Qwen3.8, low on Qwen4 without calibration | Medium |
-| [The SSD cache deletes the stable start after a resume](ssd-cache-drops-stable-start.md) | Medium, low for uio | Small |
-| [A conversation that waits for its SSD write cannot be found](evicted-entries-cannot-be-found.md) | Rare, but high when it happens | Small |
 | [An embedding batch runs as one padded pass without a limit](embedding-batch-without-limit.md) | High for embedding batches, none for chat | Small to medium |
 
 ### Decode

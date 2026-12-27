@@ -88,6 +88,33 @@ struct DiskCacheTests {
         #expect(disk.records.first?.value.resumableLengths == [2, 4, 7])
     }
 
+    /// An entry that was read at its end no longer holds the point at the end of the system prompt, but new conversations still start there. The points of earlier turns go, so their number does not grow.
+    @Test func keepsTheFirstPointOfTheConversationItContinues() throws {
+        let directory = try Self.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30, blockSize: 2)
+        try disk.write(Self.entry(tokens: Array(1...10), snapshots: [3, 6, 10]))
+        for length in [14, 18] {
+            try disk.write(Self.entry(tokens: Array(1...length), snapshots: [length]))
+            #expect(disk.records.count == 1)
+            #expect(disk.records.first?.value.resumableLengths == [3, length])
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: disk.pointsDirectory.path).count == 2)
+
+        let reopened = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30, blockSize: 2)
+        let match = try #require(reopened.findBestMatch(for: [1, 2, 3, 50, 51]))
+        #expect(match.length == 3)
+        let loaded = try reopened.load(
+            match.name, length: 3, fresh: [KVCacheSimple(), MambaCache()], snapshotLayers: [1])
+        #expect(loaded.layers[0].state[0].asArray(Float.self) == [0, 1, 2])
+        #expect(loaded.layers[1].state[0].asArray(Float.self) == [3])
+
+        // Another conversation leaves this one and its point alone.
+        try reopened.write(Self.entry(tokens: Array(30...36), snapshots: [5]))
+        #expect(reopened.records.values.map(\.resumableLengths).sorted { $0.count > $1.count } == [[3, 18], [5]])
+        #expect(try FileManager.default.contentsOfDirectory(atPath: reopened.pointsDirectory.path).count == 3)
+    }
+
     /// Equal boundaries are common when unrelated prompts use the same template.
     @Test func independentEntriesSurviveEqualSnapshotPositions() throws {
         let directory = try Self.temporaryDirectory()

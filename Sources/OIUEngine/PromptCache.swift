@@ -84,7 +84,10 @@ public final class PromptCache {
         func branch(at length: Int) -> Drafter? {
             let copy = Drafter(layers: layers.map { $0.copy() })
             copy.boundaries = boundaries
-            return copy.restore(to: length) ? copy : nil
+            guard copy.restore(to: length) else { return nil }
+            // Copied again for the same reason as in `Entry.branch(at:)`. At length 1 no rows are left.
+            if length > 1 { copy.layers = copy.layers.map { $0.copy() } }
+            return copy
         }
     }
 
@@ -368,12 +371,14 @@ public final class PromptCache {
         func branch(at length: Int) -> Entry {
             let snapshot = snapshots.last { $0.length == length }
             let copies: [any KVCache] = layers.indices.map { index in
-                let copy = layers[index].copy()
+                var copy = layers[index].copy()
                 if let layer = snapshot?.layers[index] {
-                    return Entry.restored(copy, from: layer, length: length)
+                    copy = Entry.restored(copy, from: layer, length: length)
+                } else {
+                    copy.trim(Entry.heldTokens(copy) - length)
                 }
-                copy.trim(Entry.heldTokens(copy) - length)
-                return copy
+                // Trimming keeps the rows of the whole conversation, and the next token would then copy them all. A copy of the trimmed layer has only the rows it needs.
+                return copy.copy()
             }
             let entry = Entry(layers: copies)
             entry.tokens = Array(tokens.prefix(length))
@@ -562,6 +567,7 @@ public final class PromptCache {
         if length >= min(entry.resumeLength, entry.tokens.count) {
             entry.lastUse = clock
             entries.removeAll { $0 === entry }
+            pending.removeAll { $0 === entry }
             entry.restore(to: length)
             entry.key = key ?? entry.key
             return Lease(entry: entry, reused: length, decision: .hit)
@@ -673,8 +679,7 @@ public final class PromptCache {
     func makeRoom(for prompt: [Int], answerTokens: Int, limit: Int) -> Int {
         let continued = longestContinued(prompt)
         let newTokens = prompt.count - (continued?.length ?? 0) + answerTokens
-        // Entries waiting for their SSD write still hold memory, so they leave first.
-        var candidates = pending + entries.filter { $0 !== continued?.entry }.sorted { $0.lastUse < $1.lastUse }
+        var candidates = evictionOrder(keeping: continued?.entry)
         var held = (entries + pending).reduce(0) { $0 + $1.tokens.count }
         var moved: [Entry] = []
         while held + newTokens > limit, !candidates.isEmpty {
@@ -697,7 +702,7 @@ public final class PromptCache {
     func makeRoom(for prompt: [Int], bytes: Int) -> Int {
         guard bytes > 0 else { return 0 }
         let continued = longestContinued(prompt)?.entry
-        var candidates = pending + entries.filter { $0 !== continued }.sorted { $0.lastUse < $1.lastUse }
+        var candidates = evictionOrder(keeping: continued)
         var freed = 0
         var moved: [Entry] = []
         while freed < bytes, !candidates.isEmpty {
@@ -708,10 +713,15 @@ public final class PromptCache {
         return moveOut(moved)
     }
 
+    /// The entries that can leave memory, first the ones that go first. Entries that wait for their SSD write still hold memory, so they leave before the others.
+    private func evictionOrder(keeping continued: Entry?) -> [Entry] {
+        (pending + entries.sorted { $0.lastUse < $1.lastUse }).filter { $0 !== continued }
+    }
+
     /// The entry that holds the longest start of `prompt` that it can go back to, with that length.
     private func longestContinued(_ prompt: [Int]) -> (entry: Entry, length: Int)? {
         var continued: (entry: Entry, length: Int)?
-        for entry in entries {
+        for entry in entries + pending {
             let length = PromptCache.reusableLength(
                 entryTokens: entry.tokens, restorableLengths: entry.restorableLengths, prompt: prompt)
             if length > 0, length > continued?.length ?? 0, canRestore(entry, to: length) {
@@ -982,7 +992,8 @@ public final class PromptCache {
     private func bestInMemoryMatch(tokens: [Int], key: String?, preferringDrafter: Bool) -> (entry: Entry, length: Int)?
     {
         var best: (entry: Entry, length: Int)?
-        for entry in entries {
+        // An entry that waits for its SSD write is still complete, and not on the SSD yet.
+        for entry in entries + pending {
             let effectiveRestorableLengths: [Int]?
             if preferringDrafter, let drafter = entry.drafter, !drafter.boundaries.isEmpty {
                 let drafterLengths = drafter.boundaries.keys.sorted()

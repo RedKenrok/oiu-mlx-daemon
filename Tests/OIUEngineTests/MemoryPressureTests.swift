@@ -66,6 +66,69 @@ struct MemoryPressureTests {
         #expect(disk.records.count == 2)
     }
 
+    /// A conversation that left the budget is still in memory until its SSD write, so its next request continues it, and it is then no longer written.
+    @Test func continuesAnEntryThatWaitsForItsWrite() throws {
+        let directory = try DiskCacheTests.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30)
+        let cache = PromptCache(budget: 0, disk: disk)
+        for (index, tokens) in [[1, 2, 3, 4], [5, 6, 7, 8], [9, 10, 11, 12]].enumerated() {
+            let entry = DiskCacheTests.entry(tokens: tokens, snapshots: [2])
+            entry.resumeLength = 2
+            entry.lastUse = index
+            cache.store(entry)
+        }
+        let lease = try cache.lease(tokens: [5, 6, 20, 21], key: nil) { [KVCacheSimple(), MambaCache()] }
+        #expect(lease.decision == .hit)
+        #expect(lease.reused == 2)
+        #expect(cache.writePending() == 1)
+        #expect(disk.records.values.map(\.tokens) == [[1, 2]])
+    }
+
+    /// The entry that a request continues stays, also when it waits for its SSD write.
+    @Test func makingRoomKeepsAContinuedEntryThatWaits() throws {
+        let directory = try DiskCacheTests.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30)
+        let cache = PromptCache(budget: 0, disk: disk)
+        cache.store(Self.entry(tokens: Array(0..<40), lastUse: 0))
+        cache.store(Self.entry(tokens: Array(100..<130), lastUse: 1))
+        #expect(cache.hasPendingWrites)
+        #expect(cache.makeRoom(for: Array(0..<50), bytes: Int.max) == 1)
+        #expect(cache.entries.isEmpty)
+        #expect(cache.hasPendingWrites)
+    }
+
+    /// A branch allocates rows for the shared start and its new tokens, not for the whole conversation it comes from.
+    @Test func branchHoldsOnlyTheSharedStart() {
+        /// `count` rows of keys or values.
+        func rows(_ count: Int) -> MLXArray { MLXArray.ones([1, 2, count, 8]) }
+        let plain = KVCacheSimple()
+        let first = KVCacheSimple()
+        let second = KVCacheSimple()
+        for layer in [plain, first, second] { _ = layer.update(keys: rows(10_000), values: rows(10_000)) }
+        let entry = PromptCache.Entry(layers: [plain, CacheList(first, second)])
+        entry.tokens = Array(0..<10_000)
+        let head = KVCacheSimple()
+        _ = head.update(keys: rows(9_999), values: rows(9_999))
+        let drafter = PromptCache.Drafter(layers: [head])
+        drafter.boundaries = [100: MLXArray([1])]
+        entry.drafter = drafter
+
+        let branch = entry.branch(at: 100)
+        let layers =
+            branch.layers.flatMap { PromptCache.Entry.parts(of: $0) } + (branch.drafter?.layers ?? [])
+        #expect(layers.count == 4)
+        for layer in layers {
+            _ = layer.update(keys: rows(10), values: rows(10))
+            // The cache grows in steps of 256 rows.
+            #expect(layer.innerState().allSatisfy { $0.dim(2) <= 100 + 256 })
+            #expect(layer.state[0].sum().item(Float.self) == Float(layer.offset * 16))
+        }
+        #expect(plain.offset == 10_000)
+        #expect(first.offset == 10_000)
+    }
+
     /// Before a request, the oldest entries leave memory until the held tokens and the new
     /// ones fit the calibrated limit, but the entry the request continues stays.
     @Test func makesRoomForANewPrompt() {

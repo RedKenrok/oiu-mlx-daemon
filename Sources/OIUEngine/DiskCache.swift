@@ -538,12 +538,17 @@ public final class DiskCache {
             }
         }
 
+        let coveredTokens = Array(tokens[..<coveredEnd])
+        if let firstLength = pointsByLength.keys.min(),
+            let start = try startPoint(of: coveredTokens, blocks: blocks, before: firstLength)
+        {
+            pointsByLength[start.ref.length] = start
+        }
         let points = pointsByLength.keys.sorted().compactMap { pointsByLength[$0] }
         let pointRefs = points.map(\.ref)
         let hasResumable = !pointRefs.isEmpty || blocks.contains(where: \.resumable)
         guard hasResumable else { return }
 
-        let coveredTokens = Array(tokens[..<coveredEnd])
         let conversationKey = Self.conversationName(
             lastTokenHash: blocks.last?.tokenHash ?? "", tokenCount: coveredTokens.count)
         let firstBlockHash = blocks.first.flatMap { ($0.end - $0.start) == blockSize ? $0.tokenHash : "" } ?? ""
@@ -635,6 +640,30 @@ public final class DiskCache {
             category: .cache)
         entry.writtenBlocks = blocks
         trim()
+    }
+
+    /// Finds the earliest point below `length` in the conversations that `tokens` continues, to keep it when they are replaced.
+    ///
+    /// This is normally the end of the system prompt and the tools, from which new conversations start. An entry that was read from the SSD no longer holds it. Only the first point is kept, so the number of points does not grow with each turn.
+    private func startPoint(
+        of tokens: [Int], blocks: [BlockRef], before length: Int
+    ) throws -> (ref: PointRef, bytes: Int)? {
+        var start: (ref: PointRef, bytes: Int)?
+        for earlier in try index.listConversations(model: fingerprint) where earlier.tokenCount <= tokens.count {
+            guard let point = earlier.points.min(by: { $0.length < $1.length }),
+                point.length < start?.ref.length ?? length,
+                earlier.blocks.first?.layout == blocks.first?.layout,
+                let block = blocks.first(where: { $0.start < point.length && point.length <= $0.end }),
+                FileManager.default.fileExists(atPath: pointURL(point).path),
+                let earlierTokens = try index.conversationTokens(named: earlier.name),
+                tokens.starts(with: earlierTokens)
+            else { continue }
+            let ref = PointRef(
+                id: point.id, length: point.length, blockHash: block.hash,
+                hasDrafter: point.hasDrafter, stateKind: point.stateKind)
+            start = (ref: ref, bytes: try index.bytesForPoint(id: point.id))
+        }
+        return start
     }
 
     /// Writes one fixed-size (or tail) attention block file containing token-segmentable layers
