@@ -42,4 +42,4 @@ Alternate two conversations of 20,000 tokens, once with `max_tokens` equal to th
 
 ## Plans
 
-No plan covers this. The planned 8-bit cache for Qwen4 lowers the bytes per token, but the reservation stays. Fix [the branch report](branch-copies-whole-conversation.md) first, because it changes the size of each entry.
+No plan covers this. The 8-bit cache for Qwen4 (`kv_bits = 8`) lowers the bytes per token, but the reservation stays. Fix [the branch report](branch-copies-whole-conversation.md) first, because it changes the size of each entry.

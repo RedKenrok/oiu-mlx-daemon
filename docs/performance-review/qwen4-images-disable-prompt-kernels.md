@@ -35,4 +35,4 @@ One small image plus 20,000 to 30,000 text tokens, against the same text without
 
 ## Plans
 
-No plan covers this. The notes of `speed/0013`, `speed/0014` and `speed/0019` do not mention the limit. The 8-bit cache plan for Qwen4 changes the same kernels, so do this work first or together.
+No plan covers this. The notes of `speed/0013`, `speed/0014` and `speed/0019` do not mention the limit. The 8-bit cache patch for Qwen4 (`speed/0022`) changes the same kernels, so build this work on top of it.

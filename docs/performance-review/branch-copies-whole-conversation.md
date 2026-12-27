@@ -48,4 +48,4 @@ A unit test without a model: fill a `KVCacheSimple` with 10,000 rows, branch at 
 
 ## Plans
 
-No plan covers this. The planned 8-bit cache for Qwen4 would shrink the waste, but not remove it.
+No plan covers this. The 8-bit cache for Qwen4 (`kv_bits = 8`) shrinks the waste, but does not remove it.
