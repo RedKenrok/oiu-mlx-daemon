@@ -29,9 +29,9 @@ public struct TemplateThinkingResult: Equatable, Sendable {
 /// The products of a prompt step that `int8_prefill` runs with 8-bit activations. The raw value is part
 /// of the SSD cache fingerprint.
 public enum Int8PrefillPath: String, Equatable, Sendable {
-    /// The routed experts, with oiu's kernel (`speed/0020`).
+    /// The routed experts, with oiu's kernel (`qwen4/int8-prefill-experts`).
     case experts
-    /// The large dense products, with MLX's own kernel (`patches/mlx/0003`).
+    /// The large dense products, with MLX's own kernel (`patches/mlx/int8-dense-products`).
     case dense
 
     /// The products in words, for the log.

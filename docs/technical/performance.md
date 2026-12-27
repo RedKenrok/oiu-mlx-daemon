@@ -55,11 +55,11 @@ These parts give the most speed:
 | The MTP head with one draft | Decode about a third faster |
 | Copies from the conversation | Edits twice as fast |
 | Building MLX with `NDEBUG`, and keeping its pool of freed buffers | 8 to 11% faster decode |
-| Sending decode layers to the GPU in groups of 8 (`speed/0007`) | 2 to 5% faster decode |
+| Sending decode layers to the GPU in groups of 8 (`qwen4/decode-layer-groups`) | 2 to 5% faster decode |
 
 ### Qwen4 decode hot path
 
-`speed/0021` reads the n-gram rows of a decode step directly on the CPU, instead of through about 40 MLX operations (21 December 2026, three runs per cell):
+`qwen4/decode-hot-path` reads the n-gram rows of a decode step directly on the CPU, instead of through about 40 MLX operations (21 December 2026, three runs per cell):
 
 | MTP head | Request | Patch off (tok/s) | Patch on (tok/s) |
 |---|---|---|---|
@@ -74,7 +74,7 @@ Edits gain about 2.5%, because a wide copy step reads 256 rows. The rest moves w
 
 ### Tensor-unit attention based on oMLX
 
-Time to the first token of a cold prompt, 20 December 2026, with `iogpu.wired_limit_mb` at 28,672 (`speed/0019`):
+Time to the first token of a cold prompt, 20 December 2026, with `iogpu.wired_limit_mb` at 28,672 (`qwen4/prompt-attention-nax`):
 
 | Build | 21,004 tokens | 31,580 tokens |
 |---|---|---|
@@ -88,11 +88,11 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 | Part | Effect |
 |---|---|
 | Prompt steps of 2,048 tokens instead of 512 | About 1,120 instead of 840 tok/s |
-| Reading n-gram rows one step ahead (`speed/0008`) | The rows take 7 to 30 ms per step instead of 60 to 240 ms |
+| Reading n-gram rows one step ahead (`qwen4/ple-lookahead`) | The rows take 7 to 30 ms per step instead of 60 to 240 ms |
 | Kernels for the hyper-connections | About 1.1 s per 21,000 tokens |
-| Fused expert kernels (`speed/0011`) | About 1.5 s per 21,000 tokens |
-| Gated DeltaNet kernels (`speed/0012`) | 3 to 6% of a long prompt |
-| Attention and indexer kernels (`speed/0019`) | About 1.7 s per 21,000 tokens |
+| Fused expert kernels (`qwen4/prompt-expert-kernels`) | About 1.5 s per 21,000 tokens |
+| Gated DeltaNet kernels (`qwen4/prompt-gated-delta-net-kernels`) | 3 to 6% of a long prompt |
+| Attention and indexer kernels (`qwen4/prompt-attention-nax`) | About 1.7 s per 21,000 tokens |
 | Feeding the MTP head in groups of prompt steps | About 1.5 s per 21,000 tokens |
 
 - **The block attention is limited by its memory reads.** Each call reads about 8.6 GB of gathered keys and values. Other kernel layouts are slower ([slower alternatives](#slower-alternatives)).
@@ -101,7 +101,7 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 
 ### INT8 prefill ported from oMLX
 
-`int8_prefill` (`speed/0020`) rounds the activations of the routed experts to 8-bit integers (21 December 2026):
+`int8_prefill` (`qwen4/int8-prefill-experts`) rounds the activations of the routed experts to 8-bit integers (21 December 2026):
 
 | Build | 1,241 tokens | 21,004 tokens | 31,580 tokens |
 |---|---|---|---|
@@ -112,7 +112,7 @@ The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default
 
 ### INT8 prefill with MLX's dense products
 
-MLX has its own INT8 path for dense products, which oiu adds to the pinned MLX with a [patch](../../patches/mlx/0003-int8-dense-products.md). `int8_prefill` turns it on for Qwen3.5 and Qwen3.8. One build with the setting off and on, on the Mac mini (M6, 32 GB) (27 December 2026). Each row is one prompt:
+MLX has its own INT8 path for dense products, which oiu adds to the pinned MLX with a [patch](../../patches/mlx/int8-dense-products.md). `int8_prefill` turns it on for Qwen3.5 and Qwen3.8. One build with the setting off and on, on the Mac mini (M6, 32 GB) (27 December 2026). Each row is one prompt:
 
 | Model | Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
 |---|---|---|---|---|
@@ -183,9 +183,9 @@ The answer tokens stay within their limits. All three builds miss the limit for 
 
 ### Qwen4 prompt attention on Apple M1 to M4
 
-These GPUs have no tensor units, so `speed/0014` uses `simdgroup_matrix` kernels. Milliseconds per call at Qwen4's shapes on the MacBook Air (M1, 8 GB), with 2,048 rows and 20,000 cached tokens (21 December 2026):
+These GPUs have no tensor units, so `qwen4/prompt-attention-simdgroup` uses `simdgroup_matrix` kernels. Milliseconds per call at Qwen4's shapes on the MacBook Air (M1, 8 GB), with 2,048 rows and 20,000 cached tokens (21 December 2026):
 
-| Part | MLX | `speed/0014` |
+| Part | MLX | `qwen4/prompt-attention-simdgroup` |
 |---|---|---|
 | Norms and rotary | 4.33 | 2.07 |
 | Indexer (scores and top-k) | 47.61 | 22.62 |
@@ -193,7 +193,7 @@ These GPUs have no tensor units, so `speed/0014` uses `simdgroup_matrix` kernels
 | Total | 154.23 | 107.78 |
 
 - The rows come from two runs, so they do not add up exactly to the total. The total is 1.43 times faster.
-- The fused expert kernels (`speed/0011`) are 6.3% faster for gate and up, and 8.9% faster for down, at 2,048 rows. At 512 rows MLX is faster, so they only run from 64 routes per expert.
+- The fused expert kernels (`qwen4/prompt-expert-kernels`) are 6.3% faster for gate and up, and 8.9% faster for down, at 2,048 rows. At 512 rows MLX is faster, so they only run from 64 routes per expert.
 
 ### Maximum usable context against oMLX
 
@@ -356,7 +356,7 @@ On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.
 
 ### Fused projections in the Qwen3.5 drafter
 
-Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `speed/0016` does for the target model, gives no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.
+Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `qwen35/fused-projections` does for the target model, gives no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.
 
 ## What the speed patches gain
 
@@ -389,7 +389,7 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (
 
 ### Qwen4 with an 8-bit cache
 
-Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`speed/0022`), so it does not follow the pattern above. One build at both widths, with the MTP head, on the Mac mini (M6, 32 GB) (25 and 27 December 2026). Each row is one prompt of source code:
+Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`qwen4/8-bit-key-value-cache`), so it does not follow the pattern above. One build at both widths, with the MTP head, on the Mac mini (M6, 32 GB) (25 and 27 December 2026). Each row is one prompt of source code:
 
 | Prompt tokens | Time to the first token, 16 / 8 bits | Decode, 16 / 8 bits (tok/s) | Footprint after, 16 / 8 bits |
 |---|---|---|---|
@@ -444,7 +444,7 @@ The main agent did not compact its context in either run. The difference in time
 | Qwen3.8-27B-OptiQ-4bit | on | 8 | 86,016 | 1,330 s |
 
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
-- **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `required/0013`, the window with MTP is 8,192 instead of 26,624 tokens. Without `required/0007`, the 8-bit window is 32,768 instead of 76,800.
+- **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `common/mtp-prefill-memory-and-last-token-logits`, the window with MTP is 8,192 instead of 26,624 tokens. Without `common/tiled-quantized-prefill-attention`, the 8-bit window is 32,768 instead of 76,800.
 
 ## Comparison table for the README
 
@@ -664,7 +664,7 @@ oiu avoids these designs and settings, because they are slower or fail. Decode o
 Prompts on Qwen4:
 
 - **Other layouts of the block attention.** Two queries per tile, fewer exchanges between simdgroups, and scoring all head dimensions in each simdgroup are slower. One large tensor operation does not compile.
-- **The portable attention kernels (`speed/0013`).** They are slower than MLX on the Mac mini (M6, 32 GB) and no faster on the MacBook Air (M1, 8 GB), so `speed/0014` and `speed/0019` take their place.
+- **The portable attention kernels (`qwen4/prompt-attention-kernels`).** They are slower than MLX on the Mac mini (M6, 32 GB) and no faster on the MacBook Air (M1, 8 GB), so `qwen4/prompt-attention-simdgroup` and `qwen4/prompt-attention-nax` take their place.
 - **Tensor-unit kernels on M1.** They fail the numerical checks there.
 - **Hyper-connection kernels on M1.** They are 4 to 6% slower than MLX, so these kernels run only on M5 and newer.
 - **`madvise` for the n-gram rows.** It is about 6% slower than the reading threads at 21,000 tokens.

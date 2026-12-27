@@ -2,11 +2,11 @@
 # because default.metallib is missing. xcodebuild compiles them, so every target uses it.
 PATCH_SET ?= all
 ifeq ($(PATCH_SET),required)
-LM_PATCH_DIR := patches/mlx-swift-lm/required
+PATCH_SELECTION := --required
 DERIVED_DATA := .build/xcode-required
 EXTRA_SWIFT_FLAGS := -DOIU_REQUIRED_PATCHES_ONLY
 else
-LM_PATCH_DIR := patches/mlx-swift-lm
+PATCH_SELECTION :=
 DERIVED_DATA := .build/xcode
 EXTRA_SWIFT_FLAGS :=
 endif
@@ -20,13 +20,13 @@ OIU_BINARY ?= $(DERIVED_DATA)/Build/Products/Release/oiu
 .PHONY: build test test-engine test-vendor test-scripts fuzz smoke package docs check-docs lint format vendor verify-vendor metal-toolchain check hooks publish publish-tap
 
 # mlx-swift-lm and mlx-swift are submodules at pinned commits, with the changes the daemon needs
-# kept as patch files. Each pair below names a source tree and its patch folder: MLX itself is a
-# submodule of mlx-swift, so its patches apply in that nested tree. mlx-swift keeps generated copies
+# kept as patch files. Each pair below names a source tree and its patch folder, whose `series` file
+# gives the order. MLX itself is a submodule of mlx-swift, so its patches apply in that nested tree. mlx-swift keeps generated copies
 # of MLX's kernels, so a kernel change needs a patch in both. scripts/apply-vendor-patches.sh
 # records the submodule commit, the patch checksum and the checksums of the patched files, refuses
 # to overwrite unexpected local edits, and rehearses every series in temporary worktrees before
 # any tree changes.
-PATCHED := vendor/mlx-swift-lm $(LM_PATCH_DIR) vendor/mlx-swift patches/mlx-swift vendor/mlx-swift/Source/Cmlx/mlx patches/mlx
+PATCHED := vendor/mlx-swift-lm patches/mlx-swift-lm vendor/mlx-swift patches/mlx-swift vendor/mlx-swift/Source/Cmlx/mlx patches/mlx
 
 # Expands inside recipes (after `vendor` writes `.oiu-patches`) to embed the pinned vendor commits
 # and patch series checksums into CLaunch's build metadata.
@@ -42,11 +42,11 @@ BUILD_METADATA_DEFS = \
 vendor:
 	@if [ -e .git ] && [ ! -e vendor/mlx-swift-lm/Package.swift ]; then git submodule update --init vendor/mlx-swift-lm; fi
 	@if [ -e .git ] && [ ! -e vendor/mlx-swift/Source/Cmlx/mlx/mlx ]; then git submodule update --init --recursive vendor/mlx-swift; fi
-	@sh scripts/apply-vendor-patches.sh $(PATCHED)
+	@sh scripts/apply-vendor-patches.sh $(PATCH_SELECTION) $(PATCHED)
 
 # Changes nothing: checks that each submodule is at its pinned commit and holds exactly the patches.
 verify-vendor:
-	@sh scripts/apply-vendor-patches.sh --verify $(PATCHED)
+	@sh scripts/apply-vendor-patches.sh --verify $(PATCH_SELECTION) $(PATCHED)
 
 # Since Xcode 26 the Metal compiler is a separate download. Without it xcodebuild fails thousands
 # of log lines after the start, so check first and name the fix.

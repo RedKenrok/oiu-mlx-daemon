@@ -46,4 +46,4 @@ The three prompts of the table with `kv_bits = 8`, with peak memory. Then the 8-
 
 ## Related work
 
-The 8-bit kernels of Qwen4 (`speed/0022`) do not help Qwen3.5 and Qwen3.8. `required/0007` added the tiles to limit memory, and that reason still holds on M1 to M4.
+The 8-bit kernels of Qwen4 (`qwen4/8-bit-key-value-cache`) do not help Qwen3.5 and Qwen3.8. `common/tiled-quantized-prefill-attention` added the tiles to limit memory, and that reason still holds on M1 to M4.

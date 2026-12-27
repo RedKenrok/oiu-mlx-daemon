@@ -1,0 +1,40 @@
+# The patches for vendor/mlx-swift-lm, in the order in which scripts/apply-vendor-patches.sh applies them.
+# Each line holds the set and the file. `make PATCH_SET=required` leaves out the `speed` patches.
+
+required common/public-state-and-mtp-continuation.patch
+required common/token-segmentable-caches.patch
+required common/vlm-on-demand-optiq-vision-and-image-prompt.patch
+required common/qwen-xml-literal-parameter-close.patch
+required common/rejected-tool-call-preview-limit.patch
+required common/copy-conv-state-out-of-prompt-chunk.patch
+required common/tiled-quantized-prefill-attention.patch
+required qwen4/ngram-shards-file-backed.patch
+required qwen4/mtp-resume.patch
+required qwen4/ngram-hash-check-on-cpu.patch
+required qwen4/multimodal-mtp-prefill.patch
+required qwen35/mtp-shared-optiq-and-chunked-prefill.patch
+required common/mtp-prefill-memory-and-last-token-logits.patch
+required muse-glimmer/image-prompt.patch
+
+speed common/mamba-speculative-checkpoints.patch
+speed qwen35/mtp-wide-verify.patch
+speed qwen4/mtp-wide-verify.patch
+speed common/mtp-context-copy.patch
+speed common/mtp-round-pipelining.patch
+speed qwen4/decode-kernels-8-bit.patch
+speed qwen4/decode-layer-groups.patch
+speed qwen4/ple-lookahead.patch
+speed qwen4/prompt-kernel-switches.patch
+speed qwen4/prompt-hyper-connection-kernels.patch
+speed qwen4/prompt-expert-kernels.patch
+speed qwen4/prompt-gated-delta-net-kernels.patch
+speed qwen4/prompt-attention-kernels.patch
+speed qwen4/prompt-attention-simdgroup.patch
+speed qwen35/vlm-verify-rope-and-kv8.patch
+speed qwen35/fused-projections.patch
+speed qwen35/shared-gated-delta-net-kernels.patch
+speed qwen35/mtp-draft-head.patch
+speed qwen4/prompt-attention-nax.patch
+speed qwen4/int8-prefill-experts.patch
+speed qwen4/decode-hot-path.patch
+speed qwen4/8-bit-key-value-cache.patch

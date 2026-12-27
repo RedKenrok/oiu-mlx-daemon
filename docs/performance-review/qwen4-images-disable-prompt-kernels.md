@@ -20,7 +20,7 @@ The slower path also writes a score matrix in 32-bit floats. At 100,000 tokens, 
 
 ## Expected impact
 
-Without the attention kernels, a text prompt of 21,004 tokens takes 15.0 instead of 13.3 s, and one of 31,580 tokens takes 22.4 instead of 20.4 s (measured, `speed/0019`). That these 10 to 13% also apply to conversations with images is an inference.
+Without the attention kernels, a text prompt of 21,004 tokens takes 15.0 instead of 13.3 s, and one of 31,580 tokens takes 22.4 instead of 20.4 s (measured, `qwen4/prompt-attention-nax`). That these 10 to 13% also apply to conversations with images is an inference.
 
 ## Possible solutions
 
@@ -35,4 +35,4 @@ One small image plus 20,000 to 30,000 text tokens, against the same text without
 
 ## Related work
 
-The notes of `speed/0013`, `speed/0014` and `speed/0019` do not mention the limit. The 8-bit cache patch for Qwen4 (`speed/0022`) changes the same kernels, so build this work on top of it.
+The notes of `qwen4/prompt-attention-kernels`, `qwen4/prompt-attention-simdgroup` and `qwen4/prompt-attention-nax` do not mention the limit. The 8-bit cache patch for Qwen4 (`qwen4/8-bit-key-value-cache`) changes the same kernels, so build this work on top of it.

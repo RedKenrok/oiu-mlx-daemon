@@ -36,8 +36,8 @@ bundle="$root/.build/$name-tests.xcresult"
 
 # Test classes and suites to run. Each one covers a patch; see patches/README.md. The tests build in
 # Debug, so MLX keeps its asserts. In the --patched-mlx run, FileBackedEmbeddingTests then also
-# checks MLX patch 0001: every file-backed table they free passes the assert that the allocator's
-# count of caller-owned memory never drops below zero.
+# checks patches/mlx/reuse-buffers-beside-file-backed-tables.patch: every file-backed table they free
+# passes the assert that the allocator's count of caller-owned memory never drops below zero.
 suites="Qwen4MoETests Qwen4ExpTests Qwen4ExpTensorUnitsTests Qwen4ExpPromptKernelTests Qwen4ExpPromptAttentionSimdgroupTests Qwen4ExpPromptAttentionNAXTests Qwen4ExpPromptAttentionBenchmarkTests Qwen4ExpPromptInt8Tests Qwen4ExpKeyValueCacheTests Qwen35SpeedPatchTests CopyRowsTests TokenSegmentableKVCacheTests
 FileBackedEmbeddingTests PagePrefetcherTests XMLFunctionParserLiteralCloseTests Qwen35MTPCompatibilityTests
 Qwen35MTPMetalTests Qwen35MTPRegistrationTests Qwen35CheckpointLoadingTests

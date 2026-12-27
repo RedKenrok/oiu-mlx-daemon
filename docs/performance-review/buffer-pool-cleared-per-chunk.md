@@ -37,4 +37,4 @@ Count the new buffers per chunk. Time the prompts of 21,004 and 31,580 tokens wi
 
 ## Related work
 
-`patches/mlx/0001` already keeps buffers inside a step. This report is about the time between chunks.
+`patches/mlx/reuse-buffers-beside-file-backed-tables` already keeps buffers inside a step. This report is about the time between chunks.

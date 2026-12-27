@@ -139,7 +139,7 @@ Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain atte
 kv_bits = 8
 ```
 
-On an 8 GB Mac with `Qwen3.5-4B-OptiQ-4bit` (`mtp = false`), `kv_bits = 8` cuts attention KV bytes per token by 46.9% and raises the calibrated `context_window` from `31,744` tokens to **`76,800` tokens** (2.42x, enabled by 64-row query tiling in `required/0007` for `head_dim = 256` prefill).
+On an 8 GB Mac with `Qwen3.5-4B-OptiQ-4bit` (`mtp = false`), `kv_bits = 8` cuts attention KV bytes per token by 46.9% and raises the calibrated `context_window` from `31,744` tokens to **`76,800` tokens** (2.42x, enabled by 64-row query tiling in `common/tiled-quantized-prefill-attention` for `head_dim = 256` prefill).
 
 Measured drift against 16-bit KV caches (teacher forcing across agent, file-edit, and story prompts on the MacBook Air (M1, 8 GB), `mlx-swift-lm` `dd9d655b`):
 
@@ -159,8 +159,8 @@ The pass rates come from one attempt per task, so a difference of one task says 
 
 Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
 
-- **Qwen3.5 and Qwen3.8: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/0003-int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and weights in groups of 64 or more. Each group of the activations gets its own scale. Prompts are read 25 to 32% faster.
-- **Qwen4: the routed experts**, with a kernel based on oMLX (`speed/0020`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router, the attention, the shared expert and the output layer stay 16-bit. Prompts are read 3 to 6% faster.
+- **Qwen3.5 and Qwen3.8: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and weights in groups of 64 or more. Each group of the activations gets its own scale. Prompts are read 25 to 32% faster.
+- **Qwen4: the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router, the attention, the shared expert and the output layer stay 16-bit. Prompts are read 3 to 6% faster.
 
 Decoding and MTP verify steps stay 16-bit.
 
