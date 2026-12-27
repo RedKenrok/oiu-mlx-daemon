@@ -317,7 +317,7 @@ func logits(_ arguments: Arguments) async throws {
         for index in cache.indices where type(of: cache[index]) == KVCacheSimple.self {
             cache[index] = QuantizedKVCache(groupSize: 64, bits: 8)
         }
-        quantizeQwen4KeyValueCaches(cache)
+        quantizeListedKeyValueCaches(cache)
     }
     var state: LMOutput.State? = nil
     var topIds: [[Int]] = [], topLogprobs: [[Float]] = [], targetLogprobs: [Float] = []

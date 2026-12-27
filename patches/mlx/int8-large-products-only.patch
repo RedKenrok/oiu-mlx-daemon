@@ -1,0 +1,15 @@
+diff --git a/mlx/backend/metal/quantized.cpp b/mlx/backend/metal/quantized.cpp
+index 3fed2cb..e17c9bb 100644
+--- a/mlx/backend/metal/quantized.cpp
++++ b/mlx/backend/metal/quantized.cpp
+@@ -1107,6 +1107,10 @@ bool use_qmm_int_nax(
+       (x.offset() % 16 != 0)) {
+     return false;
+   }
++  // Rounding the input costs more than small weights gain, whatever M is.
++  if (static_cast<int64_t>(K) * N < (1 << 22)) {
++    return false;
++  }
+   int cores = metal::gpu_core_count();
+   int tiles = (N / 64) * ceildiv(M, 64);
+   return (M >= 32) && (2 * tiles >= 3 * (cores > 0 ? cores : 16));

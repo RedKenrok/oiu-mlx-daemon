@@ -26,10 +26,9 @@ public struct Qwen4Family: ModelFamily, Equatable, Sendable {
     }
     public var auxiliaryMTPFiles: [String] { ["optiq/mtp.safetensors"] }
     public var warmUpNeedsPrimedCache: Bool { true }
-    /// Only the routed experts' gate and up products: the router, attention, indexer,
-    /// hyper-connection and output projections carry the routing and outlier risks of rounding, and
-    /// the shared expert is 8-bit in groups of 128, which the kernel does not read.
-    public var int8PrefillPath: Int8PrefillPath? { .experts }
+    /// The routed experts, and the large projections of the attention. The router, the indexer, the
+    /// hyper-connections and the shared expert are too small to gain, so they stay 16-bit.
+    public var int8PrefillPaths: Set<Int8PrefillPath> { [.dense, .experts] }
     /// The sparse attention reads single rows of the cache, which MLX's own attention does not do.
     public var eightBitCacheNeedsSpeedPatches: Bool { true }
 

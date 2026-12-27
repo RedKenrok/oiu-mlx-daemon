@@ -312,8 +312,10 @@ struct FeatureSettingsTests {
         let externalPrint = try DiskCache.fingerprint(modelDirectory: small, drafterDirectory: externalDrafter)
         let kv8Print = try DiskCache.fingerprint(modelDirectory: small, kvBits: 8)
         let otherCodePrint = try DiskCache.fingerprint(modelDirectory: small, modelCode: ["all": "other"])
-        let int8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: .experts)
-        let denseInt8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: .dense)
+        let int8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: [.experts])
+        let denseInt8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: [.dense])
+        let bothInt8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: [.dense, .experts])
+        #expect(Set([basePrint, int8Print, denseInt8Print, bothInt8Print]).count == 4)
         #expect(int8Print != denseInt8Print)
         #expect(basePrint != denseInt8Print)
         #expect(basePrint != auxPrint)
@@ -426,18 +428,19 @@ struct FeatureSettingsTests {
 
     /// Only a family with a measured path, on a GPU with tensor units, turns INT8 prefill on.
     @Test func int8PrefillNeedsAMeasuredFamily() {
-        #expect(Engine.resolveInt8Prefill(requested: false, family: Qwen4Family()) == nil)
-        #expect(Engine.resolveInt8Prefill(requested: false, family: Qwen35Family()) == nil)
-        #expect(Engine.resolveInt8Prefill(requested: true, family: GenericFamily()) == nil)
+        #expect(Engine.resolveInt8Prefill(requested: false, family: Qwen4Family()) == [])
+        #expect(Engine.resolveInt8Prefill(requested: false, family: Qwen35Family()) == [])
+        #expect(Engine.resolveInt8Prefill(requested: true, family: GenericFamily()) == [])
         #if OIU_REQUIRED_PATCHES_ONLY
-            #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == nil)
-            #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == nil)
+            #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == [])
+            #expect(Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == [])
         #else
             let available = TensorUnits.isAvailable
             #expect(
-                Engine.resolveInt8Prefill(requested: true, family: Qwen4Family()) == (available ? .experts : nil))
+                Engine.resolveInt8Prefill(requested: true, family: Qwen4Family())
+                    == (available ? [.dense, .experts] : []))
             #expect(
-                Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == (available ? .dense : nil))
+                Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == (available ? [.dense] : []))
         #endif
     }
 
@@ -454,14 +457,14 @@ struct FeatureSettingsTests {
     }
 
     /// MLX's INT8 path follows the switch, stays close to the 16-bit product, and leaves steps of a few
-    /// tokens alone.
+    /// tokens and small weights alone.
     @Test func denseInt8ProductsFollowTheSwitch() {
         defer { oiu_set_mlx_int8_products(false) }
-        let weight = MLXRandom.normal([4_096, 1_024], key: MLXRandom.key(1)).asType(.bfloat16)
-        let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)
-        /// Multiplies `rows` rows of fixed input by the weight, with the INT8 path on or off.
-        func product(rows: Int, int8: Bool) -> MLXArray {
+        /// Multiplies `rows` rows of fixed input by a fixed weight, with the INT8 path on or off.
+        func product(rows: Int, outputs: Int = 4_096, int8: Bool) -> MLXArray {
             oiu_set_mlx_int8_products(int8)
+            let weight = MLXRandom.normal([outputs, 1_024], key: MLXRandom.key(1)).asType(.bfloat16)
+            let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)
             let input = MLXRandom.normal([rows, 1_024], key: MLXRandom.key(2)).asType(.bfloat16)
             let result = quantizedMM(
                 input, quantizedWeight, scales: scales, biases: biases, transpose: true, groupSize: 64, bits: 4
@@ -477,6 +480,11 @@ struct FeatureSettingsTests {
             #expect((error > 0) == TensorUnits.isAvailable)
         #endif
         #expect(arrayEqual(product(rows: 16, int8: true), product(rows: 16, int8: false)).item(Bool.self))
+        // Just below the size that gains, and far above the number of rows that the path needs.
+        #expect(
+            arrayEqual(
+                product(rows: 2_048, outputs: 4_032, int8: true), product(rows: 2_048, outputs: 4_032, int8: false)
+            ).item(Bool.self))
     }
 
     /// Verifies `PromptCache.Entry.bytes` deduplicates shared snapshot arrays and counts backing
