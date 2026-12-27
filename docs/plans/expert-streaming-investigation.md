@@ -2,14 +2,14 @@
 
 A mixture-of-experts model splits part of each layer into many small networks, called experts. A router picks a few of them for each token. Expert streaming keeps only some experts in memory and reads the others from the SSD when the router picks them. [Magnitude](https://magnitude.dev) and oMLX both do this.
 
-This investigation ends in measurements and a decision. It does not add the feature to oiu.
+This investigation collects the measurements that a design for oiu needs. Streaming can become an opt-in setting: it does not have to help every model or every Mac to be useful.
 
 - **The goal is Mistral 5 Nano (95B).** At 4 bits it needs 53 GB without its image encoder, so it cannot fit on the Mac mini (M6, 32 GB).
 - **Qwen4-35B-A3B is the test model.** It fits in memory, so every streamed run can be compared with a normal run on the same Mac. oiu also already has its kernels, sessions and correctness checks. It does not need streaming for itself, but streaming could free up to several gigabytes for longer contexts or other programs.
 
 ## What is known
 
-oMLX 0.8.9, which is installed on the Mac mini (M6, 32 GB), already streams experts for both models (`omlx/patches/moe_expert_offload.py`, Apache 2.0). So the first two steps need no code in oiu.
+oMLX 0.8.9, which is installed on the Mac mini (M6, 32 GB), already streams experts for both models (`omlx/patches/moe_expert_offload.py`, Apache 2.0). So comparing the two models needs no code in oiu.
 
 ### The checkpoints
 
@@ -49,49 +49,24 @@ Magnitude used a 4,096-token prompt and draft tokens. Its 2-bit file is about ha
 ## Before each run
 
 - Only one program may hold a model. Check with `pgrep -fl 'oiud|omlx|oiu-compare'` and wait until the other program has exited.
-- Record swap (`sysctl vm.swapusage`), the footprint and the SSD reads. A run in which swap grows does not count.
+- Record swap (`sysctl vm.swapusage`), the footprint and the SSD reads. When swap grows during a run, compare its numbers with another run before using them.
 - Separate a cold file cache from a warm one. macOS keeps recently read experts in free memory, which can make a small expert cache look faster than it is.
 - Use only the made-up session in `Tests/Fixtures/qwen4-session/`. Raw output goes into `comparisons/out/expert-streaming/`.
 
 ## Steps
 
-### 1. Stream Qwen4 with oMLX
+### 1. Give Mistral and Qwen4 the same uio task
 
-Send the six requests of `Tests/Fixtures/qwen4-session/` in order with `comparisons/stream-time.sh`, and one cold prompt of about 21,000 tokens from `comparisons/source-prompt.sh`. For decode, prefill, the second turn and the footprint, `OMLX_MODEL_SETTINGS='{"moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.35}' comparisons/readme-bench.sh Qwen4-35B-A3B-oQ4e-mtp omlx` does a whole run. Set `qwen4_ple_ssd_offload` to true in every run: otherwise oMLX moves the n-gram table into memory when enough experts are gone, and the runs differ in more than one way. Set `mtp_enabled` for the runs with and without the MTP head. Use these settings:
+The speed of both models with streamed experts is in [performance](../technical/performance.md#expert-streaming-with-omlx). What Mistral's answers are worth is still open. A slower model is only useful if it solves tasks that Qwen4 does not.
 
-| Run | `moe_expert_offload_enabled` | `moe_expert_offload_resident_fraction` |
-| --- | --- | --- |
-| Baseline | false | |
-| Cost of the mechanism alone | true | 1.0 |
-| Streaming | true | 0.5, 0.35, 0.25, 0.125 |
+Run the uio acceptance task (the Go module with two subagents) on both models with oMLX. Two problems can stop the task before it says anything about the model:
 
-Do all runs without the MTP head first, then repeat the baseline and the fractions 0.5 and 0.35 with it. Record decode, prefill, time to first token per turn, footprint and SSD reads. oMLX writes the hit rate and the bytes read of every request to its log, and `SERVER_LOG_FILE` keeps those lines.
+- oMLX could not parse a tool call of Mistral, whose arguments held a long shell command. Keep the raw tool call to see whether the model or the parser is wrong.
+- oMLX ran out of GPU memory (`kIOGPUCommandBufferCallbackErrorOutOfMemory`) on Qwen4 with the MTP head and the n-gram table on the SSD.
 
-**This shows** how speed falls as memory shrinks, with everything else equal. The fraction 0.25 is the closest to Mistral's situation.
+Use a uio build that reserves a twelfth of the window for the next step (uio commit `22f412d` or later). An older build compacts after about 2,000 tokens with this task's settings.
 
-### 2. Stream Mistral 5 Nano with oMLX
-
-The checkpoint (58.4 GB) is in `~/Code/_models/`. Run `comparisons/readme-bench.sh NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp omlx 1` with these `OMLX_MODEL_SETTINGS`, for the fractions 0.28, 0.20, 0.12 and at last 0.35, which leaves the least room for prompts:
-
-```json
-{"mtp_enabled": false, "skip_vision_encoder": true, "moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.28}
-```
-
-Set both `mtp_enabled` and `skip_vision_encoder`. oMLX turns the MTP head on by default for this model, and then refuses to stream. The image encoder takes 3.3 GB.
-
-Then give Mistral and Qwen4 the same real uio tasks, and compare the results. A slower model is only useful if it solves tasks that Qwen4 does not. Magnitude with its 2-bit file (30 GB) is an optional second run. It shows whether fewer bits are a better trade than more streaming.
-
-### 3. First decision
-
-Report these results of Mistral with oMLX for every fraction, next to those of Qwen4. The user then decides whether to go on with step 4:
-
-- Decode, in tokens per second.
-- The time to the first token of a cold 21,000-token prompt, and of a later turn in the session.
-- The results of the uio tasks.
-- Whether swap grew.
-- Causes of slow results that oiu could avoid, if steps 1 and 2 show any.
-
-### 4. Record which experts Qwen4 picks
+### 2. Record which experts Qwen4 picks
 
 Add a `routes` command to `oiu-compare`. It runs a session on the resident model and writes the picked experts per layer and step. This needs a temporary hook in `Qwen4ExpSparseMoeBlock`, which does not become a patch. A second command replays the file against a simulated cache, without a model. Report:
 
@@ -101,32 +76,21 @@ Add a `routes` command to `oiu-compare`. It runs a session on the resident model
 - How well a layer's experts can be guessed from the previous token or from the layer before. This shows what reading ahead can gain.
 - Whether the most used experts stay the same between sessions. If so, a saved list can fill the cache at load.
 
-Compare the simulated hit rate with step 1. If they differ much, find out why before using the simulation.
+Compare the simulated hit rate with the measured one. If they differ much, find out why before using the simulation.
 
-### 5. Measure the two basic costs
+### 3. Try a Metal shared event
 
-Both are small `oiu-compare` commands that need no model, `ssd-read --file FILE --block-kb 1770` and `gpu-wait`:
+A wait after every layer costs about 0.1 ms per step. A Metal shared event lets the GPU wait without ending the command buffer. Add it to the `gpu-wait` command of `oiu-compare`, and report the extra time per step. Then update the estimate in [performance](../technical/performance.md#expert-streaming-with-omlx).
 
-- **SSD reads.** Read random blocks of 1.77 MB and 3.34 MB from a checkpoint, with 1 to 12 reads at once and with the file cache off (`F_NOCACHE`). Report GB per second and the time per block.
-- **Waiting for the GPU.** Run 28 and 40 small GPU steps, with and without a read-back after each. Report the extra time per step. Also try a Metal shared event, which lets the GPU wait without ending the command buffer.
+### 4. Choose the form
 
-With these numbers, estimate the decode time per token and compare it with steps 1 and 2:
-
-```text
-time per token = GPU time + layers x wait per layer + (picked experts x miss rate x expert size) / SSD speed
-```
-
-The formula ignores reads that overlap with GPU work, so it gives the slow end.
-
-### 6. Final decision
-
-Report the estimated speed of oiu next to the measured speed of oMLX, and what oiu's turn cache would save in a session. The user then chooses: write an implementation plan, or do not build it and tell users to run such models with oMLX.
+Report the estimated speed of oiu next to the measured speed of oMLX, and what oiu's turn cache would save in a session. The user then chooses between an opt-in setting for the share of experts in memory, and leaving such models to oMLX for now. In the second case, the idea and its numbers move to [feature requests](../feature_request.md).
 
 An implementation plan would first add slots to Qwen4, where a resident run can prove that the output is the same. The expert layer must match bit for bit at the same kernel and chunk size, and the full model must pass the checks in [correctness](../technical/correctness.md). Mistral 5 Nano follows after that. It also needs #944 or its successor, a model family for its template and tool calls, and turn cache support for its recurrent layers.
 
 ## Done when
 
-- Steps 1 to 3 have measured results, and steps 4 to 6 too if the first decision is to go on.
+- The steps have results, or the user has chosen without them.
 - The numbers and their setup are in [performance](../technical/performance.md).
 - The decision and its reason are recorded, either in an implementation plan or in [feature requests](../feature_request.md).
 - The temporary hook is gone, and this file is removed.

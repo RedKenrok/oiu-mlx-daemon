@@ -25,7 +25,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Mac mini (M6, 32 GB) | Apple M6 with a 12-core GPU, 32 GB of memory, macOS 27.2.1. The GPU working set is 26.8 GB with the macOS default (`iogpu.wired_limit_mb` 0). |
 | mlx-swift-lm | `4ad9076` with the patches in `patches/`, mlx-swift 0.33.1, MLX `cfc675e` (0.32.5). Sections that used another commit say so. The project pins `0566fdf`, which performs the same within the noise. |
 | mlx-lm | 0.32.2 with MLX 0.32.5 (Homebrew) on the MacBook Air (M1, 8 GB), 0.32.3.dev8 (from oMLX) on the Mac mini (M6, 32 GB) |
-| oMLX | 0.8.6rc1 for speed, 0.8.8 for image and embedding answers |
+| oMLX | 0.8.6rc1 for speed, 0.8.8 for image and embedding answers, 0.8.9 for expert streaming |
 
 Most Qwen4, Qwen3.8 and Inkling 2 runs use three requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, and an **edit** that renames a variable in a 160-line file and writes the whole file. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
 
@@ -175,6 +175,49 @@ Inkling-2-Mini-oQ4e-mtp loads in 2.3 to 4.6 s and holds 15.6 GB, plus 0.44 GB wi
 
 - **Drafts do not pay off.** A step of 2 to 8 tokens takes twice as long as a step of 1, because only single tokens use the fused decode kernels. The head also always computes its whole block of 8. Decode kernels for 2 to 8 tokens would change this.
 - **The turn cache works, the SSD cache is off.** In a live conversation, the third turn reused 803 of 930 tokens. The SSD cache cannot store layers that combine attention keys with convolution states.
+
+## Expert streaming with oMLX
+
+Expert streaming keeps a share of a model's experts in memory and reads the others from the SSD when the router picks them. oiu does not do this. These runs use oMLX 0.8.9 on the Mac mini (M6, 32 GB), one server start each, without INT8 prefill (27 December 2026). The hit rate is the share of picked experts that were in memory during the story request.
+
+Qwen4-35B-A3B-oQ4e-mtp, with the n-gram table on the SSD in every run:
+
+| MTP head | Experts in memory | Story / paragraph / edit (tok/s) | First token, 21,004 tokens | Hit rate | Footprint |
+|---|---|---|---|---|---|
+| off | all, no streaming | 45.8 / 43.3 / 43.5 | 12.4 s | | 22 GB |
+| off | 100% | 31.1 / 30.9 / 31.4 | 18.5 s | 99.2% | 22 GB |
+| off | 50% | 29.4 / 28.4 / 27.2 | 19.7 s | 96.2% | 13 GB |
+| off | 35% | 28.1 / 26.6 / 25.4 | 20.6 s | 92.8% | 11 GB |
+| off | 25% | 26.5 / 25.5 / 23.6 | 21.4 s | 87.7% | 9.4 GB |
+| off | 12.5% | 22.9 / 22.4 / 20.6 | 22.2 s | 74.4% | 7.2 GB |
+| on | all, no streaming | 57.1 / 57.1 / 61.6 | 13.2 s | | 23 GB |
+| on | 50% | 36.9 / 35.3 / 70.4 | 20.1 s | 95.6% | 14 GB |
+| on | 35% | 34.6 / 33.3 / 58.4 | 21.2 s | 91.3% | 12 GB |
+
+Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp), without its MTP head and image encoder, and with at most 400 answer tokens:
+
+| Experts in memory | Story / paragraph / edit (tok/s) | First token, 19,365 tokens | Read from the SSD for that prompt | First token, second turn of the agent session | Hit rate | Footprint |
+|---|---|---|---|---|---|---|
+| 12% | 14.2 / 14.1 / 14.5 | 64.8 s | 330 GB | 5.7 s | 69.2% | 11 GB |
+| 20% | 14.6 / 13.9 / 14.8 | 60.2 s | 293 GB | 5.3 s | 79.6% | 16 GB |
+| 28% | 15.7 / 14.7 / 15.3 | 55.8 s | 257 GB | 4.9 s | 86.3% | 19 GB |
+| 35% | 15.7 / 15.1 / 15.8 | 57.7 s | 263 GB | 4.5 s | 89.1% | 22 GB |
+
+- **The mechanism costs more than the SSD reads.** With every expert of Qwen4 in memory, streaming alone lowers decode from 45.8 to 31.1 tokens per second. Going from 100% to 25% in memory then takes off another 4.6.
+- **More memory helps Mistral little.** From 12 to 35% in memory, decode gains 1.0 to 1.5 tokens per second.
+- **35% is too much for long prompts of Mistral.** oMLX had to give back 3.75 GB of expert memory to make room for the prompt, so it was slower than 28%.
+- **Swap stayed level** in every streamed run. It grew by 221 MB during the Qwen4 run with the MTP head and without streaming. Two other runs with those settings gave the same speeds within 3%, so the row stands.
+
+The two basic costs, measured with `oiu-compare`:
+
+| Cost | Result |
+|---|---|
+| Random reads of 1.8 MB, file cache off | 4.9 GB/s with one read at a time, 8.9 GB/s with four |
+| Random reads of 3.3 MB, file cache off | 6.3 GB/s with one read at a time, 8.7 GB/s with four |
+| Waiting for the GPU after each of 28 small steps | 0.10 ms extra per step |
+| Waiting for the GPU after each of 40 small steps | 0.13 ms extra per step |
+
+These costs give an estimate for a decode step of Qwen4 with 25% of its experts in memory, without the MTP head: 21.8 ms for the model itself, 5.2 ms for 40 waits and 8.5 ms to read 72 MB. That is 35 ms, or about 28 tokens per second, against 26.5 measured in oMLX. This is a calculation. It takes oMLX's own time without streaming as the time of the model, and it assumes that no read overlaps with GPU work.
 
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
