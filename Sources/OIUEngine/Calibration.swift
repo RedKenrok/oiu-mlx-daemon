@@ -133,7 +133,7 @@ public enum Calibration {
                 let summary = try await engine.generate(prompt: prompt, request: request, maxTokens: effectiveAnswer) {
                     _ in
                 }
-                // Random-token prompts frequently stop early on EOS or the 200-token loop detector;
+                // Random-token prompts frequently stop early on EOS or the loop detector;
                 // only an MLX memory error, cancellation, or zero generated tokens means the trial did not fit.
                 if summary.generatedTokens == 0 || summary.finish == .cancelled {
                     passed = false

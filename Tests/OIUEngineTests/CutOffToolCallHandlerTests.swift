@@ -43,7 +43,7 @@ struct CutOffToolCallHandlerTests {
         let tokenizer = ScalarTokenizer()
         var handler = LoopAndStopTokenLoopHandler(
             base: TextToolTokenLoopHandler(tokenizer: tokenizer, format: format, tools: Self.tools),
-            stopSequences: stopSequences, loopWindowSize: 200,
+            stopSequences: stopSequences,
             outcome: OSAllocatedUnfairLock(initialState: LoopAndStopOutcome()))
         var names: [String] = []
         var rejected = 0

@@ -325,7 +325,6 @@ extension EngineActor {
             let handler = LoopAndStopTokenLoopHandler(
                 base: baseHandler,
                 stopSequences: request.stopSequences,
-                loopWindowSize: TokenLoopDetector.defaultWindowSize,
                 outcome: loopAndStopOutcome)
             let iteratorTracksReasoning = prefillOutcome.iterator.reasoningTokenCount != nil
             let tokenizer = context.tokenizer
@@ -1023,71 +1022,19 @@ struct ReasoningTokenCounter {
     }
 }
 
-/// Detects when the last `windowSize` generated tokens exactly repeat an earlier `windowSize`-token
-/// window in the same generation, using a rolling 64-bit hash with exact slice verification.
-public struct TokenLoopDetector: Sendable {
-    /// Default repeat window length specified by the API contract.
-    public static let defaultWindowSize = 200
-    private static let multiplier: UInt64 = 0x9E37_79B9_7F4A_7C15
-
-    public let windowSize: Int
-    private let oldestMultiplier: UInt64
-    private var tokens: [Int] = []
-    private var rollingHash: UInt64 = 0
-    private var seenWindowEnds: [UInt64: [Int]] = [:]
-
-    /// Creates a loop detector checking exact repeats of `windowSize` consecutive generated tokens.
-    public init(windowSize: Int = TokenLoopDetector.defaultWindowSize) {
-        let clamped = max(1, windowSize)
-        self.windowSize = clamped
-        var power: UInt64 = 1
-        for _ in 0..<(clamped - 1) {
-            power &*= Self.multiplier
-        }
-        self.oldestMultiplier = power
-    }
-
-    /// Appends `token` and returns `true` if the trailing `windowSize` tokens exactly match an earlier window.
-    public mutating func observe(_ token: Int) -> Bool {
-        let value = UInt64(bitPattern: Int64(token)) &+ 1
-        if tokens.count >= windowSize {
-            let outgoing = UInt64(bitPattern: Int64(tokens[tokens.count - windowSize])) &+ 1
-            rollingHash &-= outgoing &* oldestMultiplier
-        }
-        rollingHash = rollingHash &* Self.multiplier &+ value
-        tokens.append(token)
-        guard tokens.count >= windowSize else { return false }
-
-        let currentEnd = tokens.count
-        let currentStart = currentEnd - windowSize
-        if let priorEnds = seenWindowEnds[rollingHash] {
-            for priorEnd in priorEnds {
-                let priorStart = priorEnd - windowSize
-                if tokens[priorStart..<priorEnd].elementsEqual(tokens[currentStart..<currentEnd]) {
-                    return true
-                }
-            }
-            seenWindowEnds[rollingHash, default: []].append(currentEnd)
-        } else {
-            seenWindowEnds[rollingHash] = [currentEnd]
-        }
-        return false
-    }
-}
-
 /// Thread-safe record of whether a generation stopped because of a loop or a client stop sequence.
 struct LoopAndStopOutcome: Sendable {
     var loopDetected = false
     var matchedStopSequence: String? = nil
 }
 
-/// Wraps `TextToolTokenLoopHandler` to enforce exact 200-token loop detection and rolling client
-/// stop-sequence matching without altering the underlying iterator or speculative fast paths.
+/// Wraps `TextToolTokenLoopHandler` to stop token loops and match client
+/// stop sequences without altering the underlying iterator or speculative fast paths.
 struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     typealias Output = Generation
 
     private var base: TextToolTokenLoopHandler
-    private var loopDetector: TokenLoopDetector
+    private var loopDetector = TokenLoopDetector()
     private var stopFilter: StopSequenceFilter
     private let outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
     private var stoppedByFilter = false
@@ -1095,15 +1042,13 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     /// Whether the model ended the response itself, so that a call without its closing tag is complete.
     private var endedByModel = false
 
-    /// Creates a handler enforcing `stopSequences` and `loopWindowSize` over `base`.
+    /// Creates a handler enforcing `stopSequences` and the loop detector over `base`.
     init(
         base: TextToolTokenLoopHandler,
         stopSequences: [String],
-        loopWindowSize: Int,
         outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
     ) {
         self.base = base
-        self.loopDetector = TokenLoopDetector(windowSize: loopWindowSize)
         self.stopFilter = StopSequenceFilter(sequences: stopSequences)
         self.outcome = outcome
     }
@@ -1113,7 +1058,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     var receivesStopTokens: Bool { true }
     var canEndForSteering: Bool { base.canEndForSteering }
 
-    /// Checks for an exact token loop before decoding `token` and filtering content stop strings.
+    /// Checks for a token loop before decoding `token` and filtering content stop strings.
     mutating func onToken(
         _ token: Int,
         logProbabilities: DeferredTokenLogProbabilities?,

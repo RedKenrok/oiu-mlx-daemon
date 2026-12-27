@@ -5,43 +5,8 @@ import Testing
 @testable import OIUEngine
 @testable import OIUProtocol
 
-/// Engine-level unit tests for `api-fields.md`: exact 200-token loop detection and per-request
-/// sampling parameter overrides.
+/// Checks the sampling parameters that a request can set.
 struct APIFieldsEngineTests {
-    /// Detects an exact 200-token repeat while ignoring 199-token near-repeats.
-    @Test func tokenLoopDetectorTriggersOnExact200TokenRepeat() {
-        var detector = TokenLoopDetector(windowSize: 200)
-        // First 200 distinct tokens followed by a separator token.
-        for token in 1...200 {
-            let repeated = detector.observe(token)
-            #expect(!repeated)
-        }
-        let separatorRepeated = detector.observe(999)
-        #expect(!separatorRepeated)
-        // Repeating 199 tokens must not trigger.
-        for token in 1...199 {
-            let repeated = detector.observe(token)
-            #expect(!repeated)
-        }
-        // The 200th repeated token completes the exact 200-token window repeat.
-        let finalRepeated = detector.observe(200)
-        #expect(finalRepeated)
-    }
-
-    /// Detects a short repeating cycle once it reaches 200 identical consecutive window tokens.
-    @Test func tokenLoopDetectorCatchesShortRepeatingCycle() {
-        var detector = TokenLoopDetector(windowSize: 200)
-        var triggeredAt: Int?
-        for step in 0..<250 {
-            if detector.observe(step % 5) {
-                triggeredAt = step + 1
-                break
-            }
-        }
-        // A 5-token cycle repeats the first 200-token window at token 205.
-        #expect(triggeredAt == 205)
-    }
-
     /// Per-request sampling overrides beat checkpoint `generation_config.json`, including explicit
     /// zero/one values that disable checkpoint defaults.
     @Test func samplingDefaultsHonorPerRequestOverrides() throws {
