@@ -15,6 +15,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Inkling 2 decode | Inkling-2-Mini-oQ4e-mtp, Mac mini (M6, 32 GB) | 33.0 to 36.4 tok/s, without drafts | [Inkling 2](#inkling-2-on-the-mac-mini-m6-32-gb) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
+| Qwen4 8-bit KV cache | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Context window 210,944 instead of 122,880 tokens, and long prompts 5 to 13% faster | [Qwen4 with an 8-bit cache](#qwen4-with-an-8-bit-cache) |
 | Idle memory under launchd | Any model | About 0 MB, against about 415 MB for oMLX in headless mode | [Start on demand](#start-on-demand) |
 
 ## Setup
@@ -234,7 +235,7 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB) (
 
 ### Qwen4 with an 8-bit cache
 
-Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`speed/0022`), so it does not follow the pattern above. One build at both widths, with the MTP head, on the Mac mini (M6, 32 GB) (25 December 2026). Each row is one prompt of source code:
+Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`speed/0022`), so it does not follow the pattern above. One build at both widths, with the MTP head, on the Mac mini (M6, 32 GB) (25 and 27 December 2026). Each row is one prompt of source code:
 
 | Prompt tokens | Time to the first token, 16 / 8 bits | Decode, 16 / 8 bits (tok/s) | Footprint after, 16 / 8 bits |
 |---|---|---|---|
@@ -246,9 +247,12 @@ Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`speed/0022
 | 21,804 | 13.61 / 12.91 s | 56.1 / 57.3 | 21 / 21 GB |
 | 61,993 | 44.20 / 39.61 s | 53.4 / 56.8 | 23 / 22 GB |
 | 65,284 | 45.93 / 41.71 s | 52.6 / 53.3 | 24 / 23 GB |
+| 94,084 | 69.05 / 60.85 s | 52.5 / 53.4 | 24 / 23 GB |
+| 105,265 | 77.98 / 67.68 s | 50.7 / 52.1 | 24 / 23 GB |
 
-- **Long prompts are faster in 8 bits.** Prompts of about 21,000 tokens take 5 to 6% less time, and prompts of 62,000 to 65,000 tokens 9 to 10% less. Attention on long prompts waits for memory, and the 8-bit rows are about half as large.
-- **Decode is about level.** Seven of the eight prompts decoded faster in 8 bits. The answers differ in text and in accepted drafts, so small differences say little.
+- **Long prompts are faster in 8 bits.** Prompts of about 21,000 tokens take 5 to 6% less time, prompts of 62,000 to 65,000 tokens 9 to 10% less, and prompts of 94,000 to 105,000 tokens 12 to 13% less. Attention on long prompts waits for memory, and the 8-bit rows are about half as large.
+- **Decode is about level.** Nine of the ten prompts decoded faster in 8 bits. The answers differ in text and in accepted drafts, so small differences say little.
+- **The context window grows by 72%.** [Calibration](#calibration) finds 210,944 tokens in 8 bits, against 122,880 in 16 bits.
 
 Teacher forcing over 128 answer tokens. The limit is twice the difference between prompt chunks of 512 and 2,048 tokens. No top token with a clear lead changed in any row. One to four near ties flipped per row, with a lead of at most 0.5, and another prompt chunk size alone flips five at 4,000 tokens and one at 24,000:
 
@@ -270,6 +274,7 @@ Teacher forcing over 128 answer tokens. The limit is twice the difference betwee
 | Qwen3.5-4B-OptiQ-4bit | off | 16 | 31,744 | 957 s |
 | Qwen3.5-4B-OptiQ-4bit | off | 8 | 76,800 | 2,115 s |
 | Qwen4-35B-A3B-oQ4e-mtp | on | 16 | 122,880 | 155 s |
+| Qwen4-35B-A3B-oQ4e-mtp | on | 8 | 210,944 | 204 s |
 | Qwen4-35B-A3B-oQ4e-mtp | off | 16 | 169,984 | 188 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 16 | 59,392 | 354 s |
 | Qwen3.8-27B-OptiQ-4bit | off | 16 | 67,584 | 389 s |

@@ -1,19 +1,13 @@
 # An 8-bit KV cache for Qwen4
 
-`kv_bits = 8` works on Qwen4 ([reference](../reference/configuration.md#8-bit-kv-cache-kv_bits--8)). The kernels read the 8-bit keys and values directly (`speed/0022`, [note](../../patches/mlx-swift-lm/speed/0022-qwen4-8-bit-key-value-cache.md)). On the Mac mini (M6, 32 GB), its drift stays within the limits, and prompts of up to 65,284 tokens are read up to 10% faster than in 16 bits ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)). This plan holds the checks that show how much longer a conversation can get, compared with the calibrated 122,880 tokens in 16 bits.
+`kv_bits = 8` works on Qwen4 ([reference](../reference/configuration.md#8-bit-kv-cache-kv_bits--8)). The kernels read the 8-bit keys and values directly (`speed/0022`, [note](../../patches/mlx-swift-lm/speed/0022-qwen4-8-bit-key-value-cache.md)). The drift, the speed up to 105,265 tokens and the calibrated window are in [performance](../technical/performance.md#qwen4-with-an-8-bit-cache). One check remains.
 
-## Expected gain
+## Check on the Mac mini (M6, 32 GB)
 
-- **41.4% less KV memory per token.** The cache goes from 23,200 to 13,600 bytes per token, of which 2,720 bytes are the 16-bit indexer keys. The 16-bit window of 122,880 tokens takes 2.85 GB. The same memory holds about 209,000 tokens in 8 bits, but buffers that grow with the prompt also take their part, so calibration must show the real window.
-
-## Checks on the Mac mini (M6, 32 GB)
-
-1. **Speed near the limit.** Prefill and decode of a prompt of about 100,000 tokens at both widths, on the same build. Set `context_window` to 122,880 for this run, because the default window is 65,536 tokens.
-2. **Context window.** `oiu calibrate --dry-run` at both widths, with the MTP head on. The checkpoint needs its chat template first (`oiu models template`).
-3. **Task.** The uio acceptance task at both widths.
+Run the uio acceptance task (the Go module with two subagents) at both widths. Record whether it passes, the time and the number of compactions. Use a uio build that reserves a twelfth of the window for the next step (uio commit `22f412d` or later). An older build reserves the whole output ceiling. With a window of 32,768 tokens and a ceiling of 16,384, it compacts after about 2,000 tokens and stops at its limit of four compactions, whatever the model does.
 
 ## Decision
 
-Report the results of all checks side by side for 8 and 16 bits. The user then decides whether to recommend `kv_bits = 8` for Qwen4. After that, move the numbers to [performance](../technical/performance.md) and the drift table to the reference, and remove this plan.
+Report the task results for 8 and 16 bits next to the measured speed and window. The user then decides whether to recommend `kv_bits = 8` for Qwen4. After that, move the drift table to the reference, and remove this plan.
 
 The `simdgroup_matrix` kernel for M1 to M4 has the same 8-bit version and passes its tests on an M6, but its speed is not measured on those GPUs. That needs an older Mac with enough memory for the checkpoint.
