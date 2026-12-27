@@ -30,14 +30,15 @@ The daemon speaks HTTP/1.1 only on all listeners (Unix socket, HTTPS and plain H
         "tools": true,
         "reasoning": true,
         "mtp": false,
-        "embeddings": false
+        "embeddings": false,
+        "fill_in_middle": true
       }
     }
   ]
 }
 ```
 
-The list holds each enabled model once, under its alias or else its exact folder name. A request may also name the model by its folder name or by the folder name in lower case. `GET /v1/models/{id}` returns the single matching model object, or HTTP 404 (`model_not_found`) when unknown. Each `max_model_len` is the context window the daemon enforces for that model. uio reads it as the context window and as the output limit, as it does for vLLM and oMLX. `capabilities` is inspected from checkpoint files at startup without loading weights. For vision checkpoints whose model family defines its own image sizing contract (such as Qwen3-VL, Muse Glimmer or Gemma 4), `capabilities` also includes `image_size` (`patch_size`, `merge_size`, and pixel or patch bounds when applicable).
+The list holds each enabled model once, under its alias or else its exact folder name. A request may also name the model by its folder name or by the folder name in lower case. `GET /v1/models/{id}` returns the single matching model object, or HTTP 404 (`model_not_found`) when unknown. Each `max_model_len` is the context window the daemon enforces for that model. uio reads it as the context window and as the output limit, as it does for vLLM and oMLX. `capabilities` is inspected from checkpoint files at startup without loading weights. `fill_in_middle` says that the model accepts a [`suffix`](#completing-in-the-middle). For vision checkpoints whose model family defines its own image sizing contract (such as Qwen3-VL, Muse Glimmer or Gemma 4), `capabilities` also includes `image_size` (`patch_size`, `merge_size`, and pixel or patch bounds when applicable).
 
 ## `POST /v1/chat/completions`
 
@@ -119,7 +120,7 @@ Continues a piece of raw text, without messages, roles or a chat template. Older
 | `stream`, `stream_options.include_usage`, `stop`, `seed`, `prompt_cache_key` | Honoured | As in Chat Completions. |
 | `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty` | Honoured | As in Chat Completions, with the same defaults. Some checkpoints set a penalty in `generation_config.json`. Send `0` (or `1.0` for repetition) to turn it off. |
 | `logprobs` | Honoured | An integer from 0 to 5: the number of most likely tokens to return per position, next to the chosen token. It skips MTP speculative decoding for that request. |
-| `suffix` | Refused unless empty | Completing in the middle of a text is not supported. |
+| `suffix` | Depends on the model | The text after the cursor. The model then writes the text between `prompt` and `suffix`, see [below](#completing-in-the-middle). `prompt` may then be empty. An empty `suffix` always works. |
 | `echo`, `n`, `best_of` | Refused above the default | Only `false`, `1` and `1` are accepted. |
 
 ```json
@@ -135,6 +136,15 @@ Continues a piece of raw text, without messages, roles or a chat template. Older
 - A stream sends an object of the same type for each piece of text, then one with an empty `text` and the `finish_reason`, then the usage when the request asks for it, and then `data: [DONE]`. The `: waiting` lines are the same as in Chat Completions.
 - `logprobs` has the older shape, with one list per property: `tokens`, `token_logprobs`, `top_logprobs` (an object per token that always holds the chosen token) and `text_offset` (where the token begins in `text`, counted in Unicode code points).
 - The turn cache keeps the state at the start of the last line of the prompt. A request that changes only that line reuses everything before it.
+
+### Completing in the middle
+
+With a `suffix`, oiu puts the model's own tokens around both texts. For Qwen these are `<|fim_prefix|>`, `<|fim_suffix|>` and `<|fim_middle|>`. The answer also ends when the model writes one of these tokens, or a token that starts another file.
+
+- **Supported:** Qwen3.5 and Qwen3.8, when the tokenizer of the checkpoint has the three tokens. `fill_in_middle` in `/v1/models` is then `true`. The quality differs much per model: Qwen3.8-27B fills gaps in code well, and Qwen3.5-4B does not ([measurements](../technical/performance.md#completing-in-the-middle-of-code)).
+- **Not supported:** all other models, including Qwen4. A request with a `suffix` then gets a 400 that names the model. Requests without a `suffix` keep working.
+- **Tokens in `prompt`:** a client can write the tokens in `prompt` itself and send no `suffix`. For the supported models this gives the same prompt and the same answer.
+- The turn cache keeps the state at the start of the line with the cursor. The text after the cursor comes later in the prompt, so the model reads it again on every request.
 
 ## `POST /v1/messages`
 

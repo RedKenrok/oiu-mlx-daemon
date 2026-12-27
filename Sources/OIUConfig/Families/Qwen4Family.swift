@@ -14,6 +14,8 @@ public struct Qwen4Family: ModelFamily, Equatable, Sendable {
     public var displayName: String { "Qwen4" }
     public var reasoningDelimiters: ReasoningDelimiters? { ReasoningDelimiters(start: "<think>", end: "</think>") }
     public var preferredToolCallFormat: String { "qwen3_5" }
+    /// The tokenizer has Qwen's tokens for this, but the model repeats text from before the gap and writes on past its end.
+    public var fillInMiddle: FillInMiddleTokens? { nil }
 
     /// Returns the Qwen4 XML opening tool-call prefix for forced `tool_choice`.
     public func forcedToolCallPrefix(named toolName: String?) -> String {

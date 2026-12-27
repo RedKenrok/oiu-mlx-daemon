@@ -59,6 +59,8 @@ public struct ChatRequest: Sendable {
     public var images: [InlineImage] = []
     /// The text to continue without a chat template, from `/v1/completions`. `messages` is empty when this is set.
     public var rawPrompt: String? = nil
+    /// The text after the gap that the model fills, when `rawPrompt` is the text before it.
+    public var rawSuffix: String? = nil
 
     public static func parse(_ body: Data) throws -> ChatRequest {
         let json: OrderedJSON

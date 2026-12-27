@@ -30,10 +30,6 @@ oiu keeps one model in memory. On a Mac with 64 GB or more, two programs that us
 
 oiu does not offer its patches to mlx-swift-lm or MLX for now. mlx-swift-lm's policy asks the contributor to understand and own every line and to open each pull request by hand. Candidates, if that changes: `common/copy-conv-state-out-of-prompt-chunk` (the conv-state leak), `common/qwen-xml-literal-parameter-close` (the XML parameter close), `common/rejected-tool-call-preview-limit` as a setting, `common/token-segmentable-caches` (`TokenSegmentableKVCache`), and a small hook protocol so `ContextCopyProposer` (`common/mtp-context-copy`) could live in oiu.
 
-### Completing in the middle of a text
-
-`/v1/completions` refuses a `suffix`, the text after the cursor of an editor. Some models, such as Qwen, have special tokens for this. An editor that knows these tokens can already put them in `prompt` itself.
-
 ### A LaunchDaemon install
 
 `oiu install` writes a LaunchAgent, which runs only while the user is logged in. A LaunchDaemon in launchd's system domain also runs after a logout. A test on the Mac mini (M6, 32 GB) showed that such a daemon, running as the user, gets the GPU with nobody logged in ([performance](technical/performance.md#without-a-login-session)). The user guide recommends staying logged in with a locked screen for now. Three questions are open:

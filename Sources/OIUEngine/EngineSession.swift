@@ -317,7 +317,7 @@ extension EngineActor {
             let isRaw = request.rawPrompt != nil
             let baseHandler: any AnswerTokenLoopHandler =
                 isRaw
-                ? RawTextTokenLoopHandler(tokenizer: context.tokenizer)
+                ? RawTextTokenLoopHandler(tokenizer: context.tokenizer, endTokens: prompt.endTokens)
                 : TextToolTokenLoopHandler(
                     tokenizer: context.tokenizer,
                     stopStrings: context.configuration.effectiveStopStrings,
@@ -1044,9 +1044,12 @@ struct RawTextTokenLoopHandler: AnswerTokenLoopHandler {
     typealias Output = Generation
 
     private var detokenizer: NaiveStreamingDetokenizer
+    /// Tokens that end the answer, next to the end tokens of the model.
+    let additionalStopTokenIDs: Set<Int>
 
-    /// Creates a handler that decodes with `tokenizer`.
-    init(tokenizer: any Tokenizer) {
+    /// Creates a handler that decodes with `tokenizer` and stops at `endTokens`.
+    init(tokenizer: any Tokenizer, endTokens: Set<Int> = []) {
+        additionalStopTokenIDs = endTokens
         detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
     }
 

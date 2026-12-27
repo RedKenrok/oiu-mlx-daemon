@@ -89,6 +89,7 @@ struct CutOffToolCallHandlerTests {
         let whole = text(stopSequences: [])
         #expect(whole.text == answer)
         #expect(!whole.hasOtherEvents)
+        #expect(RawTextTokenLoopHandler(tokenizer: tokenizer, endTokens: [7]).additionalStopTokenIDs == [7])
         #expect(text(stopSequences: ["<parameter"]).text == answer.components(separatedBy: "<parameter")[0])
     }
 
