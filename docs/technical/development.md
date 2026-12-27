@@ -17,7 +17,7 @@
 | `make test-vendor` | Runs the tests of the patched mlx-swift-lm that guard oiu's patches (`scripts/test-vendor.sh --patched-mlx`), linked to the patched `vendor/mlx-swift`, the MLX that oiu ships. It fails when a selected test did not run. Without `--patched-mlx`, the script links upstream mlx-swift instead, to check that the patches still work there. |
 | `make hooks` | Turns on the Git hook in `.githooks/pre-commit`, which runs `make lint` and `make test` before each commit. A commit of only Markdown files gets `make check-docs` instead. |
 | `make publish` | Checks, builds and publishes a release (see [releases](#releases)). |
-| `make publish-tap` | Repeats only the Homebrew tap update of a published final release. |
+| `make publish-tap` | Repeats only the Homebrew tap update of a published release. |
 | `make vendor` | Checks out the submodules and applies the patches (see [dependencies](#dependencies)). |
 | `make verify-vendor` | Checks, without changing anything, that each submodule is at its pinned commit and holds exactly its commit plus its patches. |
 | `make lint` | Checks the Swift sources with `swift-format` and the rules in `.swift-format`. |
@@ -55,7 +55,7 @@ There is no CI, because the GPU and timing tests need a real Mac. `scripts/publi
 2. It runs `make check` and `make package` with the version and the full commit ID, so the archive holds the program that passed the checks.
 3. It runs `brew audit --strict` on the formula. It then installs and tests a copy of the formula that points to the local archive. The copy is called `oiu-release-check`, is not linked, and is removed again, so an installed oiu stays as it is.
 4. It writes the notes with `scripts/release-notes.sh`, and creates the tag and the GitHub release together. The release holds the archive, its manifest, `SHA256SUMS` and `oiu.rb`.
-5. For a final version, `scripts/publish-tap.sh` commits the formula to `RedKenrok/homebrew-tap`.
+5. `scripts/publish-tap.sh` commits the formula to `RedKenrok/homebrew-tap`. A final version updates `oiu` and `oiu-rc`. A prerelease updates only `oiu-rc`, which people install by choice. `oiu-rc` never moves to an older version, so a patch release leaves testers of a later candidate alone.
 
 After a failure in steps 1 to 4, fix the cause and run the same command again. If only step 5 failed, run `make publish-tap VERSION=X.Y.Z`. Never move or delete the tag of a published final release: publish a new patch version instead.
 
@@ -104,7 +104,7 @@ To run mlx-swift-lm's own tests on a patched clone directly, run `xcodebuild tes
 
 `comparisons/` compares oiu with Python mlx-lm, `transformers` and oMLX. It is not part of the daemon. [Correctness checks](correctness.md#tools) explains the scripts that compare answers, and these measure speed:
 
-- `readme-bench.sh MODEL oiu|oiu-baseline|omlx [RUNS]` measures decode, the second turn of an agent session, a cold prompt of about 21,000 tokens and the footprint. It starts a fresh server for each run and writes JSON lines to `comparisons/out/readme-bench/`. For oMLX it reads `OMLX_API_KEY` from `.env`, and it restores oMLX's settings at the end.
+- `readme-bench.sh MODEL oiu|oiu-baseline|omlx [RUNS]` measures decode, the second turn of an agent session, a cold prompt of about 21,000 tokens and the footprint. It starts a fresh server for each run and writes JSON lines to `comparisons/out/readme-bench/`. For oMLX it starts a temporary server with a random API key, sets the model settings of `OMLX_MODEL_SETTINGS` (by default INT8 prefill off), gives it an empty prompt cache, and restores oMLX's settings at the end. `SERVER_LOG_FILE` keeps oMLX's log lines about memory and expert offload. To repeat the table in the README after a release, run the three programs on each model, one after another, on a Mac that runs nothing else. `oiu-baseline` needs `make PATCH_SET=required build` first, and `make vendor` afterwards puts the full patch set back.
 - `source-prompt.sh OFFSET CHARACTERS MAX_TOKENS` writes a chat request with a slice of MLX's C++ source text. About 3,400 characters give 1,000 Qwen4 tokens. The same offset gives the same text, until MLX is updated.
 - `stream-time.sh BODY TARGET` sends one streamed request to oiu (`unix:SOCKET`) or to an oMLX URL. It prints the token counts, the prefill time and the decode speed, from curl's own timestamps, so both servers are measured in the same way.
 - `engine/` is the Swift program `oiu-compare`, a package of its own. Its commands `render`, `sequence` and `logits` write what mlx-swift-lm renders and predicts. Its command `products` times every dense product of some layers (`--layers 0,3 --rows 512,2048`) and reads only their tensors. It uses the patched submodules, so run `make vendor` first and build it with `xcodebuild`:
@@ -113,6 +113,8 @@ To run mlx-swift-lm's own tests on a patched clone directly, run `xcodebuild tes
 cd comparisons/engine
 xcodebuild build -scheme oiu-compare -configuration Release -destination platform=macOS -derivedDataPath .build/xcode -skipPackagePluginValidation -skipMacroValidation 'GCC_PREPROCESSOR_DEFINITIONS=$(inherited) NDEBUG=1'
 ```
+
+`sequence` and `logits` load the tokenizer with swift-transformers, which needs a `tokenizer.json` and a known `tokenizer_class`. The Qwen4 checkpoint has neither. Give them a folder with a copy of the checkpoint (`cp -c` makes an APFS clone, which takes no space), the `tokenizer.json` that oiu writes to `tokenizers/` in its cache directory, and `"tokenizer_class": "PreTrainedTokenizer"` in `tokenizer_config.json`.
 
 For a quick measurement of a running daemon, use `oiu bench`.
 

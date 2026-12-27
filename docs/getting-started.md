@@ -20,6 +20,17 @@ brew install RedKenrok/tap/oiu
 
 Homebrew only loads formulae from a third-party tap (an extra repository of install recipes) after you trust them. `brew trust --formula` trusts only `oiu`, not the whole tap.
 
+Homebrew can also install release candidates (test versions that come before a release). They have their own formula, `oiu-rc`, so `oiu` never installs one. Both formulae install the same program, so remove `oiu` first:
+
+```sh
+brew uninstall oiu
+brew tap RedKenrok/tap
+brew trust --formula RedKenrok/tap/oiu-rc
+brew install RedKenrok/tap/oiu-rc
+```
+
+`brew upgrade oiu-rc` installs the next candidate, or the final release when that is newer. If you use the LaunchAgent from `oiu install`, run `oiu install` again after you change formula. To go back, run `brew uninstall oiu-rc` and install `oiu` again.
+
 If you download a release archive from GitHub by hand instead of using Homebrew, verify it with `shasum -a 256 -c --ignore-missing SHA256SUMS`, extract the archive into one folder so `oiu` stays next to its `*.bundle` folders, and run it from there. Release binaries are not signed with an Apple Developer ID. If macOS says it cannot check `oiu` for malicious software after a browser download, remove the quarantine mark and run it again:
 
 ```sh
@@ -243,7 +254,7 @@ macOS lets the GPU use only a part of the Mac's memory, about 27 GB on a 32 GB M
 
 1. **Measure what fits.** Run `oiu calibrate` while no daemon runs. It saves a context window that fits this Mac, so the daemon refuses a prompt that is too long at once. It takes a few minutes, and longer for a large model.
 2. **Keep fewer conversations in memory.** Lower `cache_memory_mb`. Older conversations then move to the SSD, and continue from there. For most models that costs little time.
-3. **Store the conversation in 8 bits.** Set `kv_bits = 8` for the model. A longer prompt then fits, but reading and answering it is slower. Not every model gains from it ([8-bit KV cache](reference/configuration.md#8-bit-kv-cache-kv_bits--8)).
+3. **Store the conversation in 8 bits.** Set `kv_bits = 8` for the model. A longer prompt then fits. This is recommended for Qwen4, which also reads long prompts faster with it. On Qwen3.5 and Qwen3.8, reading and answering is slower. Not every model gains from it ([8-bit KV cache](reference/configuration.md#8-bit-kv-cache-kv_bits--8)).
 4. **Give the GPU more memory.** Choose a limit that leaves at least 4 GB for macOS, in MB. For example, `sudo sysctl iogpu.wired_limit_mb=28672` allows 28 GB on a 32 GB Mac. Close other large programs while the model runs. The limit is lost at a restart, and `0` brings the default back.
 5. **Use a smaller model**, or the same model with fewer bits per weight.
 
