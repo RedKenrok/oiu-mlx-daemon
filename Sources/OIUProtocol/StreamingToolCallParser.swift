@@ -28,7 +28,7 @@ public struct StreamingToolCallParser: Sendable {
         case jsonBuffered(buffer: String)
     }
 
-    private static let openTag = "<tool_call>"
+    static let openTag = "<tool_call>"
     private static let closeTag = "</tool_call>"
     private static let closeParamTag = "</parameter>"
     private static let closeFunctionTag = "</function>"
@@ -48,6 +48,12 @@ public struct StreamingToolCallParser: Sendable {
     ) {
         self.parameterKinds = Self.extractParameterKinds(from: tools)
         self.idGenerator = idGenerator
+    }
+
+    /// Whether the text so far ends inside a tool call, after its opening tag.
+    var isInsideCall: Bool {
+        if case .normal = state { return false }
+        return true
     }
 
     /// Feeds one text chunk and returns every complete content or tool-call event ready to emit immediately.
