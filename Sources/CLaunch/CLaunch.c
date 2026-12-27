@@ -33,6 +33,10 @@
 #define OIU_MLX_PATCHES unknown
 #endif
 
+#ifndef OIU_MODEL_CODE
+#define OIU_MODEL_CODE unknown
+#endif
+
 int oiu_activate_socket(const char *name, int **descriptors, size_t *count) {
     return launch_activate_socket(name, descriptors, count);
 }
@@ -63,4 +67,8 @@ const char *oiu_build_mlx_commit(void) {
 
 const char *oiu_build_mlx_patches(void) {
     return OIU_STRINGIFY(OIU_MLX_PATCHES);
+}
+
+const char *oiu_build_model_code(void) {
+    return OIU_STRINGIFY(OIU_MODEL_CODE);
 }

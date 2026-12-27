@@ -34,4 +34,7 @@ const char *_Nonnull oiu_build_mlx_commit(void);
 /// Returns the checksum of the patches applied to nested MLX embedded at compile time.
 const char *_Nonnull oiu_build_mlx_patches(void);
 
+/// Returns the checksums of the vendor code per model family, from scripts/model-code-keys.sh, embedded at compile time.
+const char *_Nonnull oiu_build_model_code(void);
+
 #endif

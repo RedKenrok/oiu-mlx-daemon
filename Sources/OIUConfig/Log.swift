@@ -19,6 +19,18 @@ public enum BuildInfo {
     /// SHA-1 checksum of the patch series applied to nested MLX.
     public static var mlxPatches: String { String(cString: oiu_build_mlx_patches()) }
 
+    /// Checksums of the vendor code that each model family can use, by `ModelFamily.identifier`, and `all` for the whole code. `scripts/model-code-keys.sh` makes them. Empty in a build without metadata.
+    static let modelCode = parseModelCode(String(cString: oiu_build_model_code()))
+
+    /// Splits `all.CHECKSUM.qwen4.CHECKSUM` into the checksum per name.
+    static func parseModelCode(_ text: String) -> [String: String] {
+        let parts = text.split(separator: ".").map(String.init)
+        guard parts.count.isMultiple(of: 2) else { return [:] }
+        return Dictionary(
+            stride(from: 0, to: parts.count, by: 2).map { (parts[$0], parts[$0 + 1]) },
+            uniquingKeysWith: { first, _ in first })
+    }
+
     /// Short 12-character prefix of a commit or checksum for compact log lines.
     public static func short(_ value: String) -> String {
         value.count > 12 ? String(value.prefix(12)) : value

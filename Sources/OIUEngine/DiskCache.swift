@@ -244,18 +244,17 @@ public final class DiskCache {
     /// Weight files (`.safetensors`) are hashed by name, size, safetensors header, and three 64 KB
     /// content samples. Config, tokenizer, template, and vision processor files are hashed in full.
     /// Active drafter directories, auxiliary MTP files, external chat templates, KV cache bit width,
-    /// and the checksums of both vendor patch series are included so any patch change starts a clean
-    /// SSD cache.
+    /// and the checksum of the vendor code that the model's family can use are included, so a change
+    /// in that code starts a clean SSD cache.
     static func fingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
         chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Int8PrefillPath? = nil,
-        lmPatches: String = BuildInfo.mlxSwiftLMPatches,
-        mlxPatches: String = BuildInfo.mlxPatches
+        modelCode: [String: String]? = nil
     ) throws -> String {
         try CacheDirectorySupport.checkpointFingerprint(
             modelDirectory: modelDirectory, drafterDirectory: drafterDirectory,
             drafterAuxiliaryFile: drafterAuxiliaryFile, chatTemplateFile: chatTemplateFile,
-            kvBits: kvBits, int8Prefill: int8Prefill, lmPatches: lmPatches, mlxPatches: mlxPatches)
+            kvBits: kvBits, int8Prefill: int8Prefill, modelCode: modelCode)
     }
 
     /// Whether the SSD cache can store these layers. It stores a layer either in token ranges or as

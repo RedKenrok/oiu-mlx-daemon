@@ -306,12 +306,12 @@ struct FeatureSettingsTests {
         #expect(catalog.model(named: "ExternalDrafter") == nil)
 
         // DiskCache fingerprint changes when an auxiliary file, drafter directory, kvBits, INT8 prefill, or
-        // patch hash changes.
+        // vendor code checksum changes.
         let basePrint = try DiskCache.fingerprint(modelDirectory: small)
         let auxPrint = try DiskCache.fingerprint(modelDirectory: small, drafterAuxiliaryFile: "optiq/mtp.safetensors")
         let externalPrint = try DiskCache.fingerprint(modelDirectory: small, drafterDirectory: externalDrafter)
         let kv8Print = try DiskCache.fingerprint(modelDirectory: small, kvBits: 8)
-        let otherPatchPrint = try DiskCache.fingerprint(modelDirectory: small, lmPatches: "different-lm-hash")
+        let otherCodePrint = try DiskCache.fingerprint(modelDirectory: small, modelCode: ["all": "other"])
         let int8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: .experts)
         let denseInt8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: .dense)
         #expect(int8Print != denseInt8Print)
@@ -320,9 +320,39 @@ struct FeatureSettingsTests {
         #expect(basePrint != externalPrint)
         #expect(auxPrint != externalPrint)
         #expect(basePrint != kv8Print)
-        #expect(basePrint != otherPatchPrint)
+        #expect(basePrint != otherCodePrint)
         #expect(basePrint != int8Print)
         #expect(kv8Print != int8Print)
+    }
+
+    /// A change in the vendor code of one model family starts a new SSD cache for that family and for families
+    /// without a checksum of their own, and keeps the caches of the others. A separate draft head counts too.
+    @Test func theFingerprintFollowsTheCodeOfItsModelFamily() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var folders: [String: URL] = [:]
+        for type in ["qwen4_moe", "qwen3_5", "muse_glimmer", "llama"] {
+            let folder = root.appendingPathComponent(type)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+            try Data(#"{"model_type": "\#(type)"}"#.utf8).write(to: folder.appendingPathComponent("config.json"))
+            folders[type] = folder
+        }
+        let before = BuildInfo.parseModelCode("all.0a.qwen4.1a.qwen35.2a.muse_glimmer.3a")
+        #expect(before == ["all": "0a", "qwen4": "1a", "qwen35": "2a", "muse_glimmer": "3a"])
+        let after = before.merging(["all": "0b", "qwen35": "2b"]) { _, new in new }
+
+        let changed = try folders.filter {
+            try DiskCache.fingerprint(modelDirectory: $0.value, modelCode: before)
+                != DiskCache.fingerprint(modelDirectory: $0.value, modelCode: after)
+        }
+        #expect(Set(changed.keys) == ["qwen3_5", "llama"])
+
+        let qwen4 = try #require(folders["qwen4_moe"])
+        let drafter = try #require(folders["qwen3_5"])
+        #expect(
+            try DiskCache.fingerprint(modelDirectory: qwen4, drafterDirectory: drafter, modelCode: before)
+                != DiskCache.fingerprint(modelDirectory: qwen4, drafterDirectory: drafter, modelCode: after))
+        #expect(BuildInfo.parseModelCode("unknown").isEmpty)
     }
 
     /// Checks `kv_bits`, `int8_prefill` and `prompt_kernels` defaults, layering, validation, and `oiu settings`

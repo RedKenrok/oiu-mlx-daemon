@@ -1,0 +1,48 @@
+# Which model families use a source file of vendor/mlx-swift-lm. scripts/model-code-keys.sh reads this list to give every family its own SSD cache key, so a change in a file empties only the caches of the families that use it.
+#
+# A file that is not listed counts for every family. So a new file is safe without a line here. `scripts/model-code-keys.sh --check` fails when a file uses the code of a file that is listed for fewer families.
+
+# The families with a key of their own, by their `ModelFamily.identifier`. Any other family uses the key over all files.
+families qwen4 qwen35 muse_glimmer gemma gemma4
+
+# These files only name each model to load it.
+registry Libraries/MLXLLM/LLMModelFactory.swift
+registry Libraries/MLXVLM/MultimodalEmbeddingFactory.swift
+registry Libraries/MLXVLM/VLMModelFactory.swift
+registry Libraries/MLXVLM/VLMProcessorLoadingRegistry.swift
+
+file Libraries/MLXLLM/Models/Qwen4Exp.swift qwen4
+file Libraries/MLXLLM/Models/Qwen4ExpMTP.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4Exp.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttention.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4ExpPromptExperts.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4ExpPromptHyperConnections.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4ExpPromptInt8.swift qwen4
+file Libraries/MLXLMCommon/Models/Qwen4ExpPromptKernels.swift qwen4
+file Libraries/MLXVLM/Models/Qwen4MoE.swift qwen4
+file Libraries/MLXVLM/Models/Qwen4MoEMTP.swift qwen4
+
+file Libraries/MLXLMCommon/GatedDeltaNetPromptKernels.swift qwen4 qwen35
+file Libraries/MLXLMCommon/GatedDeltaNetStep.swift qwen4 qwen35
+file Libraries/MLXLMCommon/Models/Qwen4ExpKernels.swift qwen4 qwen35
+file Libraries/MLXLMCommon/Models/Qwen4ExpKeyValueCache.swift qwen4 qwen35
+file Libraries/MLXVLM/Models/Qwen3VL.swift qwen4 qwen35
+
+file Libraries/MLXLLM/Models/PrismHadamardQwen35.swift qwen35
+file Libraries/MLXLLM/Models/Qwen35.swift qwen35
+file Libraries/MLXLLM/Models/Qwen35MTP.swift qwen35
+file Libraries/MLXLLM/Models/Qwen35MoE.swift qwen35
+file Libraries/MLXLLM/Models/Qwen3Next.swift qwen35
+file Libraries/MLXLLM/Qwen35TextMTPRegistration.swift qwen35
+file Libraries/MLXLMCommon/Models/Qwen35MTPShared.swift qwen35
+file Libraries/MLXVLM/Models/PrismHadamardQwen35.swift qwen35
+file Libraries/MLXVLM/Models/Qwen35.swift qwen35
+file Libraries/MLXVLM/Models/Qwen35MTP.swift qwen35
+file Libraries/MLXVLM/Models/Qwen35MoE.swift qwen35
+file Libraries/MLXVLM/Models/Qwen3VLMoE.swift qwen35
+file Libraries/MLXVLM/Qwen35VLMMTPRegistration.swift qwen35
+file Libraries/MLXVLM/Qwen3VLEmbedding.swift qwen35
+
+file Libraries/MLXVLM/Models/MuseGlimmer.swift muse_glimmer
