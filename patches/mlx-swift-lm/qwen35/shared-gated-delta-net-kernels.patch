@@ -220,14 +220,25 @@ index 240d46b..94e5a0e 100644
              if let mask {
                  mixedQKV = MLX.where(mask[.ellipsis, .newAxis], mixedQKV, 0)
              }
-diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
-index 742b6ff..c08100c 100644
---- a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
-+++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
-@@ -24,6 +24,70 @@ import Testing
-         #expect(mismatches == 0)
-     }
- 
+diff --git a/Tests/MLXLMTests/Qwen35GatedDeltaNetKernelTests.swift b/Tests/MLXLMTests/Qwen35GatedDeltaNetKernelTests.swift
+new file mode 100644
+index 0000000..e703359
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen35GatedDeltaNetKernelTests.swift
+@@ -0,0 +1,165 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// Tests for the Gated DeltaNet kernels that Qwen3.5 shares with Qwen4.
++extension Qwen35SpeedPatchTests {
 +    @Test func gatedDeltaNetPromptKernelsMatchUnfusedQwen35() throws {
 +        guard Device.defaultDevice().deviceType == .gpu else { return }
 +        let json = """
@@ -292,13 +303,6 @@ index 742b6ff..c08100c 100644
 +                .item(Bool.self))
 +    }
 +
-     @Test func fusedMLPAndAttentionProjectionsAreBitIdenticalAndInvalidate() throws {
-         MLXRandom.seed(223)
-         let input = (MLXRandom.normal([1, 5, 64]) * 0.3).asType(.bfloat16)
-@@ -182,6 +246,94 @@ import Testing
-         #expect(eagerCache[1]!.offset == compiledCache[1]!.offset)
-     }
- 
 +    /// Fused SiLU decode and wide-verify Gated DeltaNet kernel matches the unfused MLX path (with float32 `aLog`, bfloat16 `dtBias` and `normWeight`) for both 1-token decode and 8-token verify with stacked checkpoints.
 +    @Test func fusedSiLUGatedDeltaNetDecodeAndVerifyMatchesUnfused() throws {
 +        guard Device.defaultDevice().deviceType == .gpu else { return }
@@ -386,7 +390,4 @@ index 742b6ff..c08100c 100644
 +            }
 +        }
 +    }
-+
-     /// Quantized KV caches (`kv_bits = 8`) run through compiled `decodeStep` and `verifyStep` on both `MLXVLM.Qwen35` and `MLXLLM.Qwen35` and match eager execution.
-     @Test func quantizedKVCacheCompiledDecodeAndVerifyMatchesEager() throws {
-         let json = """
++}

@@ -26,7 +26,9 @@ The file `series` in each source tree folder lists its patches in the order in w
 - `required`: features and bug fixes that oiu needs to compile, fit in memory and answer correctly. They come first.
 - `speed`: optional patches that make a model faster. `make PATCH_SET=required test` leaves them out, and shows that oiu works without them.
 
-A patch may depend on every patch above it in `series`. `scripts/apply-vendor-patches.sh` stops when a patch file is missing from `series`, when a listed file does not exist, or when a patch has no markdown file. When the series changes, `make` resets the tree and applies every patch again. [Development](../docs/technical/development.md#dependencies) explains how to add, update and rebase patches.
+A patch may depend on every patch above it in `series`. To keep that rare, a patch puts new code and new tests in files of their own, and changes an upstream file only where it calls them. A test for an upstream test class goes into an extension of that class in a new file. `scripts/patch-dependencies.sh vendor/mlx-swift-lm patches/mlx-swift-lm` leaves out each patch in turn, and prints which later patches then no longer apply.
+
+`scripts/apply-vendor-patches.sh` stops when a patch file is missing from `series`, when a listed file does not exist, or when a patch has no markdown file. When the series changes, `make` resets the tree and applies every patch again. [Development](../docs/technical/development.md#dependencies) explains how to add, update and rebase patches.
 
 ## mlx-swift-lm, required
 
@@ -40,6 +42,7 @@ A patch may depend on every patch above it in `series`. `scripts/apply-vendor-pa
 | [common/copy-conv-state-out-of-prompt-chunk](mlx-swift-lm/common/copy-conv-state-out-of-prompt-chunk.md) | [MIT](LICENSE-MIT) | Copies linear-attention conv state out of prompt chunks via `copyRows` so cached states do not pin large prompt buffers. |
 | [common/tiled-quantized-prefill-attention](mlx-swift-lm/common/tiled-quantized-prefill-attention.md) | [MIT](LICENSE-MIT) | Tiles long prefill queries into 64-row blocks inside `quantizedScaledDotProductAttention` so `kv_bits = 8` prefill on `head_dim = 256` models does not materialize multi-gigabyte score matrices. |
 | [qwen4/ngram-shards-file-backed](mlx-swift-lm/qwen4/ngram-shards-file-backed.md) | [MIT](LICENSE-MIT) | Keeps Qwen4's 12.8 GB n-gram table as 128 file-backed row shards with flat shard-indexed CPU grouping. |
+| [qwen4/test-helpers](mlx-swift-lm/qwen4/test-helpers.md) | [MIT](LICENSE-MIT) | Opens the helpers of `Qwen4MoETests`, so that each Qwen4 patch keeps its tests in a file of its own. |
 | [qwen4/mtp-resume](mlx-swift-lm/qwen4/mtp-resume.md) | [MIT](LICENSE-MIT) | Conforms Qwen4 LLM and VLM MTP drafters to `ResumableMTPDrafterModel` for cross-turn drafting. |
 | [qwen4/ngram-hash-check-on-cpu](mlx-swift-lm/qwen4/ngram-hash-check-on-cpu.md) | [MIT](LICENSE-MIT) | Evaluates Qwen4 n-gram hash constants on CPU inside `withError` so GPU memory errors during load report the MLX error instead of a false constant mismatch. |
 | [qwen4/multimodal-mtp-prefill](mlx-swift-lm/qwen4/multimodal-mtp-prefill.md) | [MIT](LICENSE-MIT) | Threads `embeddings` and `positions` through `Qwen4ExpModelInner.prefillStreams` so `MLXVLM.Qwen4MoE.prepare` emits full-prompt MTP streams on image and video turns. |

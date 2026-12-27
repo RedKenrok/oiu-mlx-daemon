@@ -584,14 +584,25 @@ index e20b25f..240d46b 100644
              }
          }
      }
-diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
-index 145a9a3..742b6ff 100644
---- a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
-+++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
-@@ -24,6 +24,106 @@ import Testing
-         #expect(mismatches == 0)
-     }
- 
+diff --git a/Tests/MLXLMTests/Qwen35FusedProjectionTests.swift b/Tests/MLXLMTests/Qwen35FusedProjectionTests.swift
+new file mode 100644
+index 0000000..1855b44
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen35FusedProjectionTests.swift
+@@ -0,0 +1,113 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// Tests for the fused MLP and attention projections of Qwen3.5.
++extension Qwen35SpeedPatchTests {
 +    @Test func fusedMLPAndAttentionProjectionsAreBitIdenticalAndInvalidate() throws {
 +        MLXRandom.seed(223)
 +        let input = (MLXRandom.normal([1, 5, 64]) * 0.3).asType(.bfloat16)
@@ -691,7 +702,4 @@ index 145a9a3..742b6ff 100644
 +        assertBitIdentical(vlmAttnFused.2, vlmAttnRef.2)
 +        assertBitIdentical(vlmAttnFused.3, vlmAttnRef.3)
 +    }
-+
-     @Test func vlmCompiledVerifyMatchesEagerBitwise() throws {
-         let json = """
-             {
++}

@@ -147,7 +147,7 @@ index b175051..e092555 100644
  ///
  /// The library's drafters conform, and each module lists them through
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 7b7cebc..115a56d 100644
+index 60fdf53..f2eab4a 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -2094,8 +2094,9 @@ private final class Qwen4ExpNGramEmbedding: Module {
@@ -286,14 +286,25 @@ index 5ae30c4..88984fc 100644
  extension Qwen4MoEMTPDraftModel: ModelConversionMetadataProvider {
      public var modelConversionMetadata: [String: String] { qwen4ExpMTPConversionMetadata }
  }
-diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
-index dd178e5..0447bac 100644
---- a/Tests/MLXLMTests/Qwen4MoETests.swift
-+++ b/Tests/MLXLMTests/Qwen4MoETests.swift
-@@ -524,6 +524,57 @@ final class Qwen4MoETests: XCTestCase {
-             "bfloat16")
-     }
- 
+diff --git a/Tests/MLXLMTests/Qwen4DecodeHotPathTests.swift b/Tests/MLXLMTests/Qwen4DecodeHotPathTests.swift
+new file mode 100644
+index 0000000..95a5377
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4DecodeHotPathTests.swift
+@@ -0,0 +1,114 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// Tests for the prepared Qwen4 MTP head and the direct n-gram row lookup.
++extension Qwen4MoETests {
 +    /// The prepared MTP head, with its fused projections and float32 router, drafts the tokens
 +    /// and fills the caches of the plain head bit for bit: over the prompt, a chained draft
 +    /// round, and a commit of one accepted draft.
@@ -345,13 +356,6 @@ index dd178e5..0447bac 100644
 +        assertBitIdentical(run(prepared), run(plain), "drafter")
 +    }
 +
-     /// Verify steps of every width on one cache leave no trace in the model: a verify step of
-     /// two tokens on another cache gives the same logits before and after them, bit for bit.
-     func testWideVerifyStepsLeaveTheModelUnchanged() throws {
-@@ -1103,6 +1154,56 @@ final class Qwen4MoETests: XCTestCase {
-             "file-backed")
-     }
- 
 +    /// File-backed n-gram shards read directly on the CPU in decode and verify steps give the
 +    /// logits of the MLX lookup on resident shards bit for bit, with 4-bit and 8-bit tables.
 +    func testDirectShardLookupMatchesTheMLXLookup() throws {
@@ -401,7 +405,4 @@ index dd178e5..0447bac 100644
 +            assertBitIdentical(try steps(backed), try steps(resident), "\(bits)-bit shards")
 +        }
 +    }
-+
-     /// The n-gram embedding kernel against the int64 hash and the table lookups it replaces,
-     /// bit for bit, with EOS tokens that cut the n-grams.
-     func testNGramEmbeddingKernelMatchesTheOperations() throws {
++}

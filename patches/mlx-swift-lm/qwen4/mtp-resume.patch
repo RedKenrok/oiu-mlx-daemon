@@ -40,10 +40,10 @@ index ab6b7b2..92c25e5 100644
  
      public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 3f99360..8c44730 100644
+index 01421ae..5c0ebae 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -2919,6 +2919,65 @@ package final class Qwen4ExpMTPPredictor: Module {
+@@ -2952,6 +2952,65 @@ package final class Qwen4ExpMTPPredictor: Module {
          state.proposalAppended = 0
      }
  
@@ -150,14 +150,25 @@ index c486b6f..58e35b4 100644
      public var excludedCheckpointNamespaces: [String] { qwen4ExpMTPExcludedNamespaces }
  
      public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
-diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
-index b4a01eb..529d075 100644
---- a/Tests/MLXLMTests/Qwen4MoETests.swift
-+++ b/Tests/MLXLMTests/Qwen4MoETests.swift
-@@ -1276,6 +1276,83 @@ final class Qwen4MoETests: XCTestCase {
-         }
-     }
- 
+diff --git a/Tests/MLXLMTests/Qwen4MTPResumeTests.swift b/Tests/MLXLMTests/Qwen4MTPResumeTests.swift
+new file mode 100644
+index 0000000..d3a280b
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4MTPResumeTests.swift
+@@ -0,0 +1,90 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import XCTest
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// Tests for the continuation of the Qwen4 MTP drafters on a warm cache.
++extension Qwen4MoETests {
 +    /// MTP decoding continues a warm cache with the head's state from the generation before:
 +    /// it writes the greedy tokens, keeps drafting, and ends with the head caches a cold run
 +    /// over the whole sequence ends with.
@@ -234,7 +245,4 @@ index b4a01eb..529d075 100644
 +            }
 +        }
 +    }
-+
-     /// MTP decoding keeps the caller's prefill chunks and writes the greedy tokens.
-     func testMTPDecodingKeepsThePrefillChunks() throws {
-         final class ProgressLog: @unchecked Sendable {
++}
