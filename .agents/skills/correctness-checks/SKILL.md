@@ -11,9 +11,9 @@ Read `docs/technical/correctness.md` for full details before running checks.
    ```sh
    make test-engine
    ```
-   When you also have a downloaded checkpoint, run the teacher-forcing test against it too:
+   When you also have a downloaded checkpoint, run the teacher-forcing test against it too. List `~/Code/_models` first, and use a folder that exists:
    ```sh
-   TEST_RUNNER_OIU_TEST_MODEL=~/Models/Qwen3.5-0.8B-OptiQ-4bit make test
+   TEST_RUNNER_OIU_TEST_MODEL=~/Code/_models/MODEL make test
    ```
    After `make build`, run `make smoke` (which also sends a live chat completion against `.build/tiny-checkpoints/tiny-qwen35` or `OIU_SMOKE_MODEL`).
 2. For Qwen4 tool-call parsing changes, regenerate `expected.json` with `comparisons/qwen4_tool_calls.py` and run `make test` (`Qwen4ToolCallTests`).

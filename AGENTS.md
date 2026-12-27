@@ -9,6 +9,9 @@ These documentation files describe the application and its current state:
 Update user guides for visible behaviour, reference pages for public contracts, and technical pages for internals. Plans for unfinished work live outside this repository, because they would differ per branch. Do not add plan files, and do not refer to plans in code or documentation. When a part of a plan is finished, move what it teaches into these docs.
 
 Rules:
+- Work on a branch from `origin/main` after `git fetch`, and open a pull request. Do not push to `main` unless explicitly asked. The maintainer merges. Sign off every commit with `git commit -s`. Use the `stacked-prs` skill when a pull request builds on another one, or has a conflict.
+- Run only one program that loads a model at a time: oiu, oMLX, mlx-lm or a test with a real checkpoint. Two of them can fill the memory and crash the Mac. Stop a program by its process ID, and wait until that process has exited. Use the `benchmark` skill for measurements.
+- Other work can share the Mac. Ask before a heavy model run when another agent or a heavy job may be active. When the user says that the Mac is free, start at once, and do not add waiting logic or time limits to the script.
 - Only use Python in `comparisons/`, where it is the reference side of comparisons with mlx-lm and `transformers`. For everything else, use the built-in tools you have access to.
 - Never create or push a tag, or publish a release, unless explicitly asked.
 - Build and test with `make`, never with `swift build` alone: it does not compile MLX's Metal shaders, and the program then fails at run time. Use `make smoke` after `make build` to verify the Release binary.
