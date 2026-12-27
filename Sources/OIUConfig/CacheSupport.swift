@@ -91,7 +91,7 @@ public enum CacheDirectorySupport {
     /// Computes the semantic checkpoint fingerprint used for SSD cache isolation and calibration freshness.
     public static func checkpointFingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
-        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Int8PrefillPath? = nil,
+        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = [],
         modelCode: [String: String]? = nil
     ) throws -> String {
         var hasher = SHA256()
@@ -103,7 +103,8 @@ public enum CacheDirectorySupport {
         let code = ([modelDirectory] + (drafterDirectory.map { [$0] } ?? []))
             .map { codeKey(for: ModelFamilyRegistry.detect(in: $0).identifier, in: modelCode) }
             .joined(separator: "+")
-        let int8 = int8Prefill.map { " int8=\($0.rawValue)" } ?? ""
+        let int8 =
+            int8Prefill.isEmpty ? "" : " int8=\(int8Prefill.map(\.rawValue).sorted().joined(separator: "+"))"
         hasher.update(
             data: Data(
                 "oiu prompt cache \(ssdCacheFormat) code=\(code) kv=\(kvBits ?? 16)\(int8)\n".utf8)

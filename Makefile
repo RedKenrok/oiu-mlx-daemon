@@ -93,7 +93,8 @@ fuzz:
 test-scripts: vendor
 	sh scripts/test-apply-vendor-patches.sh
 	sh scripts/test-model-code-keys.sh
-	sh scripts/model-code-keys.sh --check $(MODEL_CODE)
+	# The list names files that only the speed patches add, so a tree without them cannot be checked.
+	$(if $(filter required,$(PATCH_SET)),,sh scripts/model-code-keys.sh --check $(MODEL_CODE))
 
 # Runs the tests of the patched mlx-swift-lm submodule that guard oiu's patches, and fails when a
 # selected test did not run. The tests link the patched vendor/mlx-swift, the MLX that oiu ships.

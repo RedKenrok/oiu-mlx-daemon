@@ -248,7 +248,7 @@ public final class DiskCache {
     /// in that code starts a clean SSD cache.
     static func fingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
-        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Int8PrefillPath? = nil,
+        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = [],
         modelCode: [String: String]? = nil
     ) throws -> String {
         try CacheDirectorySupport.checkpointFingerprint(

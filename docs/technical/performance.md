@@ -9,7 +9,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Qwen4 decode | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 55 to 130 tok/s, level with or faster than oMLX | [Qwen4](#qwen4-on-the-mac-mini-m6-32-gb) |
 | Qwen4 long prompts (21,000 to 32,000 tokens) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1,547 to 1,584 tok/s, 2 to 5% behind oMLX without INT8 prefill | [Prompt attention](#tensor-unit-attention-based-on-omlx) |
 | Qwen3.8 INT8 prefill (opt-in) | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | Prompts 26 to 32% faster | [INT8 dense products](#int8-prefill-with-mlxs-dense-products) |
-| Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Prompts 3 to 6% faster | [INT8 prefill](#int8-prefill-ported-from-omlx) |
+| Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Long prompts 10 to 13% faster | [INT8 prefill](#int8-prefill-on-qwen4) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
@@ -99,20 +99,37 @@ What each part saves on prompts of 21,000 to 33,000 tokens:
 - **The first prompt after a load is as fast as the next ones.** Wide MTP steps compile only after the engine has been idle for 1 s. Four prompts of about 1,400 tokens took 0.82 to 0.88 s each.
 - **More prefetch threads do not help.** 1 to 32 threads for the n-gram rows give the same times, even with a cold file cache.
 
-### INT8 prefill ported from oMLX
+### INT8 prefill on Qwen4
 
-`int8_prefill` (`qwen4/int8-prefill-experts`) rounds the activations of the routed experts to 8-bit integers (21 December 2026):
+On Qwen4, `int8_prefill` runs the routed experts (`qwen4/int8-prefill-experts`, based on oMLX) and the [large dense products](#int8-prefill-with-mlxs-dense-products) with 8-bit activations. One build with the setting off and on, on the Mac mini (M6, 32 GB) (27 December 2026). Each row is one prompt:
 
-| Build | 1,241 tokens | 21,004 tokens | 31,580 tokens |
+| Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
 |---|---|---|---|
-| 16-bit prefill | 1.39 to 1.45 s | 13.27 to 13.35 s | 20.38 to 20.43 s |
-| 8-bit experts | 1.31 to 1.33 s | 12.63 to 12.91 s | 19.33 to 19.44 s |
+| 3,791 | 2.26 s | 2.03 s | -10% |
+| 4,189 | 2.91 s | 2.25 s | -23% |
+| 4,282 | 2.70 s | 2.49 s | -8% |
+| 22,068 | 13.81 s | 12.37 s | -10% |
+| 22,517 | 14.54 s | 13.12 s | -10% |
+| 24,336 | 15.44 s | 13.60 s | -12% |
+| 34,048 | 22.60 s | 19.73 s | -13% |
+| 36,800 | 24.50 s | 21.63 s | -12% |
+| 39,161 | 25.94 s | 23.10 s | -11% |
 
-The gain is 3 to 6%, against 10 to 15% in oMLX. So the setting is off by default. A likely reason is that oiu's 16-bit expert kernels already use the tensor units. Teacher forcing over 4,000 prompt tokens changed no top token, and the largest difference was 0.76 against a limit of 1.14.
+The row of 4,189 tokens is an outlier: its 16-bit time comes from the first run of the series, and the other short prompts gain 8 to 10%. The experts alone save 5 to 8% of the same prompts above 20,000 tokens. In oMLX, INT8 prefill saves 10 to 15%.
+
+Teacher forcing over 4,000 prompt and 128 answer tokens, against 16-bit prefill. The limits come from the difference between chunks of 512 and 2,048 tokens:
+
+| Measure | Difference | Limit |
+|---|---|---|
+| Mean of the answer tokens | 0.026 | 0.064 |
+| Largest of the answer tokens | 0.39 | 1.12 |
+| Largest of any top token | 2.44 | 2.50 |
+
+No top token with a clear lead changed, so Qwen4 passes the full check in [correctness](correctness.md). The last measure is only just below its limit.
 
 ### INT8 prefill with MLX's dense products
 
-MLX has its own INT8 path for dense products, which oiu adds to the pinned MLX with a [patch](../../patches/mlx/int8-dense-products.md). `int8_prefill` turns it on for Qwen3.5 and Qwen3.8. One build with the setting off and on, on the Mac mini (M6, 32 GB) (27 December 2026). Each row is one prompt:
+MLX has its own INT8 path for dense products, which oiu adds to the pinned MLX with a [patch](../../patches/mlx/int8-dense-products.md). `int8_prefill` turns it on for Qwen3.5, Qwen3.8 and [Qwen4](#int8-prefill-on-qwen4). One build with the setting off and on, on the Mac mini (M6, 32 GB) (27 December 2026). Each row is one prompt:
 
 | Model | Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
 |---|---|---|---|---|
@@ -137,25 +154,13 @@ Decode stays 16-bit. Teacher forcing over 4,000 prompt and 128 answer tokens, ag
 | Qwen3.8-27B-OptiQ-4bit | 512 | 0.012 (0.014) | 0.12 (0.16) | 0.81 (1.37) |
 | Qwen3.5-9B-OptiQ-4bit | 2,048 | 0.008 (0.015) | 0.14 (0.24) | 0.81 (0.50) |
 | Qwen3.5-9B-OptiQ-4bit | 512 | 0.012 (0.015) | 0.11 (0.24) | 0.75 (0.50) |
-| Qwen3.5-4B-OptiQ-4bit | 2,048 | 0.015 (0.024) | 0.10 (0.18) | 1.00 (0.75) |
-| Qwen3.5-4B-OptiQ-4bit | 512 | 0.012 (0.024) | 0.12 (0.18) | 0.50 (0.75) |
+| Qwen3.5-4B-OptiQ-4bit | 2,048 | 0.013 (0.024) | 0.17 (0.18) | 0.749 (0.749) |
 
-- **Qwen3.8-27B passes the full check** in [correctness](correctness.md).
-- **Qwen3.5-9B and 4B miss one limit.** The answer tokens stay within their limits. The largest difference of any top token does not, but every difference above that limit belongs to a token with a probability below 0.1%.
+- **Qwen3.8-27B and Qwen3.5-4B pass the full check** in [correctness](correctness.md). Qwen3.5-4B is only just within its limits.
+- **Qwen3.5-9B misses one limit.** The answer tokens stay within their limits. The largest difference of any top token does not, but every difference above that limit belongs to a token with a probability below 0.1%.
 - **No top token with a clear lead changed** on any of the three. At most two near ties flipped per row, with a lead of at most 0.125.
 
-On Qwen4, `int8_prefill` does not use this path yet. An experimental build with it (25 December 2026). Each cell is one prompt:
-
-| Build | 21,109 tokens | 21,435 tokens | 32,278 tokens | 33,798 tokens |
-|---|---|---|---|---|
-| 16-bit prefill | 13.46 s | 13.46 s | 21.22 s | 21.98 s |
-| 8-bit experts (`int8_prefill`) | 12.76 s | 12.81 s | 19.87 s | 20.85 s |
-| 8-bit dense products | 12.70 s | 12.74 s | 19.92 s | 20.79 s |
-| Both | 12.11 s | 12.17 s | 18.78 s | 19.76 s |
-
-Each part alone saves 5 to 6%, and both together save 10 to 12%.
-
-The path helps large products and slows down small ones. This is the median time of one product for 2,048 rows, over three runs:
+The path helps large products and slows down small ones, so oiu uses it only for weights of at least 4,194,304 values ([patch](../../patches/mlx/int8-large-products-only.md)). This is the median time of one product for 2,048 rows, over three runs:
 
 | Product | 16-bit | INT8 | Change |
 |---|---|---|---|
@@ -169,17 +174,15 @@ The path helps large products and slows down small ones. This is the median time
 | Qwen3.8-27B `down_proj` (17,408 to 5,120) | 41.4 ms | 19.9 to 20.1 ms | -51 to -52% |
 | Qwen3.8-27B `gate_proj`, `up_proj` (5,120 to 17,408) | 19.4 to 21.1 ms | 14.5 to 15.2 ms | -25 to -28% |
 
-On the two measured Qwen4 layers, the products that get slower take back 0.90 of 1.66 ms and 1.14 of 1.24 ms. On Qwen3.8-27B nearly every product gains, and the dense products of a layer take 37 to 41% less time together.
+Without the limit, the small products of the two measured Qwen4 layers would take back 0.90 of 1.66 ms and 1.14 of 1.24 ms. The limit comes from every dense product of two layers of Qwen4, Qwen3.8-27B, Qwen3.5-9B and Qwen3.5-4B, with 512 and 2,048 rows:
 
-Teacher forcing of Qwen4 over 4,000 prompt and 128 answer tokens, against 16-bit prefill. No top token with a clear lead changed. Two or three near ties flipped per build, with a lead of at most 0.5, and another prompt chunk size alone flips five:
+| Values in the weight | Time with the INT8 path |
+|---|---|
+| Up to 2.6 million | 4% less to 42% more |
+| 4.2 to 5.2 million | 0 to 10% less |
+| 8.4 million and more | 13 to 52% less |
 
-| Build | Mean difference of the answer tokens (limit 0.064) | Largest difference of the answer tokens (limit 1.12) | Largest difference of any top token (limit 2.50) |
-|---|---|---|---|
-| 8-bit experts | 0.023 | 0.19 | 4.88 |
-| 8-bit dense products | 0.022 | 0.47 | 2.69 |
-| Both | 0.030 | 0.38 | 4.00 |
-
-The answer tokens stay within their limits. All three builds miss the limit for the largest difference of any top token, so none of them passes the full check in [correctness](correctness.md). Every difference above that limit belongs to a token with a log-probability of -14 or lower, which is less than one in a million.
+On Qwen3.8-27B and Qwen3.5-9B every product that can use the path is above the limit. The dense products of a Qwen3.8-27B layer take 37 to 41% less time together.
 
 ### Qwen4 prompt attention on Apple M1 to M4
 

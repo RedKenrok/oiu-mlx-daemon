@@ -159,31 +159,33 @@ The pass rates come from one attempt per task, so a difference of one task says 
 
 Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
 
-- **Qwen3.5 and Qwen3.8: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and weights in groups of 64 or more. Each group of the activations gets its own scale. Prompts are read 25 to 32% faster.
-- **Qwen4: the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router, the attention, the shared expert and the output layer stay 16-bit. Prompts are read 3 to 6% faster.
+- **Qwen3.5, Qwen3.8 and Qwen4: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
+- **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
+
+Prompts are read 25 to 32% faster on Qwen3.5 and Qwen3.8, and long prompts 10 to 13% faster on Qwen4.
 
 Decoding and MTP verify steps stay 16-bit.
 
 It works only where all of these hold, and the daemon log says why when it does not (`INT8 prefill: on (...)` when it does):
 
-- The model family has a measured path (`ModelFamily.int8PrefillPath`): Qwen3.5, Qwen3.8 and Qwen4.
+- The model family has a measured path (`ModelFamily.int8PrefillPaths`): Qwen3.5, Qwen3.8 and Qwen4.
 - The GPU has tensor units (M5 and newer).
 - The build has the speed patches (not `PATCH_SET=required`). On Qwen4, the `experts` prompt kernel is also on.
 
 A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
 
-On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,098 tokens takes 62.9 s instead of 84.4 s, and the answers pass the full drift check. Qwen3.5-9B and 4B stay within the limits for the answer tokens, but miss the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
+On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,098 tokens takes 62.9 s instead of 84.4 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
 
-Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-ported-from-omlx)):
+Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-on-qwen4)):
 
 | Measure | 16-bit prefill | `int8_prefill = true` |
 |---|---|---|
-| 1,241-token prompt | 1.39 to 1.45 s | 1.31 to 1.33 s |
-| 21,004-token prompt | 13.27 to 13.35 s | 12.63 to 12.91 s (3 to 5% faster) |
-| 31,580-token prompt | 20.38 to 20.43 s | 19.33 to 19.44 s (5% faster) |
-| Largest answer-token log-probability change (teacher forcing, 4,000 + 128 tokens) | noise limit 1.14 | 0.76 |
-| Mean answer-token log-probability change | noise limit 0.068 | 0.035 to 0.040 |
-| Top-token changes over 128 answer tokens | | 0 |
+| 3,791-token prompt | 2.26 s | 2.03 s (10% faster) |
+| 22,517-token prompt | 14.54 s | 13.12 s (10% faster) |
+| 36,800-token prompt | 24.50 s | 21.63 s (12% faster) |
+| Largest answer-token log-probability change (teacher forcing, 4,000 + 128 tokens) | noise limit 1.12 | 0.39 |
+| Mean answer-token log-probability change | noise limit 0.064 | 0.026 |
+| Top tokens with a clear lead that changed, over 128 answer tokens | | 0 |
 | `tools/eval` pass rate | not measured | not measured |
 
 ## Memory guard

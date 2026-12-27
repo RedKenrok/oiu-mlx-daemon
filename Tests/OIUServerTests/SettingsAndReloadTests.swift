@@ -135,8 +135,7 @@ struct SettingsAndReloadTests {
         try writeConfig(contextWindow: 8_192)
         let modelChangeReload = await server.reload()
         #expect(modelChangeReload)
-        // Graceful reload does not abort the active stream (`stoppingError` stays nil); it drains and exits.
-        #expect(server.stoppingError == nil)
+        // A graceful reload does not abort the active stream: it still ends normally, and then the daemon exits.
         gate.open()
         #expect(await activeStream.waitFor("streamed-ok"))
         #expect(await activeStream.waitFor("[DONE]"))

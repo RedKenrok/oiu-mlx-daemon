@@ -90,6 +90,8 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [reuse-buffers-beside-file-backed-tables](mlx/reuse-buffers-beside-file-backed-tables.md) | [MIT](LICENSE-MIT) | Keeps MLX's buffer cache working when a file-backed table counts as active memory. |
 | [zeros-for-arrays-without-a-buffer](mlx/zeros-for-arrays-without-a-buffer.md) | [MIT](LICENSE-MIT) | Returns read-only zeros from one shared mapping instead of a null pointer when a caller reads an array left without a buffer after an error. |
 | [int8-dense-products](mlx/int8-dense-products.md) | [MIT](LICENSE-MIT) | Adds upstream MLX's INT8 path for dense quantized products on M5 and newer GPUs, off by default (`int8_prefill`). |
+| [int8-large-products-only](mlx/int8-large-products-only.md) | [MIT](LICENSE-MIT) | Keeps small products out of that path, because rounding their input costs more than they gain. |
+
 
 ## mlx-swift
 

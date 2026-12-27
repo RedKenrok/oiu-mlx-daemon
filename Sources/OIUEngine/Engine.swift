@@ -116,7 +116,7 @@ actor EngineActor {
         residentTokenLimit: Int?,
         hasDrafter: Bool,
         effectiveKVBits: Int? = nil,
-        int8Prefill: Int8PrefillPath? = nil,
+        int8Prefill: Set<Int8PrefillPath> = [],
         family: any ModelFamily = GenericFamily(),
         settings: MLXProcessSettings
     ) async throws -> EngineActor {
