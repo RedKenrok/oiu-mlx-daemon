@@ -114,6 +114,8 @@ cd comparisons/engine
 xcodebuild build -scheme oiu-compare -configuration Release -destination platform=macOS -derivedDataPath .build/xcode -skipPackagePluginValidation -skipMacroValidation 'GCC_PREPROCESSOR_DEFINITIONS=$(inherited) NDEBUG=1'
 ```
 
+Its `logits` and `sequence` commands take `--factory vlm` for a model that only MLXVLM has, such as Muse Glimmer.
+
 `sequence` and `logits` load the tokenizer with swift-transformers, which needs a `tokenizer.json` and a known `tokenizer_class`. The Qwen4 checkpoint has neither. Give them a folder with a copy of the checkpoint (`cp -c` makes an APFS clone, which takes no space), the `tokenizer.json` that oiu writes to `tokenizers/` in its cache directory, and `"tokenizer_class": "PreTrainedTokenizer"` in `tokenizer_config.json`.
 
 For a quick measurement of a running daemon, use `oiu bench`.

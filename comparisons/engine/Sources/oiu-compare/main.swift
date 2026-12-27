@@ -3,6 +3,7 @@ import Jinja
 import MLX
 import MLXLLM
 import MLXLMCommon
+import MLXVLM
 import OrderedCollections
 import Tokenizers
 
@@ -238,6 +239,7 @@ func render(_ arguments: Arguments) async throws {
         if case .object(let extra)? = ordered[.string("kwargs")] {
             for (key, value) in extra { if case .string(let name) = key { context[name] = value } }
         }
+        if let bos = tokenizer.bosToken { context["bos_token"] = .string(bos) }
         if let eos = tokenizer.eosToken { context["eos_token"] = .string(eos) }
         let text = try template.render(context)
         report["ordered"] = ["text": text, "tokens": tokenizer.encode(text: text, addSpecialTokens: false)]
@@ -251,7 +253,8 @@ func render(_ arguments: Arguments) async throws {
 /// lookup tables stay in the checkpoint file, as in the daemon, so Qwen4 fits on a 32 GB Mac.
 /// `--prompt-kernels all` or `none` turns the Qwen4 prompt-step kernels on or off, so a run with
 /// them can be compared with a run without them. `int8` adds the 8-bit expert kernels to `all`,
-/// and `int8-groups` adds them with one activation scale per group of 64.
+/// and `int8-groups` adds them with one activation scale per group of 64. `--factory vlm` loads the
+/// model from MLXVLM, for models that MLXLLM does not have, such as Muse Glimmer.
 func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
     let directory = URL(fileURLWithPath: arguments.string("model"))
     switch arguments.values["prompt-kernels"] {
@@ -262,12 +265,15 @@ func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
     case let other?: fatalError("--prompt-kernels must be all, none, int8 or int8-groups, not \(other)")
     }
     let backedGigabytes = arguments.int("backed-gb", default: 0)
+    // Named here because the general `loadModel` would prefer MLXVLM for every model that both have.
+    let factory: any ModelFactory =
+        arguments.values["factory"] == "vlm" ? VLMModelFactory.shared : LLMModelFactory.shared
     let context =
         backedGigabytes > 0
-        ? try await loadModel(
+        ? try await factory.load(
             from: LocalFilesOnly(), using: TransformersLoader(),
             configuration: ModelConfiguration(directory: directory, embeddingStorage: .backed))
-        : try await loadModel(from: directory, using: TransformersLoader())
+        : try await factory.load(from: directory, using: TransformersLoader())
     // MLX counts file-backed tables as active memory and waits for the GPU above its limit.
     Memory.memoryLimit += backedGigabytes << 30
     return context
