@@ -252,7 +252,7 @@ Each value goes through these layers. A later layer wins.
 {
   "version": 1,
   "socket": "/Users/name/run/oiu.sock",
-  "apis": ["openai-chat", "openai-responses", "anthropic-messages"],
+  "apis": ["openai-chat", "openai-completions", "openai-responses", "anthropic-messages"],
   "https": {
     "url": "https://127.0.0.1:8443",
     "api_key_file": "/Users/name/.config/oiu/api-key"

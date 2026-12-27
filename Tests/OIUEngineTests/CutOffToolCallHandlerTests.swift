@@ -63,6 +63,35 @@ struct CutOffToolCallHandlerTests {
         return (names, rejected)
     }
 
+    /// The answer to a raw prompt keeps reasoning marks and tool calls as text, and a stop sequence works inside them.
+    @Test func rawAnswerIsOnlyText() {
+        let tokenizer = ScalarTokenizer()
+        let answer = "<think>é 👩‍🚀</think>" + Self.qwenCall
+        /// Returns the text of the answer, and whether another kind of event came too.
+        func text(stopSequences: [String]) -> (text: String, hasOtherEvents: Bool) {
+            var handler = LoopAndStopTokenLoopHandler(
+                base: RawTextTokenLoopHandler(tokenizer: tokenizer), stopSequences: stopSequences,
+                textHoldsToolCalls: false, outcome: OSAllocatedUnfairLock(initialState: LoopAndStopOutcome()))
+            var text = ""
+            var hasOtherEvents = false
+            /// Adds one event to the result.
+            func record(_ event: Generation) -> Bool {
+                if case .chunk(let piece) = event { text += piece } else { hasOtherEvents = true }
+                return true
+            }
+            for token in tokenizer.encode(text: answer, addSpecialTokens: false) {
+                if handler.onToken(token, logProbabilities: nil, emit: { record($0) }) != .more { break }
+            }
+            _ = handler.onStopToken(0, logProbabilities: nil) { record($0) }
+            _ = handler.onGenerationEnd { record($0) }
+            return (text, hasOtherEvents)
+        }
+        let whole = text(stopSequences: [])
+        #expect(whole.text == answer)
+        #expect(!whole.hasOtherEvents)
+        #expect(text(stopSequences: ["<parameter"]).text == answer.components(separatedBy: "<parameter")[0])
+    }
+
     private static let qwenCall =
         "<tool_call>\n<function=run>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>"
     private static let jsonCall = #"<tool_call>{"name": "run", "arguments": {"command": "ls -la"}}</tool_call>"#

@@ -30,9 +30,9 @@ oiu keeps one model in memory. On a Mac with 64 GB or more, two programs that us
 
 oiu does not offer its patches to mlx-swift-lm or MLX for now. mlx-swift-lm's policy asks the contributor to understand and own every line and to open each pull request by hand. Candidates, if that changes: `common/copy-conv-state-out-of-prompt-chunk` (the conv-state leak), `common/qwen-xml-literal-parameter-close` (the XML parameter close), `common/rejected-tool-call-preview-limit` as a setting, `common/token-segmentable-caches` (`TokenSegmentableKVCache`), and a small hook protocol so `ContextCopyProposer` (`common/mtp-context-copy`) could live in oiu.
 
-### More endpoints
+### Completing in the middle of a text
 
-The legacy `/v1/completions` endpoint (for older tools) is still missing and is not needed by uio.
+`/v1/completions` refuses a `suffix`, the text after the cursor of an editor. Some models, such as Qwen, have special tokens for this. An editor that knows these tokens can already put them in `prompt` itself.
 
 ### A LaunchDaemon install
 

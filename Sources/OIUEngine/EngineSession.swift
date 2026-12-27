@@ -314,14 +314,18 @@ extension EngineActor {
             let streamToolCallsIncrementally =
                 request.stream && request.tools != nil
                 && (resolvedToolFormat == .qwen35 || resolvedToolFormat == .json)
-            let baseHandler = TextToolTokenLoopHandler(
-                tokenizer: context.tokenizer,
-                stopStrings: context.configuration.effectiveStopStrings,
-                format: resolvedToolFormat,
-                tools: streamToolCallsIncrementally ? nil : tools,
-                reasoning: context.configuration.reasoningConfig.map {
-                    (config: $0, primedInside: prompt.primedReasoning)
-                })
+            let isRaw = request.rawPrompt != nil
+            let baseHandler: any AnswerTokenLoopHandler =
+                isRaw
+                ? RawTextTokenLoopHandler(tokenizer: context.tokenizer)
+                : TextToolTokenLoopHandler(
+                    tokenizer: context.tokenizer,
+                    stopStrings: context.configuration.effectiveStopStrings,
+                    format: resolvedToolFormat,
+                    tools: streamToolCallsIncrementally ? nil : tools,
+                    reasoning: context.configuration.reasoningConfig.map {
+                        (config: $0, primedInside: prompt.primedReasoning)
+                    })
             let handler = LoopAndStopTokenLoopHandler(
                 base: baseHandler,
                 stopSequences: request.stopSequences,
@@ -361,7 +365,8 @@ extension EngineActor {
                             }
                         }
                     } else if includeLogprobs, !pendingLogprobs.isEmpty {
-                        let entries = Engine.answerEntries(pendingLogprobs, of: text)
+                        // In a raw answer every token is text, so there is nothing before the answer to leave out.
+                        let entries = isRaw ? pendingLogprobs : Engine.answerEntries(pendingLogprobs, of: text)
                         pendingLogprobs.removeAll(keepingCapacity: true)
                         await onEvent(.contentWithLogprobs(text, entries))
                     } else {
@@ -1029,12 +1034,52 @@ struct LoopAndStopOutcome: Sendable {
     var matchedStopSequence: String? = nil
 }
 
-/// Wraps `TextToolTokenLoopHandler` to stop token loops and match client
+/// A token handler that produces the events of an answer.
+protocol AnswerTokenLoopHandler: TokenLoopHandler where Output == Generation {}
+
+extension TextToolTokenLoopHandler: AnswerTokenLoopHandler {}
+
+/// Passes every token of the answer on as text, for a raw prompt. Reasoning marks and tool calls stay in the text.
+struct RawTextTokenLoopHandler: AnswerTokenLoopHandler {
+    typealias Output = Generation
+
+    private var detokenizer: NaiveStreamingDetokenizer
+
+    /// Creates a handler that decodes with `tokenizer`.
+    init(tokenizer: any Tokenizer) {
+        detokenizer = NaiveStreamingDetokenizer(tokenizer: tokenizer)
+    }
+
+    /// Decodes `token` and emits the text that is complete.
+    mutating func onToken(
+        _ token: Int, logProbabilities: DeferredTokenLogProbabilities?, emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition {
+        detokenizer.append(token: token)
+        guard let text = detokenizer.next(), !text.isEmpty else { return .more }
+        return emit(.chunk(text)) ? .more : .cancelled
+    }
+
+    /// Leaves the end token out of the text.
+    mutating func onStopToken(
+        _ token: Int, logProbabilities: DeferredTokenLogProbabilities?, emit: (sending Generation) -> Bool
+    ) -> TokenLoopDisposition { .more }
+
+    /// Emits the text that still waited for the rest of a character.
+    mutating func onGenerationEnd(emit: (sending Generation) -> Bool) -> TokenLoopDisposition {
+        guard let text = detokenizer.finish() else { return .more }
+        return emit(.chunk(text)) ? .more : .cancelled
+    }
+
+    /// Passes the counts and times of the generation on.
+    func infoEvent(_ info: GenerateCompletionInfo) -> Generation { .info(info) }
+}
+
+/// Wraps the handler of an answer to stop token loops and match client
 /// stop sequences without altering the underlying iterator or speculative fast paths.
 struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     typealias Output = Generation
 
-    private var base: TextToolTokenLoopHandler
+    private var base: any AnswerTokenLoopHandler
     private var loopDetector = TokenLoopDetector()
     private var stopFilter: AnswerStopFilter
     private let outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
@@ -1045,7 +1090,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
 
     /// Creates a handler enforcing `stopSequences` and the loop detector over `base`. `textHoldsToolCalls` says that `base` passes tool calls on as text.
     init(
-        base: TextToolTokenLoopHandler,
+        base: any AnswerTokenLoopHandler,
         stopSequences: [String],
         textHoldsToolCalls: Bool,
         outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>

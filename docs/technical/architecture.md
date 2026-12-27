@@ -21,7 +21,7 @@ One daemon exposes a fixed model or a directory of models through the same socke
 |---|---|
 | `oiu` | The command-line program, without MLX or Metal. It runs the management commands itself, and replaces itself with the sibling `oiud` (`execv`) for `serve` and `calibrate`. |
 | `oiud` | The daemon, linked to MLX. It takes over launchd's sockets when there are any, locks the cache directory and starts the server. The first `SIGINT` or `SIGTERM` stops it cleanly, a second one at once ([start and exit](#start-and-exit)). |
-| `OIUProtocol` | Wire types and parsers, with Foundation only, so fuzzing builds in a second. It parses requests and keeps the JSON key order, checks structured outputs and `tool_choice`, streams tool-call arguments, checks and hashes inline images, and builds the responses of the three APIs. |
+| `OIUProtocol` | Wire types and parsers, with Foundation only, so fuzzing builds in a second. It parses requests and keeps the JSON key order, checks structured outputs and `tool_choice`, streams tool-call arguments, checks and hashes inline images, and builds the responses of the four generation APIs. |
 | `OIUConfig` | Settings, model folders and per-model profiles, API key files, the cache lock, checkpoint fingerprints, memory tiers, `daemon.json`, metrics, bind addresses and the log. |
 | `OIUNetwork` | Small SwiftNIO clients for the management commands, and the TLS checks that `OIUCommands` and `OIUServer` share. No MLX. |
 | `OIUPrompt` | Renders chat templates with swift-jinja, tokenizes prompts [in pieces](#prompts-in-pieces), derives a tokenizer from `tiktoken.model` when `tokenizer.json` is missing, expands image placeholders, and finds the [snapshot points](#snapshot-points). No MLX. |
@@ -70,6 +70,7 @@ The renderer finds the points where the next request is likely to diverge, by re
 | End of the last message | Just before the generation prompt. A template without one ends with the last message, and then the point is one token earlier, because the model must read a token to answer | The next step of the same conversation repeats everything up to here. The generated answer comes back in another form (without reasoning, tool calls rendered from JSON), so the shared part ends here, not after the answer. |
 | End of the last user message | Only when tool results or assistant turns follow it | Some templates render earlier turns differently once a new user message arrives. Qwen3.5 shows reasoning only in assistant turns after the last user message, so a new user message, such as a uio notice, changes every turn since the previous one. The cache can then go back to this point. |
 | End of the stable start | Where the system message ends and the first user message begins | Subagents and new conversations in the same project share the system prompt and the tools. The renderer finds this point by rendering the system message with a placeholder user message and comparing the tokens. |
+| Start of the last line of raw text | Only for `/v1/completions`, which has no messages | An editor sends the text before the cursor again after each change, and most changes are in the last line. |
 | Every `snapshot_interval` tokens | During a long prefill | A cancelled or changed long prompt keeps most of its work. |
 
 ### Prompts in pieces

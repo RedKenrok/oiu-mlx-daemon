@@ -493,6 +493,41 @@ struct PromptCacheCorrectnessTests {
         #expect(first.reasoning == second.reasoning)
     }
 
+    /// A raw prompt with the text of the chat template gives the same tokens and answer as the chat request, and a changed last line reuses the lines before it.
+    @Test func rawPromptMatchesChatPrompt() async throws {
+        let directory = try #require(TestCheckpoint.directory)
+        let (container, renderer) = try await Self.load()
+        let engine = Engine(
+            container: container, renderer: renderer, sampling: SamplingDefaults(modelDirectory: directory),
+            prefillStepSize: 512, cacheBudget: 1 << 28, snapshotInterval: 0)
+        // The space keeps the message apart from the text before it. Otherwise a token can span both in the raw text, but not in a chat message, which is encoded on its own.
+        var chat = try ChatRequest.parse(
+            Data(
+                #"{"model":"m","temperature":0,"reasoning_effort":"none","messages":[{"role":"user","content":" Hello"}]}"#
+                    .utf8))
+        chat.maxTokens = 12
+        var raw = chat
+        raw.messages = []
+        raw.rawPrompt = try renderer.renderText(chat)
+        let chatPrompt = try renderer.render(chat)
+        let rawPrompt = try renderer.render(raw)
+        #expect(rawPrompt.tokens == chatPrompt.tokens)
+        let chatAnswer = try await Self.generate(chat, prompt: chatPrompt, on: engine)
+        await engine.releaseCaches()
+        let rawAnswer = try await Self.generate(raw, prompt: rawPrompt, on: engine)
+        #expect(rawAnswer.reasoning.isEmpty)
+        #expect(rawAnswer.summary.generatedTokens == chatAnswer.summary.generatedTokens)
+        if chatAnswer.reasoning.isEmpty { #expect(rawAnswer.content == chatAnswer.content) }
+
+        let lines = String(repeating: "let value = 1\n", count: 20)
+        raw.rawPrompt = lines + "let other"
+        _ = try await Self.generate(raw, prompt: try renderer.render(raw), on: engine)
+        raw.rawPrompt = lines + "var changed"
+        let changed = try renderer.render(raw)
+        let again = try await Self.generate(raw, prompt: changed, on: engine)
+        #expect(again.summary.reusedTokens >= (try #require(changed.snapshotPoints.first)))
+    }
+
     /// Verifies that Anthropic `thinking.budget_tokens` enforces the reasoning token cap via the
     /// forced end-of-thinking transition.
     @Test(.enabled(if: TestCheckpoint.hasReasoning, "The model does not reason."))

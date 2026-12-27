@@ -32,8 +32,9 @@ extension Server {
     /// Maps arbitrary URL paths to bounded endpoint names so unknown paths never inflate counter cardinality.
     static func normalizedMetricEndpoint(_ path: String) -> String {
         switch path {
-        case "/health", "/v1/models", "/v1/chat/completions", "/v1/responses", "/v1/messages",
-            "/v1/messages/count_tokens", "/v1/embeddings", "/v1/oiu/load", "/v1/oiu/unload", "/v1/oiu/metrics":
+        case "/health", "/v1/models", "/v1/chat/completions", "/v1/completions", "/v1/responses",
+            "/v1/messages", "/v1/messages/count_tokens", "/v1/embeddings", "/v1/oiu/load", "/v1/oiu/unload",
+            "/v1/oiu/metrics":
             return path
         default:
             return path.hasPrefix("/v1/models/") ? "/v1/models/{id}" : "other"

@@ -1,6 +1,6 @@
 # oiu documentation
 
-oiu is a local model server for Apple silicon Macs, created alongside [uio](https://github.com/RedKenrok/uio-coding-agent) and usable with it or any OpenAI-compatible or Anthropic-compatible client. It serves one MLX checkpoint or a directory of checkpoints through the OpenAI Chat Completions API, the OpenAI Responses API and the Anthropic Messages API, over a Unix socket on the same Mac, optional HTTPS, or optional loopback plain HTTP.
+oiu is a local model server for Apple silicon Macs, created alongside [uio](https://github.com/RedKenrok/uio-coding-agent) and usable with it or any OpenAI-compatible or Anthropic-compatible client. It serves one MLX checkpoint or a directory of checkpoints through the OpenAI Chat Completions, Completions and Responses APIs and the Anthropic Messages API, over a Unix socket on the same Mac, optional HTTPS, or optional loopback plain HTTP.
 
 ## Using oiu
 

@@ -8,7 +8,7 @@ public enum EndpointDiscovery {
     public static let schemaVersion = 1
 
     /// API families served by the daemon.
-    public static let servedAPIs = ["openai-chat", "openai-responses", "anthropic-messages"]
+    public static let servedAPIs = ["openai-chat", "openai-completions", "openai-responses", "anthropic-messages"]
 
     /// Default location of the discovery file in the current user's Application Support directory.
     public static var defaultFile: URL {

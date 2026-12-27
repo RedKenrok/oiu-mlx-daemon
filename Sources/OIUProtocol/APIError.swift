@@ -3,6 +3,7 @@ import Foundation
 /// Wire protocol handled by an HTTP endpoint, controlling request parsing, response streaming, and error envelopes.
 public enum APIFormat: Sendable, Equatable {
     case openAIChat
+    case openAICompletions
     case openAIResponses
     case anthropicMessages
 }
@@ -117,7 +118,7 @@ public struct APIError: Error, Equatable, CustomStringConvertible {
     /// Formats this error in the envelope expected by `format`.
     public func json(for format: APIFormat) -> OrderedJSON {
         switch format {
-        case .openAIChat, .openAIResponses:
+        case .openAIChat, .openAICompletions, .openAIResponses:
             return json
         case .anthropicMessages:
             let anthropicType: String
