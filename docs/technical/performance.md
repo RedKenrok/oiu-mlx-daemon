@@ -250,6 +250,49 @@ Inkling-2-Mini-oQ4e-mtp loads in 2.3 to 4.6 s and holds 15.6 GB, plus 0.44 GB wi
 - **Drafts do not pay off.** A step of 2 to 8 tokens takes twice as long as a step of 1, because only single tokens use the fused decode kernels. The head also always computes its whole block of 8. Decode kernels for 2 to 8 tokens would change this.
 - **The turn cache works, the SSD cache is off.** In a live conversation, the third turn reused 803 of 930 tokens. The SSD cache cannot store layers that combine attention keys with convolution states.
 
+## Muse Glimmer 1.5 on the Mac mini (M6, 32 GB)
+
+A dense 30B model, so every token reads all the weights. Requests through the daemon at temperature 0, one run each (23 December 2026):
+
+| | Muse-Glimmer-1.5-30B-MLX-4bit | Muse-Glimmer-1.5-30B-oQ4e |
+|---|---|---|
+| Load | 3.6 s | 3.5 s |
+| Weights without / with the vision encoder | 15.7 / 19.5 GB | 16.7 / 20.6 GB |
+| Decode | 6.5 to 9.6 tok/s | 6.8 to 9.1 tok/s |
+| Fresh prompt of 14,116 tokens | 63.4 s (223 tok/s) | 59.8 s (236 tok/s) |
+| Next turn, 14,114 of 14,130 tokens reused | 0.60 s | 0.62 s |
+
+- **The effort decides the waiting time.** One small riddle took 137 and 121 reasoning tokens at `low`, and 623 and 674 at `xhigh`, the default. That is about 25 against 75 to 107 seconds.
+- **Both follow a tool task.** Each listed a folder, read a file and answered in three requests. Both described the three images in `comparisons/images/` correctly.
+- **A large image and a long text fit together.** A prompt of 32,852 tokens, of which 4,096 are one image of 1,792 by 1,792 pixels, peaked at 24 GB with oQ4e, within the default working set of 26.8 GB.
+- **oiu needs less memory than oMLX for long text.** oiu loads the vision encoder only for images, so a text prompt of 19,101 tokens peaks at 19 GB with oQ4e. oMLX 0.8.9 holds 20 GB before the prompt, and its memory guard stopped the same prompt at 17,440 tokens while other programs were open.
+
+oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server starts each (25 December 2026). oMLX ran without its image encoder (`skip_vision_encoder`) and without INT8 prefill:
+
+| Request | oiu | oMLX |
+|---|---|---|
+| Story | 9.1 to 9.2 tok/s | 9.2 tok/s |
+| Paragraph | 9.0 tok/s | 9.0 tok/s |
+| Edit | 8.9 tok/s | 8.9 tok/s |
+| Time to the first token, prompt of 4,169 tokens | 19.0 to 19.2 s | 17.1 s |
+| Time to the first token, prompt of 19,101 tokens | 84.9 to 87.3 s | 71.5 to 72.2 s |
+| Time to the first token, second turn of the agent session | 5.3 s | 4.3 s |
+| Footprint after the long prompt | 17 GB | 17 to 18 GB |
+
+- **Decode is level.** Memory bandwidth limits both programs.
+- **Long prompts are slower in oiu.** The prompt of 19,101 tokens takes about 20% longer, and the second turn about 22%. oMLX has prompt kernels for this model that oiu does not have: for quantised products, for the sliding window, and for normalisation.
+
+The uio acceptance task passes at every effort: a Go module with two parallel subagents, on Muse-Glimmer-1.5-30B-oQ4e (uio 0.1.1-rc.4, one run each, 27 December 2026). The totals cover the main agent and the subagents:
+
+| Effort | Passed | Time | Requests | Generated tokens | Of which reasoning | Prefill in total |
+|---|---|---|---|---|---|---|
+| `low` | yes | 571 s | 14 | 4,543 | 76 | 49 s |
+| `medium` | yes | 985 s | 24 | 7,866 | 870 | 80 s |
+| `xhigh` (default) | yes | 1,391 s | 21 | 11,406 | 4,448 | 78 s |
+
+- **Decode takes most of the time.** It is 90 to 94% of each run, at 8.7 to 8.9 tokens per second.
+- **`low` is enough for this task.** `xhigh` took 2.4 times as long for the same result.
+
 ## Expert streaming with oMLX
 
 Expert streaming keeps a share of a model's experts in memory and reads the others from the SSD when the router picks them. oiu does not do this. These runs use oMLX 0.8.9 on the Mac mini (M6, 32 GB), one server start each, without INT8 prefill (27 December 2026). The hit rate is the share of picked experts that were in memory during the story request.
@@ -302,49 +345,6 @@ The two basic costs, measured with `oiu-compare`:
 | Waiting for the GPU after each of 40 small steps | 0.13 ms extra per step |
 
 These costs give an estimate for a decode step of Qwen4 with 25% of its experts in memory, without the MTP head: 21.8 ms for the model itself, 5.2 ms for 40 waits and 8.5 ms to read 72 MB. That is 35 ms, or about 28 tokens per second, against 26.5 measured in oMLX. This is a calculation. It takes oMLX's own time without streaming as the time of the model, and it assumes that no read overlaps with GPU work.
-
-## Muse Glimmer 1.5 on the Mac mini (M6, 32 GB)
-
-A dense 30B model, so every token reads all the weights. Requests through the daemon at temperature 0, one run each (23 December 2026):
-
-| | Muse-Glimmer-1.5-30B-MLX-4bit | Muse-Glimmer-1.5-30B-oQ4e |
-|---|---|---|
-| Load | 3.6 s | 3.5 s |
-| Weights without / with the vision encoder | 15.7 / 19.5 GB | 16.7 / 20.6 GB |
-| Decode | 6.5 to 9.6 tok/s | 6.8 to 9.1 tok/s |
-| Fresh prompt of 14,116 tokens | 63.4 s (223 tok/s) | 59.8 s (236 tok/s) |
-| Next turn, 14,114 of 14,130 tokens reused | 0.60 s | 0.62 s |
-
-- **The effort decides the waiting time.** One small riddle took 137 and 121 reasoning tokens at `low`, and 623 and 674 at `xhigh`, the default. That is about 25 against 75 to 107 seconds.
-- **Both follow a tool task.** Each listed a folder, read a file and answered in three requests. Both described the three images in `comparisons/images/` correctly.
-- **A large image and a long text fit together.** A prompt of 32,852 tokens, of which 4,096 are one image of 1,792 by 1,792 pixels, peaked at 24 GB with oQ4e, within the default working set of 26.8 GB.
-- **oiu needs less memory than oMLX for long text.** oiu loads the vision encoder only for images, so a text prompt of 19,101 tokens peaks at 19 GB with oQ4e. oMLX 0.8.9 holds 20 GB before the prompt, and its memory guard stopped the same prompt at 17,440 tokens while other programs were open.
-
-oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server starts each (25 December 2026). oMLX ran without its image encoder (`skip_vision_encoder`) and without INT8 prefill:
-
-| Request | oiu | oMLX |
-|---|---|---|
-| Story | 9.1 to 9.2 tok/s | 9.2 tok/s |
-| Paragraph | 9.0 tok/s | 9.0 tok/s |
-| Edit | 8.9 tok/s | 8.9 tok/s |
-| Time to the first token, prompt of 4,169 tokens | 19.0 to 19.2 s | 17.1 s |
-| Time to the first token, prompt of 19,101 tokens | 84.9 to 87.3 s | 71.5 to 72.2 s |
-| Time to the first token, second turn of the agent session | 5.3 s | 4.3 s |
-| Footprint after the long prompt | 17 GB | 17 to 18 GB |
-
-- **Decode is level.** Memory bandwidth limits both programs.
-- **Long prompts are slower in oiu.** The prompt of 19,101 tokens takes about 20% longer, and the second turn about 22%. oMLX has prompt kernels for this model that oiu does not have: for quantised products, for the sliding window, and for normalisation.
-
-The uio acceptance task passes at every effort: a Go module with two parallel subagents, on Muse-Glimmer-1.5-30B-oQ4e (uio 0.1.1-rc.4, one run each, 27 December 2026). The totals cover the main agent and the subagents:
-
-| Effort | Passed | Time | Requests | Generated tokens | Of which reasoning | Prefill in total |
-|---|---|---|---|---|---|---|
-| `low` | yes | 571 s | 14 | 4,543 | 76 | 49 s |
-| `medium` | yes | 985 s | 24 | 7,866 | 870 | 80 s |
-| `xhigh` (default) | yes | 1,391 s | 21 | 11,406 | 4,448 | 78 s |
-
-- **Decode takes most of the time.** It is 90 to 94% of each run, at 8.7 to 8.9 tokens per second.
-- **`low` is enough for this task.** `xhigh` took 2.4 times as long for the same result.
 
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
