@@ -8,5 +8,3 @@ Start with [architecture](architecture.md) to follow a request through the daemo
 - [Correctness checks](correctness.md): how to show that a change does not change the model's output.
 - [Development](development.md): building, testing, linting, and the comparison tools.
 - [Performance](performance.md): measurements of speed, memory and start-up, and the engine decision they support.
-
-[Plans](../plans/README.md) track unfinished work separately from available behaviour.

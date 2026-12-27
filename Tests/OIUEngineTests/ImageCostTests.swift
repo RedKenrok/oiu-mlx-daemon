@@ -13,7 +13,7 @@ import UniformTypeIdentifiers
 @testable import OIUPrompt
 @testable import OIUProtocol
 
-/// Tests for `docs/plans/image-cost.md`:
+/// Tests for the cost of preparing images:
 /// uio's `fit_test.go` size table parity, header-only PNG decompression bomb refusal before full decode,
 /// arrival-time downscaling dropping raw bytes while preserving original SHA-256 cache keys,
 /// Qwen3VL pixel parity between scaled and original images, and preparing only unread images on cached turns.

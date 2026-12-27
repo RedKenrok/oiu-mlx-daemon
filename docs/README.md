@@ -30,7 +30,6 @@ oiu selects a checkpoint's model family once from `config.json` (`model_type` an
 
 - [Reference](reference/README.md): the HTTP API, the settings and flags, and the log line.
 - [Technical documentation](technical/README.md): architecture, models and memory, correctness checks, development and measurements.
-- [Plans](plans/README.md): the goals and the unfinished work in recommended order, with acceptance criteria.
 - [Feature requests](feature_request.md): ideas and open questions that still need a design.
 - [Privacy](privacy.md): what stays on disk, what `record_requests` writes, and what never reaches the logs.
 - [Security policy](../SECURITY.md): how to report a vulnerability, and what counts as one.

@@ -9,7 +9,7 @@ description: Publish or retry an oiu release from this Mac with `make publish`. 
 
 ## Before
 
-1. Confirm the version with the user. Use `X.Y.Z`. Add `-rc.N` for a prerelease, which does not reach the Homebrew tap. A security fix gets a patch release.
+1. Confirm the version with the user. Use `X.Y.Z`. Add `-rc.N` for a prerelease, which updates only the `oiu-rc` formula of the Homebrew tap. A security fix gets a patch release.
 2. Commit and push `main`. `m vendor/...` in the status is normal, because the patches are applied there.
 3. When a change since the last release can alter the model's output, check that it passed on a real model (the `correctness-checks` skill).
 4. Read the subjects of the commits since the previous release, because they become the notes: `git log --format='- %s' PREVIOUS_TAG..main`.
@@ -21,7 +21,7 @@ description: Publish or retry an oiu release from this Mac with `make publish`. 
 make publish VERSION=X.Y.Z
 ```
 
-Afterwards, check that the release page has the archive, its manifest, `SHA256SUMS`, `oiu.rb` and the notes. For a final version, also check the commit in `RedKenrok/homebrew-tap`.
+Afterwards, check that the release page has the archive, its manifest, `SHA256SUMS`, `oiu.rb` and the notes. Also check the commit in `RedKenrok/homebrew-tap`.
 
 ## When it fails
 

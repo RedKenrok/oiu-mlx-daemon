@@ -301,7 +301,8 @@ func sequence(_ arguments: Arguments) async throws {
 /// log-probability of the token that actually follows. "answer-chunk" sets
 /// the chunk size from the last prompt token on. A size of 1 reads the answer
 /// one token at a time, as decoding does, so kernels that only run for a few
-/// tokens are part of the check.
+/// tokens are part of the check. "kv-bits 8" stores the keys and values in 8 bits, as the
+/// daemon does with `kv_bits = 8`.
 func logits(_ arguments: Arguments) async throws {
     let context = try await loadForcingModel(arguments)
     let input = try JSONSerialization.jsonObject(
@@ -311,7 +312,13 @@ func logits(_ arguments: Arguments) async throws {
     let chunk = arguments.int("chunk", default: 512)
     let answerChunk = arguments.int("answer-chunk", default: chunk)
 
-    let cache = try context.model.newCache(parameters: nil)
+    var cache = try context.model.newCache(parameters: nil)
+    if arguments.int("kv-bits", default: 16) == 8 {
+        for index in cache.indices where type(of: cache[index]) == KVCacheSimple.self {
+            cache[index] = QuantizedKVCache(groupSize: 64, bits: 8)
+        }
+        quantizeQwen4KeyValueCaches(cache)
+    }
     var state: LMOutput.State? = nil
     var topIds: [[Int]] = [], topLogprobs: [[Float]] = [], targetLogprobs: [Float] = []
     var offset = 0

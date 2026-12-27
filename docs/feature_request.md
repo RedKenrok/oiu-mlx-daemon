@@ -1,7 +1,6 @@
 # Feature requests and open ideas
 
-The requests describe proposed behaviour, not implemented features. The [documentation index](README.md) describes the current daemon. The [plan index](plans/README.md) lists the recommended implementation order of the work that has a design.
-
+The requests describe proposed behaviour, not implemented features. The [documentation index](README.md) describes the current daemon.
 ## Deferred
 
 These ideas are not prioritised. Each one keeps its open questions until it is picked up again.

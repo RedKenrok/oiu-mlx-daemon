@@ -43,10 +43,14 @@ enum TestCheckpoint {
         return (layers?.intValue ?? 0) > 0 || directory.map(ModelCatalog.hasMTPHead) ?? false
     }
 
-    /// Whether `kv_bits = 8` has a layer to store in 8 bits. Every attention layer of Qwen4 and
-    /// Inkling 2 pairs its keys and values with a second cache, and those layers stay 16-bit.
-    static var hasPlainKeyValueCache: Bool {
-        !modelType.hasPrefix("qwen4") && !modelType.hasPrefix("inkling2")
+    /// Whether `kv_bits = 8` has a layer to store in 8 bits. Every attention layer of Inkling 2 pairs
+    /// its keys and values with a second cache, and those layers stay 16-bit. Qwen4 pairs them too,
+    /// but its kernels that read 8-bit rows are part of the speed patches.
+    static var hasEightBitCache: Bool {
+        #if OIU_REQUIRED_PATCHES_ONLY
+            if modelType.hasPrefix("qwen4") { return false }
+        #endif
+        return !modelType.hasPrefix("inkling2")
     }
 
     /// Whether the library knows how this model marks its reasoning. Gemma 3 does not reason.
@@ -611,14 +615,14 @@ struct PromptCacheCorrectnessTests {
 
     /// Measures 8-bit affine KV cache drift, memory per token, decode speed, and SSD cache round-trip
     /// parity against 16-bit KV cache on three prompt styles (agent, file edit, story).
-    @Test(.enabled(if: TestCheckpoint.hasPlainKeyValueCache, "No layer of this model uses an 8-bit cache."))
+    @Test(.enabled(if: TestCheckpoint.hasEightBitCache, "No layer of this model uses an 8-bit cache."))
     func quantizedKVCacheDriftAndDiskReuse() async throws {
         let (container, renderer) = try await Self.load()
         let isSupported = await container.perform { context in
-            let fresh = (try? context.model.newCache(parameters: nil)) ?? []
-            return fresh.contains { type(of: $0) == KVCacheSimple.self }
+            let layers = (try? Engine.newTargetCache(for: context.model, parameters: nil, kvBits: 8)) ?? []
+            return layers.flatMap(PromptCache.Entry.parts).contains { $0 is QuantizedKVCache }
         }
-        try #require(isSupported, "the model has no plain KVCacheSimple layer to store in 8 bits")
+        try #require(isSupported, "the model has no layer to store in 8 bits")
 
         let fileEditPrompt = try renderer.render(
             try Self.request([
