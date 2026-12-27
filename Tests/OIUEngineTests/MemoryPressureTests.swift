@@ -2,6 +2,7 @@ import Foundation
 import MLX
 import MLXLMCommon
 import Testing
+import os
 
 @testable import OIUConfig
 @testable import OIUEngine
@@ -147,6 +148,59 @@ struct MemoryPressureTests {
         #expect(cache.entries.map(\.tokens.count) == [20])
     }
 
+    /// The token limit counts the answer that the layers of an entry hold after its prompt.
+    @Test func countsFinishedAnswersInTheTokenLimit() {
+        let cache = PromptCache(budget: Int.max)
+        let answered = Self.entry(tokens: Array(100..<150), lastUse: 0)
+        answered.tokens = Array(100..<130)
+        cache.store(answered)
+        cache.store(Self.entry(tokens: Array(200..<220), lastUse: 1))
+        #expect(answered.heldPositions == 50)
+        // The entries hold 70 positions, although their prompts have 50 tokens.
+        #expect(cache.makeRoom(for: Array(500..<530), answerTokens: 0, limit: 100) == 0)
+        #expect(cache.makeRoom(for: Array(500..<530), answerTokens: 0, limit: 99) == 1)
+        #expect(cache.entries.map(\.tokens.count) == [20])
+    }
+
+    /// Memory that a move does not free, because a branch shares it, leads to another move.
+    @Test func measuresMemoryAgainAfterEachMove() {
+        let cache = PromptCache(budget: Int.max)
+        for index in 0..<3 {
+            cache.store(Self.entry(tokens: Array(index * 100..<index * 100 + 30), lastUse: index))
+        }
+        let workingSet = 1 << 20
+        let governor = EngineMemoryGovernor(
+            backedTableBytes: 0, cacheBudgetBytes: 0, residentTokenLimit: nil, memoryGuard: .balanced,
+            workingSetBytes: workingSet)
+        let ceiling = Int(Double(workingSet) * EngineMemoryGovernor.workingSetShareForRequests)
+        // The first move frees nothing, and the second one frees enough.
+        var measurements = [ceiling + 1, ceiling + 1, 0]
+        let moved = governor.makeRoomForAnswer(
+            heldTokens: 0, growingTokens: 0, cache: cache, hasDrafter: false,
+            activeMemory: { measurements.removeFirst() })
+        #expect(moved == 2)
+        #expect(measurements.isEmpty)
+        #expect(cache.entries.map(\.lastUse) == [2])
+    }
+
+    /// The token loop asks for more room while it handles the tokens of an answer.
+    @Test func tokenLoopAsksForRoom() {
+        let step = AnswerReservation.stepTokens
+        let margin = AnswerReservation.marginTokens
+        let requests = OSAllocatedUnfairLock(initialState: [[Int]]())
+        var handler = LoopAndStopTokenLoopHandler(
+            base: RawTextTokenLoopHandler(tokenizer: CutOffToolCallHandlerTests.ScalarTokenizer()),
+            stopSequences: [], textHoldsToolCalls: false,
+            outcome: OSAllocatedUnfairLock(initialState: LoopAndStopOutcome()),
+            reservation: AnswerReservation(reservedTokens: step, maxTokens: step + 100),
+            makeRoom: { generated, growing in requests.withLock { $0.append([generated, growing]) } })
+        for index in 0..<step {
+            // Different characters keep the loop detector from ending the answer.
+            _ = handler.onToken(0x4E00 + index, logProbabilities: nil) { _ in true }
+        }
+        #expect(requests.withLock { $0 } == [[step - margin, margin + 100]])
+    }
+
     /// An answer gets the room of the longest recent answer, and never more than it may write.
     @Test func reservesTheLongestRecentAnswer() {
         let governor = EngineMemoryGovernor(
@@ -190,7 +244,7 @@ struct MemoryPressureTests {
                 memoryGuard: .balanced, workingSetBytes: workingSetBytes)
             governor.recordMeasurements(from: cache)
             governor.makeRoomForAnswer(
-                heldTokens: 50, growingTokens: 20, cache: cache, hasDrafter: false, activeMemory: activeMemory)
+                heldTokens: 50, growingTokens: 20, cache: cache, hasDrafter: false, activeMemory: { activeMemory })
             return cache.entries.map(\.tokens.count).sorted()
         }
         #expect(kept(residentTokenLimit: 120, workingSetBytes: nil, activeMemory: 0) == [20, 30])

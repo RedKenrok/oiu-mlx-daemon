@@ -338,9 +338,11 @@ extension EngineActor {
                 outcome: loopAndStopOutcome,
                 reservation: answerReservation,
                 makeRoom: { generatedTokens, growingTokens in
+                    // After an MLX error, the other entries may be damaged and must not reach the SSD.
+                    guard failure.message == nil else { return }
                     governor.makeRoomForAnswer(
                         heldTokens: prompt.cacheKeys.count + generatedTokens, growingTokens: growingTokens,
-                        cache: cache, hasDrafter: drafter != nil, activeMemory: Memory.activeMemory)
+                        cache: cache, hasDrafter: drafter != nil, activeMemory: { Memory.activeMemory })
                 })
             let iteratorTracksReasoning = prefillOutcome.iterator.reasoningTokenCount != nil
             let tokenizer = context.tokenizer

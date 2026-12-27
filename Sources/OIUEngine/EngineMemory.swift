@@ -397,18 +397,24 @@ public final class EngineMemoryGovernor {
     /// - Parameters:
     ///   - heldTokens: The tokens of the prompt and of the answer so far.
     ///   - growingTokens: The tokens that the answer may still add with the new reservation.
+    ///   - activeMemory: Reads the bytes that MLX uses now.
     @discardableResult
     func makeRoomForAnswer(
-        heldTokens: Int, growingTokens: Int, cache: PromptCache, hasDrafter: Bool, activeMemory: Int
+        heldTokens: Int, growingTokens: Int, cache: PromptCache, hasDrafter: Bool,
+        activeMemory: () -> Int
     ) -> Int {
         var moved = 0
         if let limit = residentTokenLimit {
             moved += makeRoomInTokenLimit(limit, for: [], answerTokens: heldTokens + growingTokens, cache: cache)
         }
         let bytesPerToken = (targetBytesPerToken ?? 0) + (hasDrafter ? drafterBytesPerToken ?? 0 : 0)
-        moved += makeRoomInWorkingSet(
-            growth: growingTokens * bytesPerToken, continuing: [], cache: cache, activeMemory: activeMemory)
-        return moved
+        // A branch shares snapshots with the entry it came from, so that entry can free less than it holds. Memory is therefore measured again after each move.
+        while true {
+            let count = makeRoomInWorkingSet(
+                growth: growingTokens * bytesPerToken, continuing: [], cache: cache, activeMemory: activeMemory())
+            if count == 0 { return moved }
+            moved += count
+        }
     }
 
     /// Moves cached prompts out until the new tokens of `prompt` and `answerTokens` fit in the calibrated token limit.
