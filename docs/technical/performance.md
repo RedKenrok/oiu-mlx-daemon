@@ -9,6 +9,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Qwen4 decode | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 55 to 130 tok/s, level with or faster than oMLX | [Qwen4](#qwen4-on-the-mac-mini-m6-32-gb) |
 | Qwen4 long prompts (21,000 to 32,000 tokens) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1,547 to 1,584 tok/s, 2 to 5% behind oMLX without INT8 prefill | [Prompt attention](#tensor-unit-attention-based-on-omlx) |
 | Qwen3.8 INT8 prefill (opt-in) | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | Prompts 26 to 32% faster | [INT8 dense products](#int8-prefill-with-mlxs-dense-products) |
+| Muse Glimmer INT8 prefill (opt-in) | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | Prompts 22 to 33% faster | [INT8 prefill](#int8-prefill-on-muse-glimmer) |
 | Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Long prompts 10 to 13% faster | [INT8 prefill](#int8-prefill-on-qwen4) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
@@ -269,6 +270,30 @@ oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server star
 
 - **Decode is level.** Memory bandwidth limits both programs.
 - **Long prompts are slower in oiu.** The prompt of 19,101 tokens takes about 20% longer, and the second turn about 22%. oMLX has prompt kernels for this model that oiu does not have: for quantised products, for the sliding window, and for normalisation.
+
+### INT8 prefill on Muse Glimmer
+
+`int8_prefill` runs the [large dense products](#int8-prefill-with-mlxs-dense-products) of Muse Glimmer with 8-bit activations. MLX's kernel does not read 5-bit weights. In the oQ4e checkpoint, 98 products have those and stay 16-bit. One build with the setting off and on, on the Mac mini (M6, 32 GB) with Muse-Glimmer-1.5-30B-oQ4e (27 December 2026). Each row is one prompt:
+
+| Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
+|---|---|---|---|
+| 1,276 | 4.94 s | 3.86 s | -22% |
+| 1,542 | 6.06 s | 4.45 s | -27% |
+| 3,801 | 18.16 s | 12.34 s | -32% |
+| 3,849 | 17.51 s | 11.91 s | -32% |
+| 18,319 | 91.51 s | 61.10 s | -33% |
+| 18,683 | 89.61 s | 60.86 s | -32% |
+
+Teacher forcing over 4,000 prompt and 128 answer tokens, against 16-bit prefill in chunks of 2,048 tokens. The limits come from the difference between chunks of 512 and 2,048 tokens:
+
+| Text | Mean difference of the answer tokens (limit) | Largest difference of the answer tokens (limit) | Largest difference of any top token (limit) |
+|---|---|---|---|
+| C++ sources | 0.045 (0.171) | 3.18 (16.31) | 3.18 (16.31) |
+| C++ headers | 0.020 (0.022) | 1.19 (1.32) | 4.97 (6.75) |
+
+No top token with a clear lead changed, so both texts pass. The high limits of the first text come from one token. Its log-probability lies between -1.7 and -13.1 in six 16-bit runs with different chunk sizes, so the model itself is not stable there. The other 127 answer tokens differ by 0.020 on average, against 0.022 between two chunk sizes.
+
+### Muse Glimmer in uio
 
 The uio acceptance task passes at every effort: a Go module with two parallel subagents, on Muse-Glimmer-1.5-30B-oQ4e (uio 0.1.1-rc.4, one run each, 27 December 2026). The totals cover the main agent and the subagents:
 

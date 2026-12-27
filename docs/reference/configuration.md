@@ -119,7 +119,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `mtp_drafts` | `--mtp-drafts` | 1 | live | Maximum tokens the MTP head drafts per model step, from 1 to 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
 | `copy_drafts` | `--copy-drafts` | true | live | Draft tokens by copying repeated spans of the conversation when MTP is active. |
 | `kv_bits` | `--kv-bits` | 16 | restart | Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift). |
-| `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8 and Qwen4; faster, with small measured drift). |
+| `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer; faster, with small measured drift). |
 | `prompt_kernels` | `--prompt-kernels` | all that beat MLX on this GPU | live | Enabled Qwen4 prompt-step Metal kernels, comma-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). |
 | `embedding_storage` | `--embedding-storage` | `auto` | restart | Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto. |
 | `wire_memory` | `--wire-memory` | true | restart | Keep MLX weight and cache buffers wired up to the GPU working set between requests. |
@@ -159,16 +159,16 @@ The pass rates come from one attempt per task, so a difference of one task says 
 
 Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
 
-- **Qwen3.5, Qwen3.8 and Qwen4: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
+- **Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and 4-bit, 6-bit or 8-bit weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
 - **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
 
-Prompts are read 25 to 32% faster on Qwen3.5 and Qwen3.8, and long prompts 10 to 13% faster on Qwen4.
+Prompts are read 25 to 32% faster on Qwen3.5 and Qwen3.8, and 22 to 33% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
 
 Decoding and MTP verify steps stay 16-bit.
 
 It works only where all of these hold, and the daemon log says why when it does not (`INT8 prefill: on (...)` when it does):
 
-- The model family has a measured path (`ModelFamily.int8PrefillPaths`): Qwen3.5, Qwen3.8 and Qwen4.
+- The model family has a measured path (`ModelFamily.int8PrefillPaths`): Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer.
 - The GPU has tensor units (M5 and newer).
 - The build has the speed patches (not `PATCH_SET=required`). On Qwen4, the `experts` prompt kernel is also on.
 

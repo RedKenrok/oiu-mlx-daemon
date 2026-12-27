@@ -441,6 +441,8 @@ struct FeatureSettingsTests {
                     == (available ? [.dense, .experts] : []))
             #expect(
                 Engine.resolveInt8Prefill(requested: true, family: Qwen35Family()) == (available ? [.dense] : []))
+            #expect(
+                Engine.resolveInt8Prefill(requested: true, family: MuseGlimmerFamily()) == (available ? [.dense] : []))
         #endif
     }
 
