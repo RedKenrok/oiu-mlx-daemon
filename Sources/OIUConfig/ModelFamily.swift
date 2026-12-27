@@ -13,6 +13,46 @@ public struct ReasoningDelimiters: Equatable, Sendable {
     }
 }
 
+/// The special tokens with which a model writes the text between two pieces of a file.
+public struct FillInMiddleTokens: Equatable, Sendable {
+    /// Marks the text before the gap.
+    public let prefix: String
+    /// Marks the text after the gap.
+    public let suffix: String
+    /// Marks the place where the model begins to write.
+    public let middle: String
+    /// Tokens that can only come after the gap, such as the start of another file. The answer ends at them.
+    public let ends: [String]
+
+    /// Creates the tokens of one model family.
+    public init(prefix: String, suffix: String, middle: String, ends: [String]) {
+        self.prefix = prefix
+        self.suffix = suffix
+        self.middle = middle
+        self.ends = ends
+    }
+
+    /// The tokens of the Qwen models.
+    public static let qwen = FillInMiddleTokens(
+        prefix: "<|fim_prefix|>", suffix: "<|fim_suffix|>", middle: "<|fim_middle|>",
+        ends: [
+            "<|endoftext|>", "<|im_start|>", "<|im_end|>", "<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>",
+            "<|fim_pad|>", "<|repo_name|>", "<|file_sep|>",
+        ])
+
+    /// Builds the prompt that asks for the text between `before` and `after`.
+    public func prompt(before: String, after: String) -> String { prefix + before + suffix + after + middle }
+
+    /// Whether the tokenizer files in `directory` name all three tokens. This only searches the files, because the catalog reads them for every model at startup.
+    func areNamed(in directory: URL) -> Bool {
+        ["tokenizer_config.json", "tokenizer.json"].contains { name in
+            guard let data = try? Data(contentsOf: directory.appendingPathComponent(name), options: .mappedIfSafe)
+            else { return false }
+            return [prefix, suffix, middle].allSatisfy { data.range(of: Data("\"\($0)\"".utf8)) != nil }
+        }
+    }
+}
+
 /// Template variables computed by a `ModelFamily` for one request, plus an optional warning when
 /// the template lacks a feature the family or request asked for.
 public struct TemplateThinkingResult: Equatable, Sendable {
@@ -102,6 +142,9 @@ public protocol ModelFamily: Sendable {
     /// True when the family's tool-call parser refuses a call that leaves out a required field, even
     /// when the field accepts `null`.
     var toolParserRejectsMissingNullableArguments: Bool { get }
+
+    /// The tokens for completing in the middle of a text, or nil when the family was not trained for it.
+    var fillInMiddle: FillInMiddleTokens? { get }
 }
 
 extension ModelFamily {
@@ -171,6 +214,9 @@ extension ModelFamily {
 
     /// Most tool-call parsers accept a call without all required fields.
     public var toolParserRejectsMissingNullableArguments: Bool { false }
+
+    /// A family completes in the middle only after its tokens and its answers have been checked.
+    public var fillInMiddle: FillInMiddleTokens? { nil }
 
     /// True for Qwen XML families (`qwen3_5`), whose forced named tool calls accept Qwen XML parameter constraints.
     public var supportsQwenXMLToolSchema: Bool {

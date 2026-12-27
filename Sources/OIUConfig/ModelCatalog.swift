@@ -368,7 +368,7 @@ public struct ModelCatalog: Sendable {
         let imageSize = vision ? family.imageSizeRule(in: folder).capabilityDescriptor : nil
         return ModelCapabilities(
             vision: vision, tools: tools, reasoning: reasoning, mtp: mtp, embeddings: false,
-            imageSize: imageSize)
+            fillInMiddle: family.fillInMiddle?.areNamed(in: folder) ?? false, imageSize: imageSize)
     }
 
     /// Reads the raw chat template string for capability inspection without evaluating Jinja.
@@ -415,18 +415,21 @@ public struct ModelCapabilities: Equatable, Sendable {
     public let reasoning: Bool
     public let mtp: Bool
     public let embeddings: Bool
+    /// Whether the model can write the text between two pieces of a file.
+    public let fillInMiddle: Bool
     public let imageSize: ImageSizeDescriptor?
 
     /// Creates a capability summary for a checkpoint.
     public init(
         vision: Bool, tools: Bool, reasoning: Bool, mtp: Bool, embeddings: Bool,
-        imageSize: ImageSizeDescriptor? = nil
+        fillInMiddle: Bool = false, imageSize: ImageSizeDescriptor? = nil
     ) {
         self.vision = vision
         self.tools = tools
         self.reasoning = reasoning
         self.mtp = mtp
         self.embeddings = embeddings
+        self.fillInMiddle = fillInMiddle
         self.imageSize = imageSize
     }
 }

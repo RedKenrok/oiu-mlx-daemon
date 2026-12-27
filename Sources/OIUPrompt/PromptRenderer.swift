@@ -26,6 +26,8 @@ public struct RenderedPrompt: Sendable {
     public var snapshotPoints: [Int]
     /// True when segmented encoding fell back to one-pass tokenizing for this prompt.
     public var segmentationFallback: Bool
+    /// Tokens that end the answer to this prompt, next to the end tokens of the model.
+    public var endTokens: Set<Int> = []
 
     /// Creates a rendered prompt, defaulting `cacheKeys` to `tokens` for text-only callers.
     public init(
@@ -63,6 +65,8 @@ public struct PromptRenderer: Sendable {
     let segmentedEncoder: SegmentedEncoder?
     /// Model family conventions chosen once from the checkpoint's `config.json`.
     public let family: any ModelFamily
+    /// The family's tokens for completing in the middle, or nil when the tokenizer does not have each of them as one token.
+    let fillInMiddle: FillInMiddleTokens?
     /// Raw Jinja chat template source used by the family to check supported template variables.
     let templateSource: String
     /// Pure-Swift image placeholder geometry for expanding tokens without building MLX arrays.
@@ -114,6 +118,10 @@ public struct PromptRenderer: Sendable {
             log(warning)
         }
         self.tokenizer = tokenizer
+        fillInMiddle = detectedFamily.fillInMiddle.flatMap { tokens in
+            [tokens.prefix, tokens.suffix, tokens.middle]
+                .allSatisfy { Self.singleToken($0, in: tokenizer) != nil } ? tokens : nil
+        }
         segmentedEncoder = SegmentedEncoder(
             modelDirectory: modelDirectory, tokenizer: tokenizer, cacheDirectory: cacheDirectory)
         var tokens: [String: Jinja.Value] = [:]
@@ -180,7 +188,7 @@ public struct PromptRenderer: Sendable {
 
     /// Renders a chat request into tokens, cache keys, pending image inputs, reasoning priming state, and snapshot points.
     public func render(_ request: ChatRequest) throws -> RenderedPrompt {
-        if let rawPrompt = request.rawPrompt { return try encodeRaw(rawPrompt) }
+        if let rawPrompt = request.rawPrompt { return try renderRaw(rawPrompt, suffix: request.rawSuffix) }
         let prepared = prepareRenderContext(for: request)
         let adapted = prepared.adapted
         let text = try renderPrepared(
@@ -239,17 +247,45 @@ public struct PromptRenderer: Sendable {
             primedReasoning: primed, segmentationFallback: fellBack)
     }
 
-    /// Encodes text that a client wrote for the model itself, without the chat template.
+    /// The number of `text` when the tokenizer reads it as one token, and nil otherwise.
+    private static func singleToken(_ text: String, in tokenizer: any PromptTokenizer) -> Int? {
+        let tokens = tokenizer.encode(text: text, addSpecialTokens: false)
+        return tokens.count == 1 && tokens[0] == tokenizer.convertTokenToId(text) ? tokens[0] : nil
+    }
+
+    /// Encodes text that a client wrote for the model itself, without the chat template. With a `suffix`, the model writes the text between the two.
     ///
-    /// Special tokens in `text` count as special tokens, because editors use them to mark the text around the cursor. In chat messages they stay plain text.
-    private func encodeRaw(_ text: String) throws -> RenderedPrompt {
+    /// Special tokens in the text count as special tokens, because editors use them to mark the text around the cursor. In chat messages they stay plain text.
+    private func renderRaw(_ prompt: String, suffix: String?) throws -> RenderedPrompt {
+        var text = prompt
+        if let suffix {
+            guard let fillInMiddle else {
+                throw APIError.invalidRequest(
+                    "\"suffix\" is not supported by the model \"\(modelName)\", because it cannot complete in the middle of a text."
+                )
+            }
+            text = fillInMiddle.prompt(before: prompt, after: suffix)
+        }
         // The tokenizer adds the tokens that the model expects at the start, unless the client already wrote them.
         let hasStartToken = tokenizer.bosToken.map { !$0.isEmpty && text.hasPrefix($0) } ?? false
         let tokens = tokenizer.encode(text: text, addSpecialTokens: !hasStartToken)
         guard !tokens.isEmpty else { throw APIError.invalidRequest("\"prompt\" must hold at least one token.") }
-        let snapshot = lastLineStart(of: text, in: tokens)
-        return RenderedPrompt(
+        var snapshot: Int?
+        var endTokens: Set<Int> = []
+        // An editor can also write the tokens itself, so this looks at the text and not at `suffix`.
+        if let fillInMiddle, let gap = text.range(of: fillInMiddle.suffix), text.contains(fillInMiddle.middle),
+            let marker = Self.singleToken(fillInMiddle.suffix, in: tokenizer), let end = tokens.firstIndex(of: marker)
+        {
+            endTokens = Set(fillInMiddle.ends.compactMap { Self.singleToken($0, in: tokenizer) })
+            // The text after the cursor follows the text that changes, so the last line before the cursor counts.
+            snapshot = lastLineStart(of: String(text[..<gap.lowerBound]), in: Array(tokens[..<end]))
+        } else {
+            snapshot = lastLineStart(of: text, in: tokens)
+        }
+        var rendered = RenderedPrompt(
             tokens: tokens, primedReasoning: false, resumeLength: snapshot, snapshotPoints: snapshot.map { [$0] } ?? [])
+        rendered.endTokens = endTokens
+        return rendered
     }
 
     /// The token position where the last line of raw `text` begins, or `nil` when a token spans that place.

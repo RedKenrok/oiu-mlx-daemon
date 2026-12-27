@@ -436,6 +436,7 @@ extension Server {
             "reasoning": .bool(capabilities.reasoning),
             "mtp": .bool(capabilities.mtp),
             "embeddings": .bool(capabilities.embeddings),
+            "fill_in_middle": .bool(capabilities.fillInMiddle),
         ]
         if let imageSize = capabilities.imageSize {
             capabilitiesObject["image_size"] = imageSize.orderedJSON

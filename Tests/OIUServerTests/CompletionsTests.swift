@@ -36,6 +36,10 @@ struct CompletionsTests {
         #expect(short.messages.isEmpty)
         #expect(short.maxTokens == 16)
         #expect(!short.logprobs)
+        #expect(short.rawSuffix == nil)
+        // At the start of a file, only the text after the cursor exists.
+        let start = try Self.parse(#"{"model":"m","prompt":"","suffix":"b"}"#)
+        #expect(start.rawPrompt == "" && start.rawSuffix == "b")
 
         let full = try Self.parse(
             #"{"model":"m","prompt":"a","max_tokens":5,"logprobs":0,"temperature":0,"top_p":0.5,"top_k":3,"min_p":0.1,"seed":7,"presence_penalty":1,"frequency_penalty":0.5,"repetition_penalty":1.1,"stop":"x","stream":true,"stream_options":{"include_usage":true},"prompt_cache_key":"k"}"#
@@ -52,7 +56,7 @@ struct CompletionsTests {
     /// Each refused value gives a 400 that names its field.
     @Test(arguments: [
         ("prompt", "null"), ("prompt", #""""#), ("prompt", "[]"), ("prompt", #"["a","b"]"#), ("prompt", "[1,2]"),
-        ("prompt", "[[1,2]]"), ("suffix", #""b""#), ("suffix", "1"), ("echo", "true"), ("n", "2"), ("best_of", "2"),
+        ("prompt", "[[1,2]]"), ("suffix", "1"), ("echo", "true"), ("n", "2"), ("best_of", "2"),
         ("logprobs", "6"), ("logprobs", "true"), ("max_tokens", "0"), ("temperature", "-1"), ("stream", "1"),
         ("stream_options", "1"),
     ])
@@ -91,6 +95,81 @@ struct CompletionsTests {
         #expect(try render("ab\ncd").snapshotPoints == [4])
         #expect(try render("ab\ncd\n\n").snapshotPoints == [4])
         #expect(try render("ab\n").snapshotPoints.isEmpty)
+    }
+
+    /// Reads each of `special` as one token, numbered from 1,000, and every other scalar as one token.
+    private struct SpecialTokenizer: PromptTokenizer {
+        let special: [String]
+        func encode(text: String, addSpecialTokens: Bool) -> [Int] {
+            var tokens: [Int] = []
+            var rest = Substring(text)
+            while let next = rest.unicodeScalars.first {
+                if let index = special.firstIndex(where: rest.hasPrefix) {
+                    tokens.append(1000 + index)
+                    rest = rest.dropFirst(special[index].count)
+                } else {
+                    tokens.append(Int(next.value))
+                    rest = Substring(rest.unicodeScalars.dropFirst())
+                }
+            }
+            return tokens
+        }
+        func convertTokenToId(_ token: String) -> Int? { special.firstIndex(of: token).map { 1000 + $0 } }
+        var bosToken: String? { nil }
+        var eosToken: String? { nil }
+        var unknownToken: String? { nil }
+    }
+
+    /// Makes a renderer for a checkpoint of `modelType` whose tokenizer has the tokens `special`.
+    private static func renderer(modelType: String, special: [String]) throws -> PromptRenderer {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-fim-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        try Data("{{ messages }}".utf8).write(to: folder.appendingPathComponent("chat_template.jinja"))
+        try Data("{\"model_type\":\"\(modelType)\"}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        return try PromptRenderer(
+            modelDirectory: folder, tokenizer: SpecialTokenizer(special: special), modelName: "Alpha")
+    }
+
+    /// A `suffix` puts the model's tokens around both texts, and the answer then ends at the tokens that follow a gap.
+    @Test func putsTheSuffixInThePrompt() throws {
+        let special = ["<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>", "<|file_sep|>"]
+        let renderer = try Self.renderer(modelType: "qwen3_5", special: special)
+        /// The tokens of plain `text`.
+        func plain(_ text: String) -> [Int] { text.unicodeScalars.map { Int($0.value) } }
+
+        let request = try Self.parse(#"{"model":"m","prompt":"ab\ncd","suffix":"ef\ngh"}"#)
+        let prompt = try renderer.render(request)
+        #expect(prompt.tokens == [1000] + plain("ab\ncd") + [1001] + plain("ef\ngh") + [1002])
+        #expect(prompt.endTokens == [1000, 1001, 1002, 1003])
+        // The start of the line with the cursor, and not the last line of the text after it.
+        #expect(prompt.snapshotPoints == [4])
+
+        // An editor that writes the tokens itself gets the same prompt.
+        var written = request
+        written.rawPrompt = "<|fim_prefix|>ab\ncd<|fim_suffix|>ef\ngh<|fim_middle|>"
+        written.rawSuffix = nil
+        let same = try renderer.render(written)
+        #expect(same.tokens == prompt.tokens)
+        #expect(same.endTokens == prompt.endTokens)
+        #expect(same.snapshotPoints == prompt.snapshotPoints)
+
+        written.rawPrompt = "ab"
+        #expect(try renderer.render(written).endTokens.isEmpty)
+    }
+
+    /// A model that cannot complete in the middle gives a 400 with its name: a family without the tokens, and a tokenizer that lacks one.
+    @Test(arguments: [
+        ("llama", ["<|fim_prefix|>", "<|fim_suffix|>", "<|fim_middle|>"]),
+        ("qwen3_5", ["<|fim_prefix|>", "<|fim_suffix|>"]),
+    ])
+    func refusesTheSuffixWithoutTheTokens(modelType: String, special: [String]) throws {
+        let renderer = try Self.renderer(modelType: modelType, special: special)
+        let request = try Self.parse(#"{"model":"m","prompt":"a","suffix":"b"}"#)
+        let error = #expect(throws: APIError.self) { try renderer.render(request) }
+        #expect(error?.status == 400)
+        #expect(error?.message.contains("suffix") == true)
+        #expect(error?.message.contains("Alpha") == true)
     }
 
     /// Sends two pieces and the end through a response, and returns the JSON objects it wrote.

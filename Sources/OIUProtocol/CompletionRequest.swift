@@ -25,8 +25,10 @@ public enum CompletionRequest {
             throw APIError.invalidRequest("Missing \"model\".")
         }
         let prompt = try parsePrompt(json["prompt"])
-        if let suffix = try ChatRequest.optionalString(json["suffix"], named: "suffix"), !suffix.isEmpty {
-            throw APIError.invalidRequest("\"suffix\" must be empty; completing in the middle is not supported.")
+        let suffix = try ChatRequest.optionalString(json["suffix"], named: "suffix") ?? ""
+        // At the start of a file there is no text before the cursor, only after it.
+        guard !(prompt.isEmpty && suffix.isEmpty) else {
+            throw APIError.invalidRequest("\"prompt\" must not be empty.")
         }
         if try ChatRequest.optionalBool(json["echo"], named: "echo") == true {
             throw APIError.invalidRequest("\"echo\" must be false; repeating the prompt is not supported.")
@@ -59,7 +61,8 @@ public enum CompletionRequest {
             promptCacheKey: try ChatRequest.optionalString(json["prompt_cache_key"], named: "prompt_cache_key"),
             logprobs: topLogprobs != nil,
             topLogprobs: topLogprobs,
-            rawPrompt: prompt)
+            rawPrompt: prompt,
+            rawSuffix: suffix.isEmpty ? nil : suffix)
     }
 
     /// Reads `prompt`, which is a string or a list with one string.
@@ -76,7 +79,6 @@ public enum CompletionRequest {
             throw APIError.invalidRequest(
                 "\"prompt\" must be a string or a list with one string; token numbers are not supported.")
         }
-        guard !text.isEmpty else { throw APIError.invalidRequest("\"prompt\" must not be empty.") }
         return text
     }
 }

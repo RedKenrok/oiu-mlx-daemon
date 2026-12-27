@@ -14,6 +14,7 @@ public struct Qwen35Family: ModelFamily, Equatable, Sendable {
     public var displayName: String { "Qwen3.5 / Qwen3.8" }
     public var reasoningDelimiters: ReasoningDelimiters? { ReasoningDelimiters(start: "<think>", end: "</think>") }
     public var preferredToolCallFormat: String { "qwen3_5" }
+    public var fillInMiddle: FillInMiddleTokens? { .qwen }
 
     /// Returns the Qwen3.5 XML opening tool-call prefix for forced `tool_choice`.
     public func forcedToolCallPrefix(named toolName: String?) -> String {

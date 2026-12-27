@@ -651,6 +651,19 @@ oiu's greedy answers to three images, scored by oMLX 0.8.8 on the same weights (
 
 Muse Glimmer is scored by oMLX 0.8.9. Some answers miss the strict check at a few positions. The mean differences are small, and the one changed top token of Muse Glimmer has a lead of only 0.25. Nothing points to an error in the image path. An image above uio's size limit is made smaller on arrival, which costs 33 to 45% fewer tokens, and the answers kept the text, the colours and the shapes.
 
+### Completing in the middle of code
+
+Each model filled the same 10 gaps in oiu's own Swift, shell and Markdown files through `suffix` in `/v1/completions`, at temperature 0 with at most 160 tokens (Mac mini (M6, 32 GB), 27 December 2026). The prompts have 994 to 6,063 tokens. "Same text" ignores spaces and line breaks at the ends. A different text can still be right, so the last column says more about the use in an editor.
+
+| Model | Same text | Ended by itself | What the other answers look like |
+|---|---|---|---|
+| Qwen3.8-27B-OptiQ-4bit | 4 | 10 | Fit in the place, with other names or words |
+| Qwen3.5-9B-OptiQ-4bit | 0 | 7 | Mostly fit in the place, with wrong details |
+| Qwen3.5-4B-OptiQ-4bit | 0 | 4 | Often repeat the text after the gap |
+| Qwen4-35B-A3B-oQ4e-mtp | 1 | 6 | Repeat the start of the line, and write on past the gap |
+
+oiu does not offer `suffix` for Qwen4 for this reason. Its model card does not describe the order of the tokens. The order with the text after the gap first, and a file name before the text, did not help.
+
 ### Embeddings
 
 `/v1/embeddings` against `mlx_embeddings` 0.1.0 on the Mac mini (M6, 32 GB) (22 December 2026). All three models pass:

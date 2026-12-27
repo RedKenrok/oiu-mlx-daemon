@@ -127,4 +127,21 @@ struct ModelFamilyTests {
         #expect(capabilities.imageSize?.minPixels == 4_096)
         #expect(capabilities.imageSize?.maxPixels == 1_280 * 32 * 32)
     }
+
+    /// A model completes in the middle only when its family was checked and its tokenizer names all three tokens.
+    @Test(arguments: [
+        ("qwen3_5", true, true), ("qwen3_5", false, false), ("qwen4", true, false), ("gemma3", true, false),
+    ])
+    func fillInMiddleNeedsFamilyAndTokens(modelType: String, hasTokens: Bool, isSupported: Bool) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-fam-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("{\"model_type\":\"\(modelType)\"}".utf8).write(to: directory.appendingPathComponent("config.json"))
+        let contents = ["<|fim_prefix|>", "<|fim_suffix|>"] + (hasTokens ? ["<|fim_middle|>"] : [])
+        let tokens = contents.map { "{\"content\":\"\($0)\"}" }.joined(separator: ",")
+        try Data("{\"added_tokens\":[\(tokens)]}".utf8).write(to: directory.appendingPathComponent("tokenizer.json"))
+        var config = Configuration()
+        config.model = directory.path
+        #expect(ModelCatalog.capabilities(for: config).fillInMiddle == isSupported)
+    }
 }
