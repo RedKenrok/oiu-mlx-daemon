@@ -330,6 +330,9 @@ struct ForcedPrefixLogitProcessor: LogitProcessor {
         self.reasoningGate = ReasoningGate(delimiters: delimiters, primedInside: primedInsideReasoning)
     }
 
+    /// Lets the drafts of a round be checked together once nothing is left to force. Before that, each draft can change what the next one may be.
+    var supportsDraftReplay: Bool { nextIndex >= prefixTokens.count }
+
     mutating func prompt(_ prompt: MLXArray) {}
 
     /// Forces `prefixTokens[nextIndex]` once outside reasoning, and leaves all later steps untouched.

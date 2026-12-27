@@ -366,6 +366,19 @@ On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.
 
 The answers are the same. The edit gains 3 to 7%, because its steps hold many copied tokens. At the default sampling, each answer differs, and the difference in speed is smaller than the spread between answers.
 
+### Drafts with forced tool calls and JSON output
+
+Requests with a forced tool call or `response_format` also use drafts. The model's scores are limited to the allowed tokens before a draft is accepted, so the output keeps to the schema. Decode in tokens per second on the Mac mini (M6, 32 GB), at temperature 0 without reasoning (27 December 2026, two runs each):
+
+| Request | Qwen4-35B-A3B without drafts | With drafts | Qwen3.8-27B without drafts | With drafts | Qwen3.5-4B without drafts | With drafts |
+|---|---|---|---|---|---|---|
+| `tool_choice` `required`, writes a file | 41.8 to 44.0 | 65.8 to 66.6 | 7.8 to 7.9 | 14.2 to 14.4 | 42.1 | 76.3 to 79.6 |
+| Named tool, writes a file | 42.5 to 43.3 | 66.2 | 7.7 to 7.8 | 14.0 to 14.4 | 41.9 to 42.0 | 77.8 to 78.4 |
+| Named tool with a list of objects | 41.0 to 42.3 | 65.1 to 67.2 | 7.7 to 7.8 | 16.1 | 40.8 to 41.2 | 96.4 to 99.8 |
+| JSON schema with 15 objects | 41.1 to 42.0 | 58.3 to 59.4 | 7.7 to 7.8 | 14.3 | 41.4 | 69.2 to 73.3 |
+
+A forced call is as fast as the same call with `tool_choice` `auto`. Six of the twelve answers are the same with and without drafts. The other six split at words that mean nearly the same, such as a population of 5.4 or 5.5 million. That fits a near tie between two tokens, which wider steps can turn. All answers that ended within 600 tokens keep to their schema.
+
 ### Fused projections in the Qwen3.5 drafter
 
 Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `qwen35/fused-projections` does for the target model, gives no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.

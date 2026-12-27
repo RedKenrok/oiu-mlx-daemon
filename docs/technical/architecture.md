@@ -114,7 +114,7 @@ The linear attention layers of Qwen4 and Qwen3.5/Qwen3.8 keep a recurrent state,
 
 When the engine loads, it runs a short prompt and then steps of several widths, so the first copy does not wait for its kernels to compile. The prompt comes first, because a step of several tokens on an empty cache changed the later answers of Qwen4, for a reason not yet found.
 
-Requests with a repetition or presence penalty still use the head: `WholePromptProcessor` shows the penalty the whole prompt, so a verify step applies the same penalties as single-token decoding. It also passes on `supportsDraftReplay`, so all drafts of a step are checked with one read from the GPU. A thinking budget does not support this, and then each draft is checked on its own. The SSD cache stores the head's cache too.
+Requests with a repetition or presence penalty still use the head: `WholePromptProcessor` shows the penalty the whole prompt, so a verify step applies the same penalties as single-token decoding. It also passes on `supportsDraftReplay`, so all drafts of a step are checked with one read from the GPU. A thinking budget does not support this, and then each draft is checked on its own. The SSD cache stores the head's cache too. Requests with a forced tool call or JSON output use drafts too. Their processors must see each kept token before they can judge the next one, so those drafts are checked one by one. After the forced opening of a call without a schema, nothing is left to limit, and the drafts are checked together again.
 
 ## SSD cache
 

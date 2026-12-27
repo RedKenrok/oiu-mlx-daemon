@@ -40,4 +40,4 @@ Time `process` and `ensureSize` in a unit test with made-up scores. This needs a
 
 ## Related work
 
-[Drafts inside JSON](constrained-requests-lose-drafts.md) need this work first.
+Drafts are on for these requests, and each checked token pays this cost. With drafts, Qwen4 writes 58 to 59 tokens per second under a JSON schema, against 66 in a forced call with free text ([measured](../technical/performance.md#drafts-with-forced-tool-calls-and-json-output)).
