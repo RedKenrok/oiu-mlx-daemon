@@ -615,8 +615,13 @@ public actor OpenAIResponsesResponse: GenerationResponse {
     /// Finishes the response with `completed` or `incomplete` (`max_output_tokens`) and usage counters.
     @discardableResult
     public func finish(_ summary: GenerationSummary) async -> String {
+        let isIncomplete = summary.isCutOff
+        if isIncomplete, case .toolCall = openItem {
+            // Clients run a call when its item is done, so an unfinished call gets no `done` events and no place in the output.
+            openItem = nil
+            openItemText = ""
+        }
         await closeOpenItem()
-        let isIncomplete = summary.finish == .length || summary.finish == .loop
         // uio requires at least one output item in a completed response, so emit an empty assistant message if nothing was generated.
         if finishedOutput.isEmpty && !isIncomplete {
             await emitEmptyAssistantMessage()
@@ -641,7 +646,7 @@ public actor OpenAIResponsesResponse: GenerationResponse {
         } else {
             await writer.json(status: 200, finalResponse)
         }
-        return toolCallCount > 0 ? "tool_calls" : isIncomplete ? "length" : "stop"
+        return isIncomplete ? "length" : toolCallCount > 0 ? "tool_calls" : "stop"
     }
 
     /// Sends a Responses error either as a `response.failed` SSE event (after headers went out) or as an OpenAI HTTP error response.

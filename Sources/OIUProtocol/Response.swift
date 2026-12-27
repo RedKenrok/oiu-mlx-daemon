@@ -102,6 +102,9 @@ public struct GenerationSummary: Sendable {
     /// What the cache did, for the log line: miss, hit, branch, or disk.
     public var cache: String { cacheDecision.rawValue }
 
+    /// Whether something other than the model ended the generation, so that its last tool call can be unfinished.
+    public var isCutOff: Bool { finish != .stop }
+
     /// Creates a generation summary with optional initial values.
     public init(
         promptTokens: Int = 0, generatedTokens: Int = 0, reasoningTokens: Int = 0,
@@ -248,15 +251,7 @@ public actor ChatResponse: GenerationResponse {
                 ])
                 await send(delta: ["tool_calls": .array([startCall])])
             } else {
-                if let previous = activeToolCall {
-                    toolCalls.append(
-                        .object([
-                            "index": .int(previous.index), "id": .string(previous.id), "type": "function",
-                            "function": .object([
-                                "name": .string(previous.name), "arguments": .string(previous.arguments),
-                            ]),
-                        ]))
-                }
+                keepActiveToolCall()
                 activeToolCall = (index, id, name, "")
             }
         case .toolCallArgumentsDelta(let index, let delta):
@@ -272,24 +267,26 @@ public actor ChatResponse: GenerationResponse {
                 activeToolCall = active
             }
         case .toolCallFinish:
-            if !stream, let active = activeToolCall {
-                activeToolCall = nil
-                toolCalls.append(
-                    .object([
-                        "index": .int(active.index), "id": .string(active.id), "type": "function",
-                        "function": .object([
-                            "name": .string(active.name), "arguments": .string(active.arguments),
-                        ]),
-                    ]))
-            }
+            keepActiveToolCall()
         }
+    }
+
+    /// Moves the open call of a single JSON response, if there is one, to the finished calls.
+    private func keepActiveToolCall() {
+        guard let active = activeToolCall else { return }
+        activeToolCall = nil
+        toolCalls.append(
+            .object([
+                "index": .int(active.index), "id": .string(active.id), "type": "function",
+                "function": .object(["name": .string(active.name), "arguments": .string(active.arguments)]),
+            ]))
     }
 
     /// Sends the end of the response and returns the finish reason it used.
     @discardableResult
     public func finish(_ summary: GenerationSummary) async -> String {
-        let isLength = summary.finish == .length || summary.finish == .loop
-        let finishReason: String = toolCallCount > 0 ? "tool_calls" : isLength ? "length" : "stop"
+        // A cut-off wins over tool calls, so that no client runs the calls of an unfinished response.
+        let finishReason: String = summary.isCutOff ? "length" : toolCallCount > 0 ? "tool_calls" : "stop"
         let usage: OrderedJSON = .object([
             "prompt_tokens": .int(summary.promptTokens),
             "completion_tokens": .int(summary.generatedTokens),
@@ -304,15 +301,10 @@ public actor ChatResponse: GenerationResponse {
             await writer.end()
             return finishReason
         }
-        if !stream, let active = activeToolCall {
+        if summary.isCutOff {
             activeToolCall = nil
-            toolCalls.append(
-                .object([
-                    "index": .int(active.index), "id": .string(active.id), "type": "function",
-                    "function": .object([
-                        "name": .string(active.name), "arguments": .string(active.arguments),
-                    ]),
-                ]))
+        } else {
+            keepActiveToolCall()
         }
         var message: OrderedObject = [
             "role": "assistant", "content": content.isEmpty && !toolCalls.isEmpty ? .null : .string(content),

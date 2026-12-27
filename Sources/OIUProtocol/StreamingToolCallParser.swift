@@ -386,9 +386,24 @@ public struct StreamingToolCallParser: Sendable {
         return events
     }
 
-    /// Flushes any buffered partial text or closes an in-progress tool call when generation ends.
-    public mutating func finish() -> [EngineEvent] {
+    /// Flushes any buffered partial text when generation ends, and closes an open tool call when the model ended the response itself.
+    ///
+    /// `cutOff` says that something else ended the generation, such as the token limit. The rest of an open call is then unknown, so the call gets no closing text and no `.toolCallFinish`: half a command must not become valid JSON.
+    public mutating func finish(cutOff: Bool = false) -> [EngineEvent] {
         var events: [EngineEvent] = []
+        if cutOff {
+            switch state {
+            case .normal, .header: break
+            case .jsonBuffered(let buffer):
+                // No call has started for the client yet, so the text is still plain content.
+                events.append(.content(Self.openTag + buffer))
+                state = .normal
+                return events
+            default:
+                state = .normal
+                return events
+            }
+        }
         switch state {
         case .normal:
             if !normalHoldback.isEmpty {
