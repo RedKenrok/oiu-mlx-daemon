@@ -82,6 +82,7 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [common/eight-bit-list-caches](mlx-swift-lm/common/eight-bit-list-caches.md) | [MIT](LICENSE-MIT) | Gives the keys and values in a `CacheList` 8-bit caches when the other caches in it declare that they stay 16-bit (`kv_bits = 8`). |
 | [qwen4/8-bit-key-value-cache](mlx-swift-lm/qwen4/8-bit-key-value-cache.md) | [Apache-2.0](LICENSE-APACHE) | Lets the Qwen4 prompt and decode attention kernels read 8-bit keys and values from a `QuantizedKVCache`, and marks the indexer keys as 16-bit. |
 | [common/map-unaligned-tables](mlx-swift-lm/common/map-unaligned-tables.md) | [MIT](LICENSE-MIT) | Keeps the Qwen4 lookup tables in the checkpoint file at any byte offset, instead of copying 7.5 GB of them to a temporary file on every load. |
+| [common/top-k-from-best-blocks](mlx-swift-lm/common/top-k-from-best-blocks.md) | [MIT](LICENSE-MIT) | Finds the `top_k` best tokens in a few blocks of the vocabulary, instead of sorting all tokens twice per row. |
 
 ## mlx
 

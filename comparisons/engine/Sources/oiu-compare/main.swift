@@ -496,6 +496,34 @@ func products(_ arguments: Arguments) throws {
     }
 }
 
+// MARK: - Sampler
+
+/// Times the default sampling of Qwen (temperature 1, top-p 0.95, top-k 20) on made-up scores, without a model. "rows" is the number of tokens in the step.
+func sampler(_ arguments: Arguments) {
+    let vocabulary = arguments.int("vocabulary", default: 248_320)
+    let sampler = TopPSampler(temperature: 1, topP: 0.95, topK: 20, seed: 1)
+    /// The median time of 60 runs, after 10 runs that compile the kernels.
+    func median(_ body: () -> MLXArray) -> Double {
+        var times: [Double] = []
+        for round in 0 ..< 70 {
+            let start = ContinuousClock.now
+            eval(body())
+            let duration = start.duration(to: .now)
+            if round >= 10 { times.append(Double(duration.components.attoseconds) / 1e15) }
+        }
+        return times.sorted()[30]
+    }
+    for rows in (arguments.values["rows"] ?? "1,2,8,16").split(separator: ",").compactMap({ Int($0) }) {
+        // Scores with a few clear candidates, as a model gives them.
+        let logits = MLXRandom.normal([rows, vocabulary], key: MLXRandom.key(7)) * 3
+        eval(logits)
+        print(
+            String(
+                format: "{\"rows\":%d,\"distribution_ms\":%.3f,\"sample_ms\":%.3f}",
+                rows, median { sampler.logProbabilities(logits: logits) }, median { sampler.sample(logits: logits) }))
+    }
+}
+
 // MARK: - Main
 
 let commandLine = CommandLine.arguments
@@ -507,5 +535,6 @@ case "sequence": try await sequence(arguments)
 case "products": try products(arguments)
 case "ssd-read": try ssdRead(arguments)
 case "gpu-wait": gpuWait(arguments)
-default: print("usage: oiu-compare render|logits|sequence|products|ssd-read|gpu-wait --name value ...")
+case "sampler": sampler(arguments)
+default: print("usage: oiu-compare render|logits|sequence|products|ssd-read|gpu-wait|sampler --name value ...")
 }

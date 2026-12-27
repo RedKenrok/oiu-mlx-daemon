@@ -382,6 +382,19 @@ Requests with a forced tool call or `response_format` also use drafts. The model
 
 A forced call is as fast as the same call with `tool_choice` `auto`. Six of the twelve answers are the same with and without drafts. The other six split at words that mean nearly the same, such as a population of 5.4 or 5.5 million. That fits a near tie between two tokens, which wider steps can turn. All answers that ended within 600 tokens keep to their schema.
 
+### Sampling with top-k
+
+Requests that sample with `top_k` sort only a few blocks of the vocabulary (`common/top-k-from-best-blocks`). Without the patch, each row sorts all 248,320 scores twice. Decode at temperature 1, `top_p` 0.95 and `top_k` 20 on the Mac mini (M6, 32 GB) (27 December 2026, three seeds, two runs each). The answers of the two builds differ, so the time per model step is the fairer number:
+
+| Model | Request | Tokens/s, full sort | Tokens/s, blocks | Median step, full sort | Median step, blocks |
+|---|---|---|---|---|---|
+| Qwen4-35B-A3B | Story | 47.2 to 51.4 | 49.1 to 53.1 | 31.8 ms | 29.3 ms |
+| Qwen4-35B-A3B | Edit | 110.5 to 118.7 | 124.9 to 136.7 | 126.3 ms | 113.0 ms |
+| Qwen3.5-4B | Story | 54.1 to 56.7 | 57.0 to 60.2 | 29.8 ms | 28.3 ms |
+| Qwen3.5-4B | Edit | 228.8 to 245.4 | 175.8 to 339.2 | 49.5 ms | 38.2 ms |
+
+Edits gain most, because their steps hold many copied tokens. The lowest value of the Qwen3.5-4B edits comes from an answer with fewer accepted copies.
+
 ### Fused projections in the Qwen3.5 drafter
 
 Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `qwen35/fused-projections` does for the target model, gives no gain on the Mac mini (M6, 32 GB): the best runs differ by at most 0.7% on the 4B, 9B and 27B models. So the drafters keep separate projections.

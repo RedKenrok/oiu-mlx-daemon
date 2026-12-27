@@ -1,13 +1,13 @@
 # Performance review
 
-These reports describe 18 performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
+These reports describe performance problems in oiu and in the patched `vendor/` code, with possible solutions. One more file lists [smaller costs](smaller-costs.md). Each report names related work that touches the same code.
 
 **The evidence comes from reading code, not from running models.** Each number says whether it is measured (from [performance](../technical/performance.md), a patch note or an upstream pull request), calculated, or a guess. Measure a problem before you build a solution for it. Line numbers refer to commit `ac1c064` with all patches applied.
 
 ## Recommended order
 
 1. **A small change:** [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
-2. **Larger work with a wide effect:** [sampling](sampling-sorts-the-vocabulary-twice.md) and [the reserved answer](answer-reservation-evicts-conversations.md).
+2. **Larger work with a wide effect:** [the reserved answer](answer-reservation-evicts-conversations.md).
 3. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
 The other reports matter mainly for one model, one setting or one kind of request.
@@ -35,7 +35,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | Report | Expected impact | Change |
 | --- | --- | --- |
 | [A thinking budget makes MTP check its drafts one by one](thinking-budget-disables-batched-verification.md) | Low with a thinking budget, none otherwise | Small to medium |
-| [Default sampling sorts the whole vocabulary twice per row](sampling-sorts-the-vocabulary-twice.md) | Medium to high for sampled requests | Medium |
 | [Copying from the conversation works only with an MTP head](copies-need-a-draft-head.md) | Not measured for edits on models without a head, none for prose | Medium |
 | [JSON constraints do much CPU work per token](json-constraint-cost-per-token.md) | Low to medium | Medium |
 | [The pinned MLX has a known slowdown per operation](mlx-overhead-per-operation.md) | Low to medium for decode | Medium |

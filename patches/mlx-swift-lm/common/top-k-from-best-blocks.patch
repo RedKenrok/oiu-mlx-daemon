@@ -1,0 +1,128 @@
+diff --git a/Libraries/MLXLMCommon/Evaluate.swift b/Libraries/MLXLMCommon/Evaluate.swift
+index f922f35..13fab5c 100644
+--- a/Libraries/MLXLMCommon/Evaluate.swift
++++ b/Libraries/MLXLMCommon/Evaluate.swift
+@@ -608,12 +608,73 @@ public struct TopPSampler: LogitDistributionSampler {
+ 
+     fileprivate func sample(logProbabilities: MLXArray) -> MLXArray {
+         withRandomState(randomState) {
+-            categorical(filtered(logProbabilities) * (1 / temp))
++            if let best = bestTokens(logProbabilities) {
++                let drawn = categorical(best.logProbabilities * (1 / temp))
++                return takeAlong(best.tokens, drawn.expandedDimensions(axis: -1), axis: -1)
++                    .squeezed(axis: -1)
++            }
++            return categorical(filtered(logProbabilities) * (1 / temp))
+         }
+     }
+ 
+     public func logProbabilities(logits: MLXArray) -> MLXArray {
+-        logSoftmax(filtered(logSoftmax(logits.asType(.float32))) * (1 / temp))
++        let logProbabilities = logSoftmax(logits.asType(.float32))
++        if let best = bestTokens(logProbabilities) {
++            return putAlong(
++                MLXArray.full(logits.shape, values: negInf), best.tokens,
++                values: logSoftmax(best.logProbabilities * (1 / temp)), axis: -1)
++        }
++        return logSoftmax(filtered(logProbabilities) * (1 / temp))
++    }
++
++    /// The number of neighbouring tokens that ``bestTokens(_:)`` first reduces to their maximum.
++    static let blockSize = 512
++
++    /// The `topK` best tokens of each row, best first, with `-inf` for those that `topP` or
++    /// `minP` leaves out. `nil` without `topK`, or when it is too large for this method.
++    ///
++    /// Sorting the whole vocabulary to keep a few tokens is slow, and MLX also runs
++    /// `argPartition` as a full sort on the GPU. A token among the `topK` best can only be in one of
++    /// the `topK` blocks with the highest maximum, so only those blocks are sorted.
++    private func bestTokens(_ rows: MLXArray) -> (tokens: MLXArray, logProbabilities: MLXArray)? {
++        let vocabularySize = rows.dim(-1)
++        let blockCount = vocabularySize / Self.blockSize
++        guard let topK, topK < blockCount else { return nil }
++        let leading = Array(rows.shape.dropLast())
++
++        let blocked = blockCount * Self.blockSize
++        let blocks = rows[.ellipsis, ..<blocked].reshaped(leading + [blockCount, Self.blockSize])
++        let bestBlocks = argSort(-blocks.max(axis: -1), axis: -1)[.ellipsis, ..<topK]
++            .asType(.int32)
++        var candidates = takeAlong(blocks, bestBlocks.expandedDimensions(axis: -1), axis: -2)
++            .reshaped(leading + [topK * Self.blockSize])
++        // The tokens after the last whole block always take part.
++        if blocked < vocabularySize {
++            candidates = concatenated([candidates, rows[.ellipsis, blocked...]], axis: -1)
++        }
++
++        let order = argSort(-candidates, axis: -1)[.ellipsis, ..<topK].asType(.int32)
++        let kept = takeAlong(candidates, order, axis: -1)
++        let size = Int32(Self.blockSize)
++        let slot = minimum(floorDivide(order, size), Int32(topK - 1))
++        let tokens = MLX.where(
++            order .< Int32(topK * Self.blockSize),
++            takeAlong(bestBlocks, slot, axis: -1) * size + order % size,
++            order + Int32(blocked - topK * Self.blockSize))
++
++        // `topP` keeps a token when the better ones together stay below it. `minP` compares with
++        // the best token, which comes first.
++        var logProbabilities = kept
++        if let topP {
++            let probabilities = exp(kept)
++            let better = cumsum(probabilities, axis: -1) - probabilities
++            logProbabilities = MLX.where(better .< topP, logProbabilities, negInf)
++        }
++        if let minP {
++            logProbabilities = MLX.where(
++                kept .>= kept[.ellipsis, ..<1] + log(minP), logProbabilities, negInf)
++        }
++        return (tokens.asType(.uint32), logProbabilities)
+     }
+ 
+     /// The log probabilities with the filtered tokens at `-inf`.
+diff --git a/Tests/MLXLMTests/SampleTests.swift b/Tests/MLXLMTests/SampleTests.swift
+index 70ca66f..d49d24a 100644
+--- a/Tests/MLXLMTests/SampleTests.swift
++++ b/Tests/MLXLMTests/SampleTests.swift
+@@ -88,6 +88,43 @@ public class SampleTests: XCTestCase {
+         XCTAssertEqual(frequency(counts, token: 3, draws: draws), 0.3333, accuracy: 0.06)
+     }
+ 
++    /// Checks that sorting only the best blocks gives the same distribution as sorting every token.
++    func testTopKOfLargeVocabularyMatchesFullSort() {
++        // Whole blocks only, and with tokens after the last whole block.
++        for vocabulary in [16_384, 16_384 + 77] {
++            let logits = MLXRandom.normal([3, vocabulary], key: MLXRandom.key(5)) * 3
++            // The best tokens of the last row are at both ends of the vocabulary.
++            logits[2, 0] = MLXArray(20 as Float)
++            logits[2, vocabulary - 1] = MLXArray(20.5 as Float)
++            // A limit on the output can leave fewer tokens than `topK`.
++            logits[1, 3...] = MLXArray(-Float.infinity)
++            for (topP, minP) in [(1, 0), (0.95, 0), (0.5, 0), (1, 0.2), (0.9, 0.05)] as [(Float, Float)] {
++                let sampler = TopPSampler(temperature: 0.7, topP: topP, topK: 20, minP: minP)
++                let result = exp(sampler.logProbabilities(logits: logits))
++
++                let sorted = argSort(-logits, axis: -1)
++                let probabilities = takeAlong(softmax(logits, axis: -1), sorted, axis: -1)
++                let better = cumsum(probabilities, axis: -1) - probabilities
++                let kept =
++                    (better .< topP) .&& (probabilities .>= probabilities[0..., ..<1] * minP)
++                    .&& (MLXArray(0 ..< vocabulary) .< 20)
++                let scores = MLX.where(
++                    kept, takeAlong(logits, sorted, axis: -1), MLXArray(-Float.infinity))
++                let expected = putAlong(
++                    MLXArray.zeros(logits.shape), sorted, values: softmax(scores / 0.7, axis: -1),
++                    axis: -1)
++                XCTAssertLessThan(
++                    abs(result - expected).max().item(Float.self), 1e-5,
++                    "vocabulary \(vocabulary), top-p \(topP), min-p \(minP)")
++
++                let drawn = sampler.sample(logits: logits)
++                XCTAssertEqual(drawn.shape, [3])
++                let chance = takeAlong(result, drawn.expandedDimensions(axis: -1), axis: -1)
++                XCTAssertGreaterThan(chance.min().item(Float.self), 0)
++            }
++        }
++    }
++
+     func testMinPSamplerKeepsOnlyHighProbabilityToken() {
+         let sampler = TopPSampler(temperature: 1.0, minP: 0.95)
+         let logits = MLXArray([0.0 as Float, 0.0 as Float, 4.0 as Float])[.newAxis, .ellipsis]
