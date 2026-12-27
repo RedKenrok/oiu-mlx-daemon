@@ -181,6 +181,13 @@ public struct ModelCatalog: Sendable {
             model.contextWindow = limit
             model.sources["context_window"] = "checkpoint"
         }
+        // Only the built-in default follows the model. A value that the user set always wins.
+        if (model.sources["prefill_step_size"] ?? "default") == "default", isLargeDenseModel(folder),
+            model.prefillStepSize > Configuration.largeDensePrefillStepSize
+        {
+            model.prefillStepSize = Configuration.largeDensePrefillStepSize
+            model.sources["prefill_step_size"] = "large dense model"
+        }
         if model.temperature == nil {
             let fallback = declaredTemperature(modelDirectory: folder)
             model.sources["temperature"] = fallback == nil ? "default" : "generation_config.json"
@@ -196,14 +203,28 @@ public struct ModelCatalog: Sendable {
         return (values["temperature"] as? NSNumber)?.doubleValue
     }
 
-    /// Reads the text model's position limit from config.json, which multimodal checkpoints keep in text_config.
+    /// Reads the text model's position limit from config.json.
     public static func declaredContextLimit(_ folder: URL) -> Int? {
+        declaredTextNumber("max_position_embeddings", folder)
+    }
+
+    /// Whether every token passes through the same wide layers: a hidden size of at least 5,120 and no experts.
+    ///
+    /// The products of such a model take far more than four times as long for 2,048 rows as for 512 rows. The experts of a mixture-of-experts model are the opposite case, because a longer prompt step gives each expert more rows.
+    static func isLargeDenseModel(_ folder: URL) -> Bool {
+        guard let hiddenSize = declaredTextNumber("hidden_size", folder), hiddenSize >= 5120 else { return false }
+        return ["num_experts", "num_local_experts", "n_routed_experts", "num_experts_per_tok"]
+            .allSatisfy { declaredTextNumber($0, folder) == nil }
+    }
+
+    /// Reads a positive number of the text model from config.json, which multimodal checkpoints keep in text_config.
+    private static func declaredTextNumber(_ key: String, _ folder: URL) -> Int? {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("config.json")),
             let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
         let text = values["text_config"] as? [String: Any]
-        let limit = (text?["max_position_embeddings"] ?? values["max_position_embeddings"]) as? NSNumber
-        return limit.map(\.intValue).flatMap { $0 > 0 ? $0 : nil }
+        let number = (text?[key] ?? values[key]) as? NSNumber
+        return number.map(\.intValue).flatMap { $0 > 0 ? $0 : nil }
     }
 
     /// Requests may use the alias, the folder name or its lowercase spelling.

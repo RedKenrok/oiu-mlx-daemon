@@ -50,7 +50,7 @@ SETTINGS: [--config FILE] [--model DIR | --models-directory DIR] [--model-id NAM
 | `models` | List each checkpoint offline: the ID that `/v1/models` lists, every name a request may use, the path and the served context limit. With `template NAME`, reads `base_model` from the checkpoint's `README.md`, downloads only its published `chat_template.jinja` from Hugging Face (with a 15-second timeout and 1 MiB size limit) into the config directory's `templates/` folder (leaving the checkpoint folder unchanged), and sets `models.FOLDER.chat_template`. |
 | `doctor` | Check model files, writable directories, socket path length, HTTPS/HTTP files, resolved addresses, stale fixed IPs, certificate days left, sibling `oiud` parity (`sibling_daemon`), and whether the installed LaunchAgent program matches this `oiu` binary. This does not load weights. Add `--live` to request `/health` and `/v1/models` through the socket. This can wake the service. |
 | `remote` | Enable HTTPS (`--local`, `--lan [--bonjour]`, or `--tailscale`), inspect active listeners and certificate metadata (`status`, never printing keys), renew the certificate in place (`renew`), manage per-device named keys (`keys list`, `keys add LABEL`, `keys revoke LABEL`), or turn off all network listeners (`disable`). If reinstalling the LaunchAgent fails, the previous settings file is restored when nothing else edited it meanwhile. |
-| `settings` | List settings and their sources. Each checkpoint also gets rows with its effective `model_id`, `context_window` and `temperature`. The source names the place the value came from: `LaunchAgent` (a saved flag), the settings file, a `[models."FOLDER"]` table, `checkpoint limit in config.json`, `generation_config.json`, `folder name` or `default`. `describe` adds explanations. `get KEY` shows one setting. |
+| `settings` | List settings and their sources. Each checkpoint also gets rows with its effective `model_id`, `context_window` and `temperature`. The source names the place the value came from: `LaunchAgent` (a saved flag), the settings file, a `[models."FOLDER"]` table, `checkpoint limit in config.json`, `generation_config.json`, `folder name`, `default for large dense models` or `default`. A checkpoint also gets a row for `prefill_step_size` when its default differs from that of the Mac. `describe` adds explanations. `get KEY` shows one setting. |
 | `settings set`, `settings unset` | Edit plain single-line TOML settings atomically. Per-model profile keys are validated in both single-model and directory mode; model discovery runs only when `model`, `models_directory` or a `models.*` key is edited. Symlinked config files and config folders are preserved when the link and its target path are owned by the user or root and not writable by group or others. Setting a key to its current value leaves the file untouched and reports `unchanged`. Use multiple key and value pairs to set the HTTPS port and required files together. Edit legacy JSON, quoted keys and multiline values by hand. |
 | `cache list`, `cache clear` | Report bytes by model fingerprint (plus recorded requests and derived tokenizers) or delete stored prompt caches, recorded requests, and derived tokenizers for all models. Clearing requires the daemon lock so it never races an active daemon. |
 | `env` | Print shell export lines for `eval "$(oiu env)"`: `OIU_SOCKET`, plus `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` when loopback HTTP is enabled. Without loopback HTTP it prints `OIU_SOCKET` and a comment explaining how HTTP clients can connect. With `--json`, returns the structured values and `endpoint_file` path. |
@@ -112,7 +112,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | Key | Flag | Default | Reload | Meaning |
 |---|---|---|---|---|
 | `queue_size` | `--queue-size` | 32 | live | Waiting requests allowed besides the active request. |
-| `prefill_step_size` | `--prefill-step-size` | 512, or 2048 on a Mac with 32 GB or more | live | Prompt tokens processed per forward pass during prefill. |
+| `prefill_step_size` | `--prefill-step-size` | 512, or 2048 on a Mac with 32 GB or more (512 for large dense models) | live | Prompt tokens processed per forward pass during prefill. |
 | `cache_memory_mb` | `--cache-memory-mb` | 512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+) | live | Memory in MiB for older prompt caches besides the most recent conversation. |
 | `snapshot_interval` | `--snapshot-interval` | 16384 | live | Tokens between extra snapshots during long prefills; zero disables them. |
 | `mtp` | `--mtp` | true | restart | Draft tokens with the checkpoint's MTP head when one is present. |
@@ -127,6 +127,8 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `keep_warm_on_battery` | `--keep-warm-on-battery` | true | live | Run keep-warm GPU ticks while the Mac is on battery power. |
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
+
+A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts faster in steps of 512 tokens ([performance](../technical/performance.md#prompt-steps-of-large-dense-models)). `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
 ## 8-bit KV cache (`kv_bits = 8`)
 
@@ -162,7 +164,7 @@ Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int
 - **Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and 4-bit, 6-bit or 8-bit weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
 - **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
 
-Prompts are read 25 to 32% faster on Qwen3.5 and Qwen3.8, and 22 to 33% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
+Prompts are read 25 to 29% faster on Qwen3.5, 20 to 25% faster on Qwen3.8 and 17 to 24% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
 
 Decoding and MTP verify steps stay 16-bit.
 
@@ -174,7 +176,7 @@ It works only where all of these hold, and the daemon log says why when it does 
 
 A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
 
-On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,098 tokens takes 62.9 s instead of 84.4 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
+On Qwen3.8-27B-OptiQ-4bit, a prompt of 20,208 tokens takes 56.5 s instead of 71.9 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
 
 Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-on-qwen4)):
 

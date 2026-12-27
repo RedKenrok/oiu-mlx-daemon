@@ -221,6 +221,47 @@ struct ModelDefaultsTests {
         #expect(defaults.map(\.contextWindow) == [4096, fallback, fallback])
     }
 
+    /// Large dense models default to short prompt steps, while small models, expert models and set values keep theirs.
+    @Test func shortensPromptStepsOfLargeDenseModels() throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configs: [(name: String, config: [String: Any])] = [
+            ("Experts", ["text_config": ["hidden_size": 6144, "num_experts_per_tok": 8]]),
+            ("Flat", ["hidden_size": 5120]),
+            ("Nested", ["text_config": ["hidden_size": 6656]]),
+            ("Small", ["text_config": ["hidden_size": 4096]]),
+            ("Tuned", ["text_config": ["hidden_size": 6656]]),
+        ]
+        for (name, config) in configs {
+            try Self.checkpoint(root, name)
+            try JSONSerialization.data(withJSONObject: config).write(
+                to: root.appendingPathComponent(name).appendingPathComponent("config.json"))
+        }
+        let profile = "[models.\"Tuned\"]\nprefill_step_size = 1024"
+        var base = try Self.load(root, "models_directory = \"\(root.path)\"\n\(profile)")
+        base.prefillStepSize = 2048
+        let models = try ModelCatalog(base).models
+        #expect(models.map(\.prefillStepSize) == [2048, 512, 512, 2048, 1024])
+        #expect(
+            models.map { $0.sources["prefill_step_size"] }
+                == ["default", "large dense model", "large dense model", "default", "profile"])
+        // A Mac with less than 32 GB already defaults to 512, so nothing differs there.
+        let rows = try Settings(explicit: root.appendingPathComponent("config.toml").path)
+            .report(key: nil, describe: false)
+        let row = rows.first { $0["key"] as? String == "models.Nested.prefill_step_size" }
+        let differs = Configuration().prefillStepSize > 512
+        #expect(row?["value"] as? Int == (differs ? 512 : nil))
+        #expect(row?["source"] as? String == (differs ? "default for large dense models" : nil))
+        #expect(!rows.contains { $0["key"] as? String == "models.Small.prefill_step_size" })
+        base.prefillStepSize = 256
+        #expect(try ModelCatalog(base).models.map(\.prefillStepSize) == [256, 256, 256, 256, 1024])
+        let global = "models_directory = \"\(root.path)\"\nprefill_step_size = 2048\n\(profile)"
+        #expect(
+            try ModelCatalog(Self.load(root, global)).models.map(\.prefillStepSize) == [2048, 2048, 2048, 2048, 1024])
+        let flagged = try ModelCatalog(Self.load(root, global, flags: ["--prefill-step-size", "1536"])).models
+        #expect(flagged.map(\.prefillStepSize) == [1536, 1536, 1536, 1536, 1536])
+    }
+
     /// Request zero wins over every default, and each checkpoint keeps its own default after a switch.
     @Test func resolvesTemperatures() throws {
         let root = try Self.directory()

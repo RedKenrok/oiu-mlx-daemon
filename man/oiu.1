@@ -136,7 +136,7 @@ Bind address for the plain HTTP listener: loopback, lan, tailscale, all or an ex
 Waiting requests allowed besides the active request. Default: 32.
 .TP
 .B prefill_step_size, \-\-prefill\-step\-size
-Prompt tokens processed per forward pass during prefill. Default: 512, or 2048 on a Mac with 32 GB or more.
+Prompt tokens processed per forward pass during prefill. Default: 512, or 2048 on a Mac with 32 GB or more (512 for large dense models).
 .TP
 .B cache_memory_mb, \-\-cache\-memory\-mb
 Memory in MiB for older prompt caches besides the most recent conversation. Default: 512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+).
