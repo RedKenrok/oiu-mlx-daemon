@@ -142,10 +142,10 @@ index 13a6d1c..7ba8401 100644
          languageModel.model.layers
 diff --git a/Tests/MLXLMTests/DFlash2MuseGlimmerTests.swift b/Tests/MLXLMTests/DFlash2MuseGlimmerTests.swift
 new file mode 100644
-index 0000000..3a8a9c4
+index 0000000..11dd4b3
 --- /dev/null
 +++ b/Tests/MLXLMTests/DFlash2MuseGlimmerTests.swift
-@@ -0,0 +1,179 @@
+@@ -0,0 +1,258 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -299,6 +299,85 @@ index 0000000..3a8a9c4
 +                #expect(allClose(u, v, rtol: 2e-2, atol: 2e-2).item(Bool.self))
 +            }
 +        }
++    }
++
++    @Test("copied drafts keep the greedy tokens, and a stop anywhere leaves a usable state")
++    func copiesAndStops() throws {
++        let (target, draft) = try Self.models()
++        let parameters = GenerateParameters(maxTokens: 40, temperature: 0)
++        let prompt = (0 ..< 11).map { ($0 * 7 + 3) % 60 }
++        var plain = try TokenIterator(
++            input: Self.input(prompt), model: target, parameters: parameters)
++        let expected = Array(AnyIterator { plain.next() })
++
++        var discarded = 0
++        for stop in 1 ... expected.count {
++            let handoff = Handoff()
++            let cache = try target.newCache(parameters: nil)
++            var iterator = try MTPSpeculativeTokenIterator(
++                input: Self.input(prompt), mainModel: target, drafter: draft, mainCache: cache,
++                mtpContinuation: nil, parameters: parameters, blockSize: 5
++            ) { handoff.continuation = $0 }
++            // The answer is part of the context, so the proposer always has a copy to offer.
++            let copies = ContextCopyProposer(context: prompt + expected + prompt, minimumMatch: 3)
++            iterator.copyProposer = copies
++            var answer = [Int]()
++            while answer.count < stop, let token = iterator.next() { answer.append(token) }
++            iterator.finalizeGeneration()
++            #expect(answer == Array(expected[..<stop]))
++            #expect(iterator.passthroughReason == nil)
++            #expect(stop < 10 || iterator.acceptedDraftTokens > 0)
++
++            let end = try #require(handoff.continuation)
++            let held = end.targetProcessedTokenCount
++            #expect(held <= prompt.count + stop)
++            #expect(end.state.cache.allSatisfy { $0.offset == held - 1 })
++            if iterator.acceptedDraftTokens > 0, held < prompt.count + stop { discarded += 1 }
++            guard stop % 7 == 3 else { continue }
++            let sequence = prompt + answer + [5, 6, 7]
++            let warm = try Self.generate(
++                sequence[held...], target: target, draft: draft, cache: cache, continuation: end)
++            let cold = try Self.generate(
++                sequence, target: target, draft: draft,
++                cache: try target.newCache(parameters: nil), continuation: nil)
++            #expect(warm.tokens == cold.tokens)
++            #expect(warm.iterator.acceptedDraftTokens == cold.iterator.acceptedDraftTokens)
++        }
++        #expect(discarded > 0)
++    }
++
++    @Test("rows that wait for a draft give the same drafts as rows read at once")
++    func queuedRows() throws {
++        let (target, draft) = try Self.models()
++        let features = MLXRandom.normal([1, 101, 64], key: MLXRandom.key(8))
++        let token = MLXArray([Int32(9)])
++        /// Drafts from a state that holds all rows.
++        func drafts(_ state: inout MTPDrafterState) -> [Int] {
++            draft.draftBlock(
++                target: target, lastToken: token, lastHidden: features[0..., (-1)...],
++                sharedKV: [:], positionDeltas: nil, queryOffset: 101, blockSize: 5, state: &state,
++                sampler: ArgMaxSampler()
++            ).asArray(Int.self)
++        }
++        var whole = draft.makeState(parameters: nil)
++        draft.prepareDrafterState(
++            target: target, promptTokens: token, targetHidden: features, firstBonus: token,
++            positionDeltas: nil, state: &whole, sampler: ArgMaxSampler())
++        var parts = draft.makeState(parameters: nil)
++        draft.prepareDrafterState(
++            target: target, promptTokens: token, targetHidden: features[0..., ..<5],
++            firstBonus: token, positionDeltas: nil, state: &parts, sampler: ArgMaxSampler())
++        // Rounds of 8 accepted copies, which never draft.
++        for start in stride(from: 5, to: 101, by: 8) {
++            draft.commitDrafterState(
++                target: target, targetHidden: features[0..., start ..< (start + 8)],
++                draftTokens: token, acceptedCount: 7, finalToken: token, positionDeltas: nil,
++                state: &parts, sampler: ArgMaxSampler())
++            #expect(parts.seedHidden!.dim(1) <= 72)
++        }
++        #expect(parts.nextPosition > 0)
++        #expect(drafts(&parts) == drafts(&whole))
++        #expect(parts.nextPosition == 101)
 +    }
 +
 +    @Test("a sliding draft layer reads only the rows inside its window")

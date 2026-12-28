@@ -5,7 +5,7 @@
 | Expected impact | Not measured for edits, none for prose |
 | Confidence | High that copies are off, medium on the gain |
 | Size of the change | Medium |
-| Affects | Muse Glimmer and other checkpoints without a head, and `mtp = false` |
+| Affects | Checkpoints without a head or draft model, and `mtp = false` |
 
 ## Problem
 
@@ -18,7 +18,7 @@ When an agent rewrites a file, most of the new tokens already exist in the conve
 
 ## Expected impact
 
-Edits on Muse Glimmer run at 8.9 tokens per second, the same as its other text (measured). The gain depends on what a step of several tokens costs next to a step of one, and that is not measured for this model. On Qwen4, the model accepted 985 of 991 copied tokens.
+Edits on Muse Glimmer without its [draft model](../technical/performance.md#muse-glimmer-with-a-draft-model) run at 8.9 tokens per second, the same as its other text (measured). With the draft model, copies already work. On Qwen4, the model accepted 985 of 991 copied tokens.
 
 ## Possible solutions
 
@@ -27,7 +27,7 @@ Edits on Muse Glimmer run at 8.9 tokens per second, the same as its other text (
 
 In both cases, no head confirms the first token. A longer match, such as 12 tokens instead of 6, makes up for this.
 
-**Risk.** The model checks every token, but wider steps round differently. Check Muse Glimmer at widths of 2 to 8, and check its sliding-window layers after a rejected copy.
+**Risk.** The model checks every token, but wider steps round differently. The widths of 2 to 16 are [checked](../technical/performance.md#correctness) for Muse Glimmer.
 
 ## How to measure
 

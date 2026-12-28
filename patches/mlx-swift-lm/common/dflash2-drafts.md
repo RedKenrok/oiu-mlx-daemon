@@ -12,7 +12,7 @@ The draft model comes from [mlx-swift-lm#909](https://github.com/ml-explore/mlx-
 - A finished state is one row behind the target, like the state of the Qwen drafters. So oiu's prompt cache and SSD cache keep it without code of their own.
 - The feature rows of rounds that do not draft (rounds with a copied draft) are projected after 64 rows, because they take far more memory than their keys and values.
 - `persistentTargetState` leaves out the list of layers that a drafter asks for. That list is part of a request, and a saved cache cannot hold it.
-- Copied drafts of `common/mtp-context-copy` work next to the drafts of this model.
+- Copied drafts of `common/mtp-context-copy` work next to the drafts of this model. A copy may fill the whole block, also when the last rounds drafted fewer tokens.
 
 The layers are quantised to 4 bits at load. The target verifies every draft, so this can only change how many drafts are accepted.
 
@@ -22,7 +22,7 @@ The layers are quantised to 4 bits at load. The target verifies every draft, so 
 
 ## Checks
 
-`DFlash2MuseGlimmerTests` of `muse-glimmer/dflash2-target` runs this model with a tiny target.
+`DFlash2Tests` holds the tests of the pull request that need no target: the names of the weights, the configuration, the convolution, the candidate scores, the walk through them and the quantisation. `DFlash2MuseGlimmerTests` of `muse-glimmer/dflash2-target` runs this model with a tiny target, in place of the tests with Nanbeige.
 
 ## Upstream note
 

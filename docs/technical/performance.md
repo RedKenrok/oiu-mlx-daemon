@@ -15,7 +15,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
 | Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.9 to 11.1 tok/s without drafts, level with oMLX. Long prompts take about 20% longer | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
-| Muse Glimmer decode with Meta's draft model | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 23 to 109 tok/s | [Draft model](#muse-glimmer-with-a-draft-model) |
+| Muse Glimmer decode with Meta's draft model | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 13 to 22 tok/s on prose, 54 to 56 on file edits, about 9 without drafts | [Draft model](#muse-glimmer-with-a-draft-model) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
 | Qwen4 8-bit KV cache | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Context window 210,944 instead of 122,880 tokens, and long prompts 5 to 13% faster | [Qwen4 with an 8-bit cache](#qwen4-with-an-8-bit-cache) |
@@ -277,19 +277,21 @@ oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server star
 
 ### Muse Glimmer with a draft model
 
-Muse-Glimmer-1.5-30B-oQ4e with Meta's draft model `Muse-Glimmer-1.5-30B-assistant` on the Mac mini (M6, 32 GB), at temperature 0 (`comparisons/readme-bench.sh`; oMLX 0.8.9 on 27 December 2026, oiu on 28 December 2026). Each value is one server start. oMLX ran without its image encoder and without INT8 prefill, and both programs quantise the draft model to 4 bits:
+Muse-Glimmer-1.5-30B-oQ4e with Meta's draft model `Muse-Glimmer-1.5-30B-assistant` on the Mac mini (M6, 32 GB), at temperature 0 (`comparisons/readme-bench.sh`, 27 and 28 December 2026, oMLX 0.8.9). The first four rows are complete answers at low effort, of 960 to 2,770 tokens. Each value is one server start. oMLX ran without its image encoder and without INT8 prefill, and both programs quantise the draft model to 4 bits:
 
 | | oiu, no drafts | oiu, up to 3 | oiu, up to 7 | oiu, up to 15 (default) | oMLX, no drafts | oMLX with drafts |
 |---|---|---|---|---|---|---|
-| Story, tok/s | 9.1 | 20.4 | 24.0, 24.0 | 29.2, 23.2, 26.5 | 9.0 | 23.2, 15.0 |
-| Paragraph, tok/s | 9.0 | 20.3 | 22.7, 22.6 | 26.9, 27.8, 28.2 | 8.8 | 12.2, 23.4 |
-| Edit, tok/s | 8.9 | 28.6 | 54.5, 54.3 | 106.5, 108.7, 107.9 | 8.8 | 109.0, 107.6 |
+| Story, tok/s | 8.9 | 14.7, 14.5 | 21.4, 21.2 | 15.4, 21.6 | 9.1 | 12.2, 12.1 |
+| Paragraph, tok/s | 8.9 | 12.5, 12.8 | 12.6, 12.8 | 13.0, 12.8 | 8.9 | 14.2, 13.5 |
+| Edit, tok/s | 8.9 | 24.1, 24.4 | 39.6, 40.1 | 54.1, 55.7 | 8.9 | 54.0, 55.7 |
+| Copy, tok/s | 8.8 | 27.1, 27.0 | 46.6, 46.7 | 82.4, 81.0 | 8.9 | 81.5, 80.4 |
 | First token, 18,922 tokens | 81.6 s | 78.7 s | 81.8, 81.1 s | 81.6, 82.2, 81.7 s | 84.8 s | 84.7, 85.8 s |
 | First token, second turn of the agent session | 5.2 s | 5.3 s | 5.3, 5.3 s | 5.3, 5.3, 5.3 s | 4.4 s | 4.3, 4.5 s |
 | Footprint after the long prompt | 17 GB | 20 GB | 20 GB | 20 GB | 17 GB | 20 GB |
 
-- **The whole block is the best limit.** Each step chooses how many of the 15 drafts it checks, from the measured times and the share that passed. A lower `mtp_drafts` is slower on every request.
-- **The speed varies between runs,** because the choice follows measured times. So the same request can also give another text ([why](#choosing-the-number-of-drafts-per-step)).
+- **The gain depends on the text.** Prose is 1.4 to 2.4 times as fast as without drafts, and a changed file 6 times. The speed on edits and copies equals that of oMLX.
+- **The whole block is the best limit.** Each step chooses how many of the 15 drafts it checks, from the measured times and the share that passed. A lower `mtp_drafts` makes edits and copies slower, and does not make prose clearly faster.
+- **The speed varies between runs,** because the choice follows measured times. So the same request can also give another text, and stories differ in length and speed ([why](#choosing-the-number-of-drafts-per-step)).
 - **Prompts take as long as without drafts,** and the draft model takes about 3 GB.
 
 ### INT8 prefill on Muse Glimmer
@@ -698,7 +700,7 @@ Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 
 | Qwen3.5-4B, conv03 | 2.00 (3.25) | 0 |
 | Muse-Glimmer-1.5-30B-MLX-4bit, conv06 (7,154 tokens, 64 answer tokens) | 0.92 (2.27) | 0 |
 
-Muse Glimmer checks up to 16 tokens in one step with its [draft model](#muse-glimmer-with-a-draft-model). So two texts of source code were read with answer steps of 2, 4, 8 and 16 tokens and compared with steps of one token (Muse-Glimmer-1.5-30B-oQ4e, 128 answer tokens each, 28 December 2026). The noise comes from prompt chunks of 512 against 2,048 tokens. No top token changes, and the largest differences stay within the limits on both texts. For the answer tokens, one of the eight comparisons misses its limit: with steps of 16, one token differs by 1.61 (limit 1.32). The mean stays within its limit there (0.015 against 0.022), and the other text gives 0.67 (limit 16.31).
+Muse Glimmer checks up to 16 tokens in one step with its [draft model](#muse-glimmer-with-a-draft-model). So two texts of source code were read with answer steps of 2, 4, 8 and 16 tokens and compared with steps of one token (Muse-Glimmer-1.5-30B-oQ4e, 128 answer tokens each, 28 December 2026). The noise comes from prompt chunks of 512 against 4,096 tokens. No top token changes, and the largest differences stay within the limits on both texts. For the answer tokens, one of the eight comparisons misses its limit: with steps of 16, one token differs by 1.87 (limit 1.84). The mean stays within its limit there (0.023 against 0.026), and the other text gives 5.01 (limit 21.34).
 
 - **Qwen3.8 passes too,** on conv03 and conv08, with answer steps of 1 and 2 tokens. No top token changes where its lead is above the noise.
 - **Qwen4 is checked against itself,** because mlx-lm cannot load it in 32 GB. The prompt kernels were compared with a run without them over 4,000 prompt tokens. The largest difference was 3.13 against a limit of 3.75, and no top token changed. Decode steps of 8 and 16 tokens also pass.
