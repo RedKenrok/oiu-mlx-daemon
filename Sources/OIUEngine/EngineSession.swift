@@ -26,7 +26,7 @@ private final class PrefillWorkBox<T>: @unchecked Sendable {
 
 /// Generation session execution inside `EngineActor`.
 extension EngineActor {
-    /// Builds and caches the decoded vocabulary table once on the first structured-output request.
+    /// Creates the token table on the first request with an output constraint, and keeps it for later requests. The table decodes texts when they are needed.
     private func ensureVocabularyTable() async -> VocabularyTokenTable {
         if let cached = self.vocabularyTable {
             return cached

@@ -77,7 +77,7 @@ actor EngineActor {
     private(set) var isTurnActive = false
     /// Whether deferred wide copy-verify widths have already been warmed after the first answer.
     var wideVerifyWarmed = false
-    /// Lazily built decoded-token table cached for constrained structured-output logit masking.
+    /// The token table for output constraints, made on the first request that needs it.
     var vocabularyTable: VocabularyTokenTable?
     private var turnWaiters: [CheckedContinuation<Void, Never>] = []
 

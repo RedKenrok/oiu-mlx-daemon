@@ -36,6 +36,21 @@ struct StructuredOutputTests {
         #expect(decoded.withLockedValue { Set($0).count == $0.count })
     }
 
+    /// Checks that a table which grows in steps finds each token once and decodes each text once.
+    @Test func vocabularyTableGrowsInSteps() {
+        let vocabulary = ["a", "b", "ab", "c", "ac"]
+        let decoded = NIOLockedValueBox<[Int]>([])
+        let table = VocabularyTokenTable(eosTokenIDs: []) { tokenID in
+            decoded.withLockedValue { $0.append(tokenID) }
+            return vocabulary[tokenID]
+        }
+        table.ensureSize(3)
+        #expect(table.candidateTokenIDs(startingWithAnyOf: ["a"], limit: 3) == [0, 2])
+        table.ensureSize(5)
+        #expect(table.candidateTokenIDs(startingWithAnyOf: ["a"], limit: 5) == [0, 2, 4])
+        #expect(decoded.withLockedValue { $0 } == [0, 1, 2, 3, 4])
+    }
+
     /// Verifies schema compilation, required keys, `additionalProperties: false`, `enum`, `const`,
     /// `anyOf`, nested arrays, string escaping, and `$ref`/`$defs` transitions character by character.
     @Test func jsonSchemaAutomatonAcceptsValidAndRejectsInvalidJSON() throws {
