@@ -481,7 +481,38 @@ The two basic costs, measured with `oiu-compare`:
 | Waiting for the GPU after each of 28 small steps | 0.10 ms extra per step |
 | Waiting for the GPU after each of 40 small steps | 0.13 ms extra per step |
 
+A Metal shared event lets the GPU pause halfway through a command buffer until the CPU has answered. `oiu-compare event-wait` times this in plain Metal, with chains of 28 and 40 steps on the Mac mini (M6, 32 GB) (28 December 2026, macOS 27.2). A step takes 0.07 ms with `--work 500` and 0.53 ms with `--work 4000`. The ranges cover two runs of each:
+
+| How the CPU gets a result of every step | Extra per step |
+|---|---|
+| A command buffer per step, and a wait until it ends | 0.11 to 0.15 ms |
+| One command buffer with shared events, and the CPU sleeps until the signal | 0.12 ms |
+| One command buffer with shared events, and the CPU checks the event in a loop | 0.04 to 0.07 ms |
+
+So the event itself saves almost nothing. The time goes to waking the CPU thread, and a loop avoids that but keeps one CPU core busy during the answer.
+
 These costs give an estimate for a decode step of Qwen4 with 25% of its experts in memory, without the MTP head: 21.8 ms for the model itself, 5.2 ms for 40 waits and 8.5 ms to read 72 MB. That is 35 ms, or about 28 tokens per second, against 26.5 measured in oMLX. This is a calculation. It takes oMLX's own time without streaming as the time of the model, and it assumes that no read overlaps with GPU work.
+
+### Which experts Qwen4 picks
+
+The picks of all 40 layers of Qwen4-35B-A3B-oQ4e-mtp for three texts of 43,000 tokens together: an agent session, code and prose (27 December 2026). `comparisons/expert-cache.swift` replays them against a simulated memory that keeps the same number of experts per layer. Its hit rates are close to those of oMLX in the table above. The ranges cover the three texts, for answers of one token per step:
+
+| Experts in memory | Hit rate | Experts to read per token | Layers of 40 with a read | Share of all experts to read per prompt chunk of 2,048 tokens |
+|---|---|---|---|---|
+| 12.5% | 71 to 74% | 82 to 93 | 32 to 33 | |
+| 25% | 85 to 86% | 44 to 50 | 23 | 60 to 69% |
+| 35% | 90 to 92% | 25 to 31 | 15 to 18 | 50 to 60% |
+| 50% | 95 to 97% | 10 to 15 | 7 to 11 | 35 to 44% |
+| 75% | 99% | 1 to 3 | 1 to 3 | |
+
+- **The two practical rules are close.** Dropping the least recently used expert is 0 to 3 points worse than a use count that fades, and at most 1 point from 25% up.
+- **A better rule could halve the reads.** A rule that knows the future would read 22 to 25 experts per token at 25% in memory, 11 to 15 at 35% and 4 to 6 at 50%. No real rule can reach that, so it only shows how much room there is.
+- **One pool for all layers** changes the hit rate by at most 1 point from 25% up, and loses 1 to 2 points at 12.5%.
+- **A fixed list of popular experts helps little.** The 64 experts that the other texts use most hold 40 to 50% of the picks.
+- **Almost every token needs a read.** Up to 50% in memory, fewer than 1% of the tokens find all their experts.
+- **Reading ahead can work.** The experts that often follow the picks of the layer before hold 63 to 76% of the picks in the best 32 guesses, and 82 to 90% in the best 64.
+- **Accepted drafts save reads.** A step of 8 tokens reads 12 to 18% fewer experts per token than 8 single steps, but it reads them all at once: 6 to 7 times as many as a step of one token. Rejected drafts add reads, and the simulation does not contain them.
+- **A prompt chunk uses most experts:** 85 to 95% of them for 2,048 tokens. So larger chunks read less in total.
 
 ## Qwen3.5 on the MacBook Air (M1, 8 GB)
 
