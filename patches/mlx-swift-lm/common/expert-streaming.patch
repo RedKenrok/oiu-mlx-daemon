@@ -1,0 +1,727 @@
+diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
+index 36daa92..ff6afea 100644
+--- a/Libraries/MLXLLM/LLMModelFactory.swift
++++ b/Libraries/MLXLLM/LLMModelFactory.swift
+@@ -907,7 +907,8 @@ public final class LLMModelFactory: GenericModelFactory {
+             perLayerQuantization: baseConfig.perLayerQuantization,
+             weightFileSelection: configuration.weightFileSelection,
+             excludedComponents: configuration.excludedComponents,
+-            embeddingStorage: configuration.embeddingStorage)
++            embeddingStorage: configuration.embeddingStorage,
++            expertMemoryBytes: configuration.expertMemoryBytes)
+ 
+         let tokenizer = try await tokenizerTask
+ 
+@@ -937,7 +938,8 @@ public final class LLMModelFactory: GenericModelFactory {
+             reasoningConfig: mutableConfiguration.reasoningConfig,
+             messageGenerator: mutableConfiguration.messageGenerator,
+             generationConfig: mutableConfiguration.generationConfig,
+-            embeddingStorage: configuration.embeddingStorage)
++            embeddingStorage: configuration.embeddingStorage,
++            expertMemoryBytes: configuration.expertMemoryBytes)
+ 
+         let processor = LLMUserInputProcessor(
+             tokenizer: tokenizer, configuration: modelConfig,
+diff --git a/Libraries/MLXLMCommon/Documentation.docc/porting.md b/Libraries/MLXLMCommon/Documentation.docc/porting.md
+index cf08db2..3fe7644 100644
+--- a/Libraries/MLXLMCommon/Documentation.docc/porting.md
++++ b/Libraries/MLXLMCommon/Documentation.docc/porting.md
+@@ -317,7 +317,7 @@ public init(dimensions: Int, eps: Float = 1e-5) {
+ }
+ ```
+ 
+-Note that the weight is given an initial value and shape based on the parameters to the initializer. In typical inference use, these values will be replaced when the weights are loaded (``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:embeddingStorage:)-7iyka``).
++Note that the weight is given an initial value and shape based on the parameters to the initializer. In typical inference use, these values will be replaced when the weights are loaded (`loadWeights(modelDirectory:model:)`).
+ 
+ * Note: If the property names in Python don't make good Swift names, you can use the `@ParameterInfo` property wrapper to specify the key: `@ParameterInfo(key: "some_weight") var weight: MLXArray`
+ 
+diff --git a/Libraries/MLXLMCommon/Downloader.swift b/Libraries/MLXLMCommon/Downloader.swift
+index 9c73c4e..171bcd8 100644
+--- a/Libraries/MLXLMCommon/Downloader.swift
++++ b/Libraries/MLXLMCommon/Downloader.swift
+@@ -94,6 +94,12 @@ public struct ResolvedModelConfiguration: Sendable {
+     /// Storage for supported frozen, lookup-only embedding tables.
+     public var embeddingStorage: EmbeddingStoragePolicy
+ 
++    /// The most memory for routed experts.
++    ///
++    /// ## See Also
++    /// - ``ModelConfiguration/expertMemoryBytes``
++    public var expertMemoryBytes: Int?
++
+     public init(
+         modelDirectory: URL,
+         tokenizerDirectory: URL,
+@@ -108,7 +114,8 @@ public struct ResolvedModelConfiguration: Sendable {
+         generationConfig: GenerationConfigFile? = nil,
+         weightFileSelection: WeightFileSelection = .automatic,
+         excludedComponents: Set<ModelComponent> = [],
+-        embeddingStorage: EmbeddingStoragePolicy = .automatic
++        embeddingStorage: EmbeddingStoragePolicy = .automatic,
++        expertMemoryBytes: Int? = nil
+     ) {
+         self.modelDirectory = modelDirectory
+         self.tokenizerDirectory = tokenizerDirectory
+@@ -124,6 +131,7 @@ public struct ResolvedModelConfiguration: Sendable {
+         self.weightFileSelection = weightFileSelection
+         self.excludedComponents = excludedComponents
+         self.embeddingStorage = embeddingStorage
++        self.expertMemoryBytes = expertMemoryBytes
+     }
+ }
+ 
+diff --git a/Libraries/MLXLMCommon/ExpertStreaming.swift b/Libraries/MLXLMCommon/ExpertStreaming.swift
+new file mode 100644
+index 0000000..2965cc7
+--- /dev/null
++++ b/Libraries/MLXLMCommon/ExpertStreaming.swift
+@@ -0,0 +1,379 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++@_spi(UpdateCount) import MLX
++import MLXNN
++
++private let expertStreamingLogger = MLXLogger(label: "expert-streaming")
++
++/// A layer whose routed experts can stay in the checkpoint file.
++package protocol ExpertStreamingLayer: Module {
++    var routedExperts: SwitchGLU { get }
++    /// The experts one token uses, which is the fewest slots the layer can run with.
++    var expertsPerToken: Int { get }
++    /// Set while the model loads, before its first step.
++    var expertSlots: ExpertSlots? { get set }
++}
++
++/// A model that can run with only some of its routed experts in memory.
++package protocol ExpertStreamingModel: BaseLanguageModel {
++    var expertStreamingLayers: [any ExpertStreamingLayer] { get }
++}
++
++/// The expert streaming of `model`, or `nil` when all of its experts are in memory.
++public func expertStreaming(of model: any BaseLanguageModel) -> ExpertStreaming? {
++    (model as? any ExpertStreamingModel)?.expertStreamingLayers.first?.expertSlots?.streaming
++}
++
++/// What the streamed layers of one model share.
++///
++/// Not thread-safe: use it only where the model itself may run.
++public final class ExpertStreaming {
++    /// Counts since the model was loaded.
++    public struct Statistics: Sendable {
++        /// Experts that steps used, counted once per layer and step.
++        public var used = 0
++        /// The used experts that were not in memory.
++        public var read = 0
++        public var bytesRead = 0
++
++        public init() {}
++    }
++
++    public let expertsPerLayer: Int
++    public let slotsPerLayer: Int
++    /// The size of the slots of all layers.
++    public let slotBytes: Int
++    public fileprivate(set) var statistics = Statistics()
++    /// Called when an expert cannot be read. The output of the step is then wrong, so the caller
++    /// must stop. Without a handler, the process ends.
++    public var onReadFailure: (@Sendable (String) -> Void)?
++
++    /// Outputs that may still have to read the slots. Slots change only after these are done.
++    private var pending = [MLXArray]()
++
++    fileprivate init(expertsPerLayer: Int, slotsPerLayer: Int, slotBytes: Int) {
++        self.expertsPerLayer = expertsPerLayer
++        self.slotsPerLayer = slotsPerLayer
++        self.slotBytes = slotBytes
++    }
++
++    fileprivate func finishPending() {
++        guard !pending.isEmpty else { return }
++        eval(pending)
++        pending = []
++    }
++
++    fileprivate func addPending(_ output: MLXArray) {
++        pending.append(output)
++    }
++
++    fileprivate func fail(_ message: String) {
++        expertStreamingLogger.error("\(message)")
++        guard let onReadFailure else { fatalError(message) }
++        onReadFailure(message)
++    }
++}
++
++/// The experts of one layer that are in memory. Its weights hold `count` experts instead of all,
++/// and a missing expert replaces the one that was used the longest ago.
++package final class ExpertSlots {
++    /// One weight of the layer: its slots in memory and all of its experts in the file.
++    fileprivate final class Table {
++        let slots: MLXArray
++        let file: ExpertCheckpoint.File
++        let offset: Int64
++        let expertBytes: Int
++        /// The memory of `slots`, which is allocated once the model is evaluated.
++        lazy var memory: UnsafeMutableRawPointer = {
++            let data = slots.asData(access: .noCopy).data
++            precondition(data.count == slots.nbytes, "expert slots must be contiguous")
++            return data.withUnsafeBytes { UnsafeMutableRawPointer(mutating: $0.baseAddress!) }
++        }()
++
++        init(slots: MLXArray, file: ExpertCheckpoint.File, offset: Int64) {
++            self.slots = slots
++            self.file = file
++            self.offset = offset
++            self.expertBytes = slots.nbytes / slots.dim(0)
++        }
++    }
++
++    let streaming: ExpertStreaming
++    let count: Int
++    private let tables: [Table]
++    private var slotOfExpert: [Int?]
++    private var expertInSlot: [Int?]
++    /// The step that last used each slot.
++    private var lastUse: [Int]
++    private var step = 0
++
++    fileprivate init(streaming: ExpertStreaming, tables: [Table]) {
++        self.streaming = streaming
++        self.tables = tables
++        count = streaming.slotsPerLayer
++        slotOfExpert = Array(repeating: nil, count: streaming.expertsPerLayer)
++        expertInSlot = Array(repeating: nil, count: count)
++        lastUse = Array(repeating: 0, count: count)
++    }
++
++    /// The expert numbers in `indices`. Waits for the GPU.
++    func picks(_ indices: MLXArray) -> [Int] {
++        let picks = indices.asArray(UInt32.self).map(Int.init)
++        streaming.finishPending()
++        // After an MLX error, the array can hold anything.
++        guard picks.count == indices.size, picks.allSatisfy({ $0 < slotOfExpert.count }) else {
++            return Array(repeating: 0, count: indices.size)
++        }
++        return picks
++    }
++
++    /// Bring `experts` into memory, at most `count` different ones. The others of this layer
++    /// may leave.
++    func hold(_ experts: some Sequence<Int>) {
++        step += 1
++        let experts = Set(experts)
++        precondition(experts.count <= count, "a step needs more experts than there are slots")
++        var missing = [Int]()
++        for expert in experts {
++            streaming.statistics.used += 1
++            if let slot = slotOfExpert[expert] {
++                lastUse[slot] = step
++            } else {
++                missing.append(expert)
++            }
++        }
++        guard !missing.isEmpty else { return }
++        streaming.finishPending()
++        let free = lastUse.indices.filter { lastUse[$0] < step }.sorted {
++            lastUse[$0] < lastUse[$1]
++        }
++        read(Array(zip(missing.sorted(), free)))
++    }
++
++    /// The slot of each pick, all of which ``hold(_:)`` brought in.
++    func slots(of picks: some Sequence<Int>) -> [UInt32] {
++        picks.map { UInt32(slotOfExpert[$0] ?? 0) }
++    }
++
++    /// Tell that `output` reads the slots. With `submitting`, the GPU starts on it now.
++    func use(for output: MLXArray, submitting: Bool) -> MLXArray {
++        if submitting { asyncEval(output) }
++        streaming.addPending(output)
++        return output
++    }
++
++    /// Rows of `width` picks in runs that each use at most `count` experts.
++    func rowRuns(_ picks: [Int], width: Int) -> [Range<Int>] {
++        var runs = [Range<Int>]()
++        var used = Set<Int>()
++        var start = 0
++        for row in 0 ..< picks.count / width {
++            let experts = picks[row * width ..< (row + 1) * width]
++            if used.union(experts).count > count {
++                runs.append(start ..< row)
++                start = row
++                used = []
++            }
++            used.formUnion(experts)
++        }
++        return runs + [start ..< picks.count / width]
++    }
++
++    /// The different experts of `picks` in groups of at most `count`, first the ones in memory.
++    func expertGroups(_ picks: [Int]) -> [[Int]] {
++        let used = Set(picks).sorted()
++        let ordered =
++            used.filter { slotOfExpert[$0] != nil } + used.filter { slotOfExpert[$0] == nil }
++        return stride(from: 0, to: ordered.count, by: count).map {
++            Array(ordered[$0 ..< Swift.min($0 + count, ordered.count)])
++        }
++    }
++
++    /// Replace the content of slots. The GPU must be done with them.
++    private func read(_ replacements: [(expert: Int, slot: Int)]) {
++        for (_, slot) in replacements {
++            if let old = expertInSlot[slot] { slotOfExpert[old] = nil }
++            expertInSlot[slot] = nil
++        }
++        // Several reads at once: the SSD is much slower with one at a time.
++        let failure = ReadFailure()
++        let tables = tables.map { ($0.file, $0.offset, $0.expertBytes, Destination($0.memory)) }
++        DispatchQueue.concurrentPerform(iterations: replacements.count * tables.count) { index in
++            let (expert, slot) = replacements[index / tables.count]
++            let (file, offset, bytes, destination) = tables[index % tables.count]
++            do {
++                try file.read(
++                    bytes, at: offset + Int64(expert * bytes),
++                    into: destination.pointer + slot * bytes)
++            } catch {
++                failure.record(error)
++            }
++        }
++        if let error = failure.error {
++            streaming.fail("cannot read experts from the checkpoint: \(error)")
++            return
++        }
++        for (expert, slot) in replacements {
++            slotOfExpert[expert] = slot
++            expertInSlot[slot] = expert
++            lastUse[slot] = step
++        }
++        streaming.statistics.read += replacements.count
++        streaming.statistics.bytesRead +=
++            replacements.count * tables.reduce(0) { $0 + $1.2 }
++    }
++
++    /// A pointer that the reading threads share. Each writes its own part.
++    private struct Destination: @unchecked Sendable {
++        let pointer: UnsafeMutableRawPointer
++        init(_ pointer: UnsafeMutableRawPointer) { self.pointer = pointer }
++    }
++
++    /// The first error of several reading threads.
++    private final class ReadFailure: @unchecked Sendable {
++        private let lock = NSLock()
++        private(set) var error: Error?
++
++        func record(_ error: Error) {
++            lock.withLock { self.error = self.error ?? error }
++        }
++    }
++}
++
++/// Finds the routed experts of a model in its checkpoint while it loads, so they are never all
++/// read into memory.
++///
++/// As in ``CheckpointTensorStorage``, tensors are matched by identity, so a model can rename its
++/// checkpoint in any way. Experts that preparation changes are not in the file as they are used,
++/// so such a checkpoint loads into memory.
++final class ExpertCheckpoint {
++    /// An open weight file.
++    fileprivate final class File: Sendable {
++        private let handle: FileHandle
++
++        init(url: URL) throws { handle = try FileHandle(forReadingFrom: url) }
++
++        deinit { try? handle.close() }
++
++        func read(_ count: Int, at offset: Int64, into destination: UnsafeMutableRawPointer) throws
++        {
++            var done = 0
++            while done < count {
++                let result = pread(
++                    handle.fileDescriptor, destination + done, count - done,
++                    off_t(offset) + off_t(done))
++                if result < 0, errno == EINTR { continue }
++                guard result >= 0 else {
++                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
++                }
++                // The file is shorter than its header says.
++                guard result > 0 else { throw POSIXError(.EIO) }
++                done += result
++            }
++        }
++    }
++
++    private struct Source {
++        let array: MLXArray
++        let updateCount: Int
++        let file: File
++        let span: SafetensorSpan
++    }
++
++    private let layers: [any ExpertStreamingLayer]
++    private var locations = [String: (file: File, span: SafetensorSpan)]()
++    /// Unread tensors by identity. Each source keeps its array, so no identity is reused.
++    private var sources = [ObjectIdentifier: Source]()
++
++    /// Whether the loader leaves a tensor unread: it has one matrix per expert.
++    let isCandidate: @Sendable (MLXArray) -> Bool
++
++    /// `nil` when `model` cannot stream its experts.
++    init?(model: BaseLanguageModel, urls: [URL]) {
++        layers = (model as? any ExpertStreamingModel)?.expertStreamingLayers ?? []
++        let counts = Set(layers.map { $0.routedExperts.numExperts })
++        isCandidate = { $0.ndim == 3 && counts.contains($0.dim(0)) }
++        guard counts.count == 1 else {
++            expertStreamingLogger.warning("this model cannot stream experts; they load into memory")
++            return nil
++        }
++        do {
++            for url in urls {
++                let file = try File(url: url)
++                for span in try safetensorSpansInFileOrder(url: url) {
++                    locations[span.name] = (file, span)
++                }
++            }
++        } catch {
++            expertStreamingLogger.warning("experts load into memory: \(error)")
++            return nil
++        }
++    }
++
++    /// Remember the unread candidates among the loaded `weights`.
++    func record(_ weights: [String: MLXArray]) {
++        for (name, value) in weights where isCandidate(value) {
++            guard let (file, span) = locations[name], span.byteCount == value.nbytes else {
++                continue
++            }
++            sources[ObjectIdentifier(value)] = Source(
++                array: value, updateCount: value.updateCount, file: file, span: span)
++        }
++    }
++
++    /// Give each layer of `model` slots for as many experts as fit in `memoryBytes` over all
++    /// layers. `checkpoint` is the prepared one that `model` was updated with.
++    func install(_ checkpoint: ModelCheckpoint, in model: BaseLanguageModel, memoryBytes: Int)
++        throws
++    {
++        let names = Dictionary(
++            uniqueKeysWithValues: model.namedModules().map { (ObjectIdentifier($0.1), $0.0) })
++        var layerSources = [[String: Source]]()
++        for layer in layers {
++            let experts = layer.routedExperts
++            guard let name = names[ObjectIdentifier(experts)] else { return }
++            var found = [String: Source]()
++            for (path, _) in experts.parameters().flattened() {
++                guard let value = checkpoint.weights["\(name).\(path)"],
++                    let source = sources[ObjectIdentifier(value)],
++                    source.array.updateCount == source.updateCount
++                else {
++                    expertStreamingLogger.warning(
++                        "experts load into memory, because \(name).\(path) is not in the checkpoint as the model uses it"
++                    )
++                    return
++                }
++                found[path] = source
++            }
++            layerSources.append(found)
++        }
++
++        let experts = layers[0].routedExperts.numExperts
++        // One slot in every layer.
++        let slotBytes = layerSources.reduce(0) { total, sources in
++            total + sources.values.reduce(0) { $0 + $1.array.nbytes / experts }
++        }
++        let fewest = layers.map(\.expertsPerToken).max()!
++        let slots = Swift.max(memoryBytes / slotBytes, fewest)
++        guard slots < experts else {
++            expertStreamingLogger.info("all experts fit in memory")
++            return
++        }
++        let streaming = ExpertStreaming(
++            expertsPerLayer: experts, slotsPerLayer: slots, slotBytes: slots * slotBytes)
++        for (layer, sources) in zip(layers, layerSources) {
++            let empty = sources.mapValues {
++                MLXArray.zeros([slots] + $0.array.shape.dropFirst(), dtype: $0.array.dtype)
++            }
++            try layer.routedExperts.update(
++                parameters: ModuleParameters.unflattened(empty), verify: [])
++            let tables = layer.routedExperts.parameters().flattened().map { path, slots in
++                ExpertSlots.Table(
++                    slots: slots, file: sources[path]!.file,
++                    offset: sources[path]!.span.byteOffset)
++            }
++            layer.expertSlots = ExpertSlots(streaming: streaming, tables: tables)
++        }
++    }
++}
+diff --git a/Libraries/MLXLMCommon/Load.swift b/Libraries/MLXLMCommon/Load.swift
+index 12a9046..dc1b1e8 100644
+--- a/Libraries/MLXLMCommon/Load.swift
++++ b/Libraries/MLXLMCommon/Load.swift
+@@ -436,6 +436,10 @@ func contentsOfModelDirectory(
+ /// storage when the checkpoint is larger than the recommended GPU working set. Select
+ /// ``EmbeddingStoragePolicy/backed`` or ``EmbeddingStoragePolicy/resident`` to choose.
+ ///
++/// With `expertMemoryBytes`, a mixture-of-experts model that supports it keeps only that many
++/// bytes of routed experts in memory and reads the others from the checkpoint when it needs them.
++/// See ``ModelConfiguration/expertMemoryBytes``.
++///
+ /// - Important: Do not rewrite or truncate mapped checkpoint files while the model is in use.
+ public func loadWeights(
+     modelDirectory: URL, model: BaseLanguageModel,
+@@ -444,7 +448,8 @@ public func loadWeights(
+     weightFileSelection: WeightFileSelection = .automatic,
+     excludedComponents: Set<ModelComponent> = [],
+     componentLoading: ComponentLoading = .onFirstUse,
+-    embeddingStorage: EmbeddingStoragePolicy = .automatic
++    embeddingStorage: EmbeddingStoragePolicy = .automatic,
++    expertMemoryBytes: Int? = nil
+ ) throws {
+     let additionalFiles = (model as? any AdditionalWeightFilesProviding)?.additionalWeightFiles
+     let weightURLs = try safetensorWeightURLs(
+@@ -467,13 +472,19 @@ public func loadWeights(
+         workingSetBytes: GPU.maxRecommendedWorkingSetBytes())
+     var checkpointStorage = CheckpointTensorStorage(
+         model: model, policy: embeddingStorage, urls: weightURLs)
++    var expertCheckpoint = expertMemoryBytes.flatMap { _ in
++        ExpertCheckpoint(model: model, urls: weightURLs)
++    }
++    let isTable = checkpointStorage?.isCandidate ?? { @Sendable _ in false }
++    let isExpert = expertCheckpoint?.isCandidate ?? { @Sendable _ in false }
+     // The checkpoint goes out of scope before materialization, so tensors that preparation
+     // replaces are freed by then.
+     do {
+         var checkpoint = try loadModelCheckpoint(
+             urls: weightURLs, excludedNamespaces: excludedNamespaces,
+-            leavesUnread: checkpointStorage?.isCandidate ?? { @Sendable _ in false })
++            leavesUnread: { isTable($0) || isExpert($0) })
+         checkpointStorage?.record(checkpoint.weights)
++        expertCheckpoint?.record(checkpoint.weights)
+         checkpoint.perLayerQuantization = perLayerQuantization
+         checkpoint = try model.prepareCheckpoint(checkpoint)
+         try ModelLoadCancellation.current?.check()
+@@ -481,7 +492,11 @@ public func loadWeights(
+             checkpoint = checkpointStorage.backTables(in: checkpoint, of: model)
+         }
+         try applyCheckpoint(checkpoint, to: model)
++        if let expertMemoryBytes {
++            try expertCheckpoint?.install(checkpoint, in: model, memoryBytes: expertMemoryBytes)
++        }
+     }
++    expertCheckpoint = nil
+     // Runs after the checkpoint is released, so old embedding buffers can be reclaimed.
+     let preparedEmbeddings = prepareEmbeddingStorage(
+         in: model, policy: embeddingStorage, checkpoint: checkpointStorage)
+@@ -506,7 +521,7 @@ func applyCheckpoint(_ checkpoint: ModelCheckpoint, to module: Module) throws {
+ }
+ 
+ /// Async variant of
+-/// ``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:embeddingStorage:)-1uqs8``.
++/// `loadWeights(modelDirectory:model:)`.
+ ///
+ /// Loading blocks its thread on file I/O and fans out with `DispatchQueue.concurrentPerform`.
+ /// Swift concurrency's cooperative threads must never block, so this overload runs the load
+@@ -522,7 +537,8 @@ public func loadWeights(
+     weightFileSelection: WeightFileSelection = .automatic,
+     excludedComponents: Set<ModelComponent> = [],
+     componentLoading: ComponentLoading = .onFirstUse,
+-    embeddingStorage: EmbeddingStoragePolicy = .automatic
++    embeddingStorage: EmbeddingStoragePolicy = .automatic,
++    expertMemoryBytes: Int? = nil
+ ) async throws {
+     let model = SendableBox(model)
+     let progress = ModelLoadProgressScope.reporter
+@@ -544,7 +560,8 @@ public func loadWeights(
+                                         weightFileSelection: weightFileSelection,
+                                         excludedComponents: excludedComponents,
+                                         componentLoading: componentLoading,
+-                                        embeddingStorage: embeddingStorage)
++                                        embeddingStorage: embeddingStorage,
++                                        expertMemoryBytes: expertMemoryBytes)
+                                 }
+                             }
+                         }
+diff --git a/Libraries/MLXLMCommon/ModelConfiguration.swift b/Libraries/MLXLMCommon/ModelConfiguration.swift
+index 8c56901..3b7b7f5 100644
+--- a/Libraries/MLXLMCommon/ModelConfiguration.swift
++++ b/Libraries/MLXLMCommon/ModelConfiguration.swift
+@@ -151,6 +151,12 @@ public struct ModelConfiguration: Sendable {
+     /// Storage for supported frozen, lookup-only embedding tables.
+     public var embeddingStorage: EmbeddingStoragePolicy = .automatic
+ 
++    /// The most memory for the routed experts of a mixture-of-experts model, or `nil` for all.
++    ///
++    /// The other experts stay in the checkpoint file, and a step that needs one waits until it is
++    /// read. The output stays the same. Models without support load all experts and log a warning.
++    public var expertMemoryBytes: Int?
++
+     /// Overrides the ``MessageGenerator`` the model would otherwise supply.
+     ///
+     /// A model class is shared by every checkpoint of its model type, so a fine-tune that
+@@ -174,7 +180,8 @@ public struct ModelConfiguration: Sendable {
+         reasoningConfig: ReasoningConfig? = nil,
+         messageGenerator: (any MessageGenerator)? = nil,
+         generationConfig: GenerationConfigFile? = nil,
+-        embeddingStorage: EmbeddingStoragePolicy = .automatic
++        embeddingStorage: EmbeddingStoragePolicy = .automatic,
++        expertMemoryBytes: Int? = nil
+     ) {
+         self.id = .id(id, revision: revision)
+         self.modelSubdirectory = modelSubdirectory
+@@ -188,6 +195,7 @@ public struct ModelConfiguration: Sendable {
+         self.messageGenerator = messageGenerator
+         self.generationConfig = generationConfig
+         self.embeddingStorage = embeddingStorage
++        self.expertMemoryBytes = expertMemoryBytes
+     }
+ 
+     public init(
+@@ -201,7 +209,8 @@ public struct ModelConfiguration: Sendable {
+         reasoningConfig: ReasoningConfig? = nil,
+         messageGenerator: (any MessageGenerator)? = nil,
+         generationConfig: GenerationConfigFile? = nil,
+-        embeddingStorage: EmbeddingStoragePolicy = .automatic
++        embeddingStorage: EmbeddingStoragePolicy = .automatic,
++        expertMemoryBytes: Int? = nil
+     ) {
+         self.id = .directory(directory)
+         self.modelSubdirectory = modelSubdirectory
+@@ -215,6 +224,7 @@ public struct ModelConfiguration: Sendable {
+         self.messageGenerator = messageGenerator
+         self.generationConfig = generationConfig
+         self.embeddingStorage = embeddingStorage
++        self.expertMemoryBytes = expertMemoryBytes
+     }
+ 
+     /// Maps this configuration's behavioral properties into a
+@@ -238,7 +248,8 @@ public struct ModelConfiguration: Sendable {
+             messageGenerator: messageGenerator,
+             generationConfig: generationConfig,
+             weightFileSelection: weightFileSelection,
+-            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage)
++            excludedComponents: excludedComponents, embeddingStorage: embeddingStorage,
++            expertMemoryBytes: expertMemoryBytes)
+     }
+ 
+     /// Validated, canonical repository-relative model directory.
+@@ -295,6 +306,7 @@ extension ModelConfiguration: Equatable {
+             && lhs.excludedComponents == rhs.excludedComponents
+             && lhs.generationConfig == rhs.generationConfig
+             && lhs.embeddingStorage == rhs.embeddingStorage
++            && lhs.expertMemoryBytes == rhs.expertMemoryBytes
+             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
+     }
+ 
+diff --git a/Libraries/MLXLMCommon/ModelConversion.swift b/Libraries/MLXLMCommon/ModelConversion.swift
+index 5b966c2..5994309 100644
+--- a/Libraries/MLXLMCommon/ModelConversion.swift
++++ b/Libraries/MLXLMCommon/ModelConversion.swift
+@@ -218,7 +218,7 @@ public enum ModelConversionError: LocalizedError, Equatable {
+ /// Quantize and save an already-instantiated model from a compatible safetensors directory.
+ ///
+ /// The function loads safetensors weights, runs the model's sanitizer through
+-/// ``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:embeddingStorage:)-1uqs8``, applies quantization,
++/// `loadWeights(modelDirectory:model:)`, applies quantization,
+ /// writes safetensors shards and an index, copies tokenizer/config sidecar files, and updates
+ /// `config.json` with the requested quantization block.
+ public func convert(
+diff --git a/Libraries/MLXLMCommon/SwitchLayers.swift b/Libraries/MLXLMCommon/SwitchLayers.swift
+index 8027357..4f043ae 100644
+--- a/Libraries/MLXLMCommon/SwitchLayers.swift
++++ b/Libraries/MLXLMCommon/SwitchLayers.swift
+@@ -203,8 +203,15 @@ open class SwitchGLU: Module {
+             (x, idx, inverseOrder) = gatherSort(x: x, indices: indices)
+         }
+ 
+-        let xUp = upProj(x, idx, sortedIndices: doSort)
+-        let xGate = gateProj(x, idx, sortedIndices: doSort)
++        return (
++            project(x) { $0($1, idx, sortedIndices: doSort) }, doSort ? inverseOrder : nil
++        )
++    }
++
++    /// The expert outputs for the expanded input `x`, with `product` for each projection.
++    private func project(_ x: MLXArray, product: (SwitchLinear, MLXArray) -> MLXArray) -> MLXArray {
++        let xUp = product(upProj, x)
++        let xGate = product(gateProj, x)
+         var activated =
+             if let activationProduct {
+                 activationProduct(xGate, xUp)
+@@ -212,12 +219,18 @@ open class SwitchGLU: Module {
+                 activation(xGate) * xUp
+             }
+         activated = transformHidden(activated)
+-        x = downProj(
+-            activated,
+-            idx,
+-            sortedIndices: doSort)
++        return product(downProj, activated)
++    }
+ 
+-        return (x, doSort ? inverseOrder : nil)
++    /// The outputs `[routes, 1, outputDims]` of routes the caller sorted by expert: `rowMap` has
++    /// the row of `x` `[rows, inputDims]` and `indices` the expert of each route.
++    /// The routes are a part of the `stepRoutes` of a whole step.
++    package func sortedExpertOutputs(
++        _ x: MLXArray, rowMap: MLXArray, indices: MLXArray, stepRoutes: Int
++    ) -> MLXArray {
++        project(transformInput(MLX.expandedDimensions(x[rowMap], axis: -2))) {
++            $0.sortedProduct($1, indices, stepRoutes: stepRoutes)
++        }
+     }
+ 
+     private func legacyWeightedReduction(
+@@ -472,6 +485,28 @@ open class SwitchLinear: Module, Quantizable {
+         return result
+     }
+ 
++    /// The product of the sorted routes `x` `[routes, 1, inputDims]`, a part of the `stepRoutes` of
++    /// a step, with the same bits as in a product of the whole step.
++    ///
++    /// MLX has two quantized kernels for sorted routes, which round differently. It takes the one
++    /// for long runs from 16 routes and 4 per expert on. The weight here can hold fewer experts than
++    /// the layer has, so this makes MLX choose as it does for the whole step.
++    package func sortedProduct(_ x: MLXArray, _ indices: MLXArray, stepRoutes: Int) -> MLXArray {
++        guard self is QuantizedSwitchLinear else { return self(x, indices, sortedIndices: true) }
++        guard stepRoutes >= 16, stepRoutes / numExperts >= 4 else {
++            return self(x, indices, sortedIndices: false)
++        }
++        let routes = indices.size
++        let missing = Swift.max(16, 4 * weight.dim(0)) - routes
++        guard missing > 0 else { return self(x, indices, sortedIndices: true) }
++        // Repeat the last route.
++        let padded = self(
++            concatenated([x, broadcast(x[(-1)...], to: [missing, 1, x.dim(-1)])]),
++            concatenated([indices, broadcast(indices[(-1)...], to: [missing])]),
++            sortedIndices: true)
++        return padded[..<routes]
++    }
++
+     public func toQuantized(groupSize: Int = 64, bits: Int = 4, mode: QuantizationMode) -> Module {
+         QuantizedSwitchLinear(self, groupSize: groupSize, bits: bits, mode: mode)
+     }
+diff --git a/Libraries/MLXVLM/VLMModelFactory.swift b/Libraries/MLXVLM/VLMModelFactory.swift
+index 9f538f0..6eaf6d4 100644
+--- a/Libraries/MLXVLM/VLMModelFactory.swift
++++ b/Libraries/MLXVLM/VLMModelFactory.swift
+@@ -532,7 +532,8 @@ public final class VLMModelFactory: GenericModelFactory {
+             perLayerQuantization: baseConfig.perLayerQuantization,
+             weightFileSelection: configuration.weightFileSelection,
+             excludedComponents: configuration.excludedComponents,
+-            embeddingStorage: configuration.embeddingStorage)
++            embeddingStorage: configuration.embeddingStorage,
++            expertMemoryBytes: configuration.expertMemoryBytes)
+ 
+         let tokenizer = try await tokenizerTask
+         try model.validate(tokenizer: tokenizer)
+@@ -578,7 +579,8 @@ public final class VLMModelFactory: GenericModelFactory {
+             reasoningConfig: mutableConfiguration.reasoningConfig,
+             messageGenerator: mutableConfiguration.messageGenerator,
+             generationConfig: mutableConfiguration.generationConfig,
+-            embeddingStorage: configuration.embeddingStorage)
++            embeddingStorage: configuration.embeddingStorage,
++            expertMemoryBytes: configuration.expertMemoryBytes)
+ 
+         return .init(
+             configuration: modelConfig, model: model, processor: processor,

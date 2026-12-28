@@ -123,6 +123,9 @@ public struct Configuration: Sendable {
     public var promptKernels: [String] = Configuration.defaultPromptKernels
     /// Controls whether lookup-only tables stay in the checkpoint file (`backed`), load into memory (`resident`), or decide automatically (`auto`).
     public var embeddingStorage = EmbeddingStorageMode.auto
+    /// The most memory in GB for the routed experts of a mixture-of-experts model. The others are read from
+    /// the checkpoint file when a step needs them. 0 keeps all experts in memory.
+    public var expertMemoryGB = 0.0
     /// Keeps MLX weight and cache buffers wired up to the GPU working set so macOS does not compress them between requests.
     public var wireMemory = true
     /// Seconds to keep the GPU awake after the last request so macOS does not unwire buffers. 0 disables keep-warm ticks.
@@ -448,8 +451,8 @@ public struct Configuration: Sendable {
         for key in [
             "context_window", "max_output_tokens", "temperature", "prefill_step_size", "snapshot_interval",
             "cache_memory_mb", "ssd_cache_gb", "mtp", "mtp_drafts", "copy_drafts", "kv_bits", "int8_prefill",
-            "prompt_kernels", "embedding_storage", "wire_memory", "keep_warm_seconds", "keep_warm_on_battery",
-            "preload", "model_idle_seconds",
+            "prompt_kernels", "embedding_storage", "expert_memory_gb", "wire_memory", "keep_warm_seconds",
+            "keep_warm_on_battery", "preload", "model_idle_seconds",
         ] {
             configuration.sources[key] = flags[key] != nil ? "flag" : file[key] != nil ? "file" : "default"
         }
@@ -508,6 +511,12 @@ public struct Configuration: Sendable {
                 throw ConfigurationError(message: "embedding_storage must be auto, backed or resident")
             }
             configuration.embeddingStorage = mode
+        }
+        if let text = string("expert_memory_gb") {
+            guard let value = Double(text), value >= 0, value.isFinite else {
+                throw ConfigurationError(message: "expert_memory_gb must be a number of at least 0")
+            }
+            configuration.expertMemoryGB = value
         }
         if let text = string("wire_memory") {
             guard let value = Bool(text) else { throw ConfigurationError(message: "wire_memory must be true or false") }
@@ -631,6 +640,7 @@ public struct Configuration: Sendable {
         if old.int8Prefill != new.int8Prefill { record("int8_prefill") }
         if old.promptKernels != new.promptKernels { record("prompt_kernels") }
         if old.embeddingStorage != new.embeddingStorage { record("embedding_storage") }
+        if old.expertMemoryGB != new.expertMemoryGB { record("expert_memory_gb") }
         if old.wireMemory != new.wireMemory { record("wire_memory") }
         if old.keepWarmSeconds != new.keepWarmSeconds { record("keep_warm_seconds") }
         if old.keepWarmOnBattery != new.keepWarmOnBattery { record("keep_warm_on_battery") }

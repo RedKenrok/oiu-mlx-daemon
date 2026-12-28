@@ -254,7 +254,8 @@ func render(_ arguments: Arguments) async throws {
 /// `--prompt-kernels all` or `none` turns the Qwen4 prompt-step kernels on or off, so a run with
 /// them can be compared with a run without them. `int8` adds the 8-bit expert kernels to `all`,
 /// and `int8-groups` adds them with one activation scale per group of 64. `--factory vlm` loads the
-/// model from MLXVLM, for models that MLXLLM does not have, such as Muse Glimmer.
+/// model from MLXVLM, for models that MLXLLM does not have, such as Muse Glimmer. `--expert-memory-mb`
+/// keeps only that much of the routed experts in memory, as `expert_memory_gb` does in the daemon.
 func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
     let directory = URL(fileURLWithPath: arguments.string("model"))
     switch arguments.values["prompt-kernels"] {
@@ -268,14 +269,23 @@ func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
     // Named here because the general `loadModel` would prefer MLXVLM for every model that both have.
     let factory: any ModelFactory =
         arguments.values["factory"] == "vlm" ? VLMModelFactory.shared : LLMModelFactory.shared
+    let expertMegabytes = arguments.int("expert-memory-mb", default: 0)
     let context =
         backedGigabytes > 0
         ? try await factory.load(
             from: LocalFilesOnly(), using: TransformersLoader(),
-            configuration: ModelConfiguration(directory: directory, embeddingStorage: .backed))
+            configuration: ModelConfiguration(
+                directory: directory, embeddingStorage: .backed,
+                expertMemoryBytes: expertMegabytes > 0 ? expertMegabytes * 1_000_000 : nil))
         : try await factory.load(from: directory, using: TransformersLoader())
     // MLX counts file-backed tables as active memory and waits for the GPU above its limit.
     Memory.memoryLimit += backedGigabytes << 30
+    if expertMegabytes > 0 {
+        guard let streaming = expertStreaming(of: context.model) else {
+            fatalError("--expert-memory-mb needs --backed-gb, and a model with more experts than fit")
+        }
+        print("\(streaming.slotsPerLayer) of \(streaming.expertsPerLayer) experts per layer in memory")
+    }
     return context
 }
 

@@ -121,6 +121,13 @@ public struct ModelCatalog: Sendable {
                 }
                 continue
             }
+            if key == "expert_memory_gb", let number = Double(value) {
+                if base.sources[key] != "flag" {
+                    model.expertMemoryGB = number
+                    model.sources[key] = "profile"
+                }
+                continue
+            }
             if ["mtp", "copy_drafts", "int8_prefill", "wire_memory", "keep_warm_on_battery", "preload"].contains(key),
                 let flag = Bool(value)
             {

@@ -12,6 +12,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Muse Glimmer INT8 prefill (opt-in) | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | Prompts 17 to 24% faster | [INT8 prefill](#int8-prefill-on-muse-glimmer) |
 | Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Long prompts 10 to 13% faster | [INT8 prefill](#int8-prefill-on-qwen4) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
+| Qwen4 with 25% of its experts in memory (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 9.5 instead of 22 GB, 24 to 63 tok/s | [Expert streaming](#expert-streaming-on-qwen4) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
 | Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.7 to 9.1 tok/s, level with oMLX. A long prompt took 16 to 24% less time than in oMLX on the same day, and oMLX varies by about as much between days | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
@@ -231,6 +232,35 @@ A client such as uio sends the whole context window as `max_tokens`. Two convers
 - **Qwen4 without a calibration does not change.** Three conversations stay in memory both ways.
 - **An answer that outgrows its room moves the other conversation out in time.** With the same limit, an answer of 13,223 tokens passed its reservation of 4,096 tokens. The other conversation went to the SSD during that answer, which then went on to its end.
 
+### Expert streaming on Qwen4
+
+`expert_memory_gb` keeps a part of the experts in memory and reads the others from the SSD. Measured with `Qwen4-35B-A3B-oQ4e-mtp` on the Mac mini (M6, 32 GB) with `comparisons/readme-bench.sh`, without INT8 prefill (28 December 2026). Each number is the mean of two runs, each on a fresh server. All experts are 18.1 GB.
+
+macOS keeps recently read parts of the checkpoint in free memory (the file cache), so many reads do not reach the SSD. In the rows without file cache, a trial build bypassed it. They show the speed when other programs use the rest of the memory.
+
+| MTP head | Experts in memory | File cache | Story / paragraph / edit (tok/s) | First token, second turn of the agent session | First token, 21,060 tokens | Footprint |
+|---|---|---|---|---|---|---|
+| off | all, no streaming | | 43.7 / 43.0 / 43.5 | 0.9 s | 13.5 s | 21 GB |
+| off | 50% (9.07 GB) | yes | 30.3 / 28.9 / 28.1 | 2.4 s | 29.6 s | 13 GB |
+| off | 50% (9.07 GB) | no | 28.5 / 27.1 / 23.2 | 2.7 s | 30.9 s | 13 GB |
+| off | 35% (6.38 GB) | yes | 29.9 / 27.9 / 27.3 | 2.6 s | 32.8 s | 10 GB |
+| off | 35% (6.38 GB) | no | 25.2 / 23.3 / 18.4 | 3.3 s | 36.8 s | 10 GB |
+| off | 25% (4.54 GB) | yes | 28.6 / 26.9 / 26.2 | 2.6 s | 33.6 s | 8.7 GB |
+| off | 25% (4.54 GB) | no | 20.5 / 19.1 / 15.1 | 3.6 s | 40.4 s | 8.7 GB |
+| on | all, no streaming | | 56.3 / 59.8 / 108.4 | 0.8 s | 13.3 s | 22 GB |
+| on | 50% (9.07 GB) | yes | 38.8 / 41.7 / 66.7 | 2.5 s | 30.1 s | 13 GB |
+| on | 50% (9.07 GB) | no | 36.5 / 36.8 / 49.2 | 2.7 s | 30.4 s | 13 GB |
+| on | 35% (6.38 GB) | yes | 39.0 / 39.4 / 64.7 | 2.7 s | 34.7 s | 11 GB |
+| on | 35% (6.38 GB) | no | 31.6 / 30.3 / 36.0 | 3.2 s | 35.9 s | 11 GB |
+| on | 25% (4.54 GB) | yes | 37.4 / 38.2 / 63.4 | 2.8 s | 36.9 s | 9.5 GB |
+| on | 25% (4.54 GB) | no | 24.9 / 23.9 / 26.9 | 3.6 s | 40.8 s | 9.3 GB |
+
+- **Streaming itself costs the most while memory is free.** With half of the experts in memory, 96% of the used experts of the story request are there already, and decode still loses 31 to 35% without the MTP head. Every layer waits for the router, and the layers no longer go to the GPU in groups.
+- **The share in memory matters when no memory is free.** In the story request, 87% of the used experts are in memory at a share of 25%, 93% at 35% and 96% at 50%.
+- **Long prompts take 2.2 to 3.1 times as long.** A prompt chunk uses almost every expert of a layer. At 25%, the prompt of 21,060 tokens reads 137 GB of experts.
+- **Against [oMLX](#expert-streaming-with-omlx)** with the same shares and the file cache in use, decode is 2 to 11% faster without the MTP head. With it, the story and the paragraph are 5 to 18% faster, and the edit is between 5% slower and 11% faster. Long prompts take 1.5 to 1.6 times as long as in oMLX.
+- **The output is the same bit for bit.** The logits of 128 answer tokens after a prompt of 6,000 tokens were equal with 128, 64 and 12 of the 256 experts per layer in memory. This holds for prompt chunks of 100, 512 and 2,048 tokens, for answer steps of 1, 2 and 16 tokens, for INT8 prefill and without the prompt kernels.
+
 ## Qwen3.8-27B on the Mac mini (M6, 32 GB)
 
 - **Memory.** The model loads in 5.0 to 6.2 s and holds 17 GB. After a prompt of 21,066 tokens it holds 20 GB, or 21 to 22 GB with the MTP head.
@@ -346,7 +376,7 @@ The uio acceptance task passes at every effort: a Go module with two parallel su
 
 ## Expert streaming with oMLX
 
-Expert streaming keeps a share of a model's experts in memory and reads the others from the SSD when the router picks them. oiu does not do this. These runs use oMLX 0.8.9 on the Mac mini (M6, 32 GB), one server start each, without INT8 prefill (27 December 2026). The hit rate is the share of picked experts that were in memory during the story request.
+Expert streaming keeps a share of a model's experts in memory and reads the others from the SSD when the router picks them. [oiu does this for Qwen4](#expert-streaming-on-qwen4). These runs use oMLX 0.8.9 on the Mac mini (M6, 32 GB), one server start each, without INT8 prefill (27 December 2026). The hit rate is the share of picked experts that were in memory during the story request.
 
 Qwen4-35B-A3B-oQ4e-mtp, with the n-gram table on the SSD in every run:
 

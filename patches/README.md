@@ -83,6 +83,8 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [qwen4/8-bit-key-value-cache](mlx-swift-lm/qwen4/8-bit-key-value-cache.md) | [Apache-2.0](LICENSE-APACHE) | Lets the Qwen4 prompt and decode attention kernels read 8-bit keys and values from a `QuantizedKVCache`, and marks the indexer keys as 16-bit. |
 | [common/map-unaligned-tables](mlx-swift-lm/common/map-unaligned-tables.md) | [MIT](LICENSE-MIT) | Keeps the Qwen4 lookup tables in the checkpoint file at any byte offset, instead of copying 7.5 GB of them to a temporary file on every load. |
 | [common/top-k-from-best-blocks](mlx-swift-lm/common/top-k-from-best-blocks.md) | [MIT](LICENSE-MIT) | Finds the `top_k` best tokens in a few blocks of the vocabulary, instead of sorting all tokens twice per row. |
+| [common/expert-streaming](mlx-swift-lm/common/expert-streaming.md) | [MIT](LICENSE-MIT) | Keeps only some routed experts of a mixture-of-experts model in memory and reads the others from the checkpoint file when a step needs them (`expert_memory_gb`), in `ExpertStreaming.swift`. |
+| [qwen4/expert-streaming](mlx-swift-lm/qwen4/expert-streaming.md) | [MIT](LICENSE-MIT) | Uses it for Qwen4: ends the decode traces at the router, and runs a prompt chunk in groups of experts. |
 
 ## mlx
 

@@ -127,6 +127,13 @@ extension EngineActor {
             activeMemory: Memory.activeMemory)
 
         let turnBox = NonSendableClosureBox { (context: ModelContext) async throws -> GenerationSummary in
+            #if !OIU_REQUIRED_PATCHES_ONLY
+                let streaming = expertStreaming(of: context.model)
+                let expertsBefore = streaming?.statistics ?? .init()
+                let handlerBefore = streaming?.onReadFailure
+                streaming?.onReadFailure = { failure.record($0) }
+                defer { streaming?.onReadFailure = handlerBefore }
+            #endif
             let lease = try cache.lease(
                 tokens: prompt.cacheKeys, key: request.promptCacheKey,
                 makeDrafterLayers: drafter.map { drafter in
@@ -566,6 +573,11 @@ extension EngineActor {
             #if !OIU_REQUIRED_PATCHES_ONLY
                 summary.copiedTokens = copies?.proposedCount ?? 0
                 summary.acceptedCopiedTokens = copies?.acceptedCount ?? 0
+                if let experts = streaming?.statistics {
+                    summary.usedExperts = experts.used - expertsBefore.used
+                    summary.readExperts = experts.read - expertsBefore.read
+                    summary.expertBytesRead = experts.bytesRead - expertsBefore.bytesRead
+                }
             #endif
             let recordedOutcome = loopAndStopOutcome.withLock { $0 }
             if recordedOutcome.loopDetected {
