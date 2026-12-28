@@ -48,7 +48,7 @@ struct MLXFailureTests {
 
     @Test func loadErrorMappingPrefersRecordedMLXMemoryErrorOverSecondaryErrors() async {
         do {
-            _ = try await Engine.withLoadErrorMapping { failure in
+            _ = try await Engine.withMLXErrorMapping { failure in
                 failure.record("[METAL] Command buffer execution failed: Insufficient Memory")
                 throw ModelFactoryError.invalidConfiguration("secondary mismatch after OOM")
             }
@@ -62,7 +62,7 @@ struct MLXFailureTests {
         }
 
         do {
-            _ = try await Engine.withLoadErrorMapping { _ in
+            _ = try await Engine.withMLXErrorMapping { _ in
                 throw MLXError.caught("[METAL] Command buffer execution failed: OutOfMemory")
             }
             Issue.record("expected APIError.modelLoadOutOfMemory()")

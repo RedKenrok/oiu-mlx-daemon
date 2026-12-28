@@ -211,7 +211,7 @@ Serves OpenAI-compatible embeddings for embedding checkpoints (listed in `/v1/mo
 | Field | Status | Meaning |
 |---|---|---|
 | `model` | Honoured | Must be one of the listed embedding model IDs. Unknown IDs get 404; chat models get 400. |
-| `input` | Honoured | A non-empty string, an array of non-empty strings, an array of token IDs, or an array of token-ID arrays. Any input above the model's `max_position_embeddings` gets 400. |
+| `input` | Honoured | A non-empty string, an array of non-empty strings, an array of token IDs, or an array of token-ID arrays. Any input above the model's `max_position_embeddings` gets 400. The number of inputs has no limit of its own: they run in groups of similar length, so a long text does not slow down the short ones. |
 | `encoding_format` | Honoured | `"float"` (default) returns JSON arrays of floats; `"base64"` returns little-endian IEEE 754 float32 bytes encoded in base64. Other values get 400. |
 | `dimensions` | Honoured | Optional positive integer (`<=` the model's hidden size) that truncates each vector before L2 normalisation when the checkpoint normalises embeddings. |
 | `user` | Ignored | Harmless metadata accepted without changing output. |

@@ -107,6 +107,18 @@ struct EmbeddingEngineTests {
         #expect(ModelCatalog.isEmbeddingCheckpoint(folder) == appendsToken)
     }
 
+    /// One long input must not make the short ones as expensive as itself, and every input runs once.
+    @Test func groupsHoldInputsOfSimilarLength() {
+        #expect(EmbeddingEngine.groups(lengths: [8000, 200, 210, 190], limit: 1024) == [[3, 1, 2], [0]])
+        #expect(EmbeddingEngine.groups(lengths: [512, 512, 1], limit: 1024) == [[2, 0], [1]])
+        #expect(EmbeddingEngine.groups(lengths: [3000, 2000], limit: 1024) == [[1], [0]])
+        #expect(EmbeddingEngine.groups(lengths: [], limit: 1024).isEmpty)
+        let lengths = (0..<500).map { ($0 * 37) % 300 + 1 }
+        let groups = EmbeddingEngine.groups(lengths: lengths, limit: 1024)
+        #expect(groups.flatMap { $0 }.sorted() == Array(lengths.indices))
+        #expect(groups.allSatisfy { group in group.count * group.map { lengths[$0] }.max()! <= 1024 })
+    }
+
     /// Verifies that a batched call across unequal-length inputs matches single calls, produces unit-norm
     /// vectors, supports `dimensions` truncation, and rejects inputs exceeding `max_position_embeddings`.
     @Test func batchParityNormalizationDimensionsAndLengthRefusal() async throws {

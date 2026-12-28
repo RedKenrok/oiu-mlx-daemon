@@ -26,6 +26,8 @@ public actor EmbeddingEngine: HostedEmbeddingEngine {
     private let container: EmbedderModelContainer
     private let maxInputTokens: Int
     private let shouldNormalize: Bool
+    /// The most tokens of one group, with its padding. Larger groups are slower and need more memory.
+    static let groupTokens = 1024
 
     /// Creates an embedding engine owning an `EmbedderModelContainer`.
     private init(
@@ -62,89 +64,112 @@ public actor EmbeddingEngine: HostedEmbeddingEngine {
             shouldNormalize: shouldNormalize)
     }
 
-    /// Encodes a batch of text or token inputs into embedding vectors and returns total prompt tokens.
+    /// Encodes text or token inputs into embedding vectors and returns total prompt tokens.
+    ///
+    /// The inputs run in groups of similar length, because the model reads every input of a group as if it were as long as the longest one.
     public func embed(_ request: EmbeddingsRequest) async throws -> (vectors: [[Float]], promptTokens: Int) {
         let maxTokens = maxInputTokens
         let normalize = shouldNormalize
-        let requestedDimensions = request.dimensions
-        let inputs = request.inputs
         return try await container.perform { context in
-            var encodedBatches: [[Int]] = []
-            encodedBatches.reserveCapacity(inputs.count)
-            var totalTokens = 0
-            for item in inputs {
-                let ids: [Int]
-                switch item {
-                case .text(let text):
-                    ids = context.tokenizer.encode(text: text, addSpecialTokens: true)
-                case .tokens(let tokenIDs):
-                    ids = tokenIDs
+            let inputs = try request.inputs.map { try Self.tokens(of: $0, context: context, limit: maxTokens) }
+            let promptTokens = inputs.reduce(0) { $0 + $1.count }
+            let vectors = try await Engine.withMLXErrorMapping(promptTokens: promptTokens) { failure in
+                var vectors = [[Float]](repeating: [], count: inputs.count)
+                for group in Self.groups(lengths: inputs.map(\.count)) {
+                    try Task.checkCancellation()
+                    // Every group has other sizes, so MLX would keep the buffers of all of them.
+                    defer { Memory.clearCache() }
+                    let embedded = try Self.embed(
+                        group.map { inputs[$0] }, context: context, dimensions: request.dimensions,
+                        normalize: normalize, promptTokens: promptTokens, failure: failure)
+                    for (index, vector) in zip(group, embedded) { vectors[index] = vector }
                 }
-                guard !ids.isEmpty else {
-                    throw APIError.invalidRequest("Embedding input produced zero tokens.")
-                }
-                guard ids.count <= maxTokens else {
-                    throw APIError.invalidRequest(
-                        "Embedding input has \(ids.count) tokens, which exceeds the model's \(maxTokens)-token limit."
-                    )
-                }
-                encodedBatches.append(ids)
-                totalTokens += ids.count
+                return vectors
             }
-
-            let padTokenId =
-                context.tokenizer.convertTokenToId("[PAD]")
-                ?? context.tokenizer.convertTokenToId("<pad>")
-                ?? context.tokenizer.eosTokenId
-                ?? 0
-            let maxLength = encodedBatches.map(\.count).max() ?? 1
-            let batchCount = encodedBatches.count
-
-            var paddedTokens = [Int32](repeating: Int32(padTokenId), count: batchCount * maxLength)
-            var maskValues = [Int32](repeating: 0, count: batchCount * maxLength)
-            for (rowIndex, ids) in encodedBatches.enumerated() {
-                let rowOffset = rowIndex * maxLength
-                for (columnIndex, tokenID) in ids.enumerated() {
-                    paddedTokens[rowOffset + columnIndex] = Int32(tokenID)
-                    maskValues[rowOffset + columnIndex] = 1
-                }
-            }
-
-            let inputArray = MLXArray(paddedTokens, [batchCount, maxLength])
-            let attentionMask = MLXArray(maskValues, [batchCount, maxLength])
-            let output = context.model(
-                inputArray, positionIds: nil, tokenTypeIds: nil, attentionMask: attentionMask)
-            var pooled = context.pooling(
-                output, mask: attentionMask, normalize: false, applyLayerNorm: false)
-            if pooled.ndim == 1 {
-                pooled = pooled.expandedDimensions(axis: 0)
-            }
-            let fullDimension = pooled.dim(pooled.ndim - 1)
-            if let requestedDimensions {
-                guard requestedDimensions <= fullDimension else {
-                    throw APIError.invalidRequest(
-                        "Requested \"dimensions\" (\(requestedDimensions)) exceeds the model's \(fullDimension) embedding dimensions."
-                    )
-                }
-                pooled = pooled[0..., ..<requestedDimensions]
-            }
-            // A norm summed in bfloat16 leaves vectors visibly longer or shorter than 1.
-            pooled = pooled.asType(.float32)
-            if normalize {
-                let norm = MLX.sqrt(MLX.sum(pooled * pooled, axis: -1, keepDims: true))
-                pooled = pooled / MLX.maximum(norm, MLXArray(Float(1e-12)))
-            }
-            eval(pooled)
-            let flat = pooled.asArray(Float.self)
-            let outputDim = pooled.dim(1)
-            var vectors: [[Float]] = []
-            vectors.reserveCapacity(batchCount)
-            for rowIndex in 0..<batchCount {
-                let start = rowIndex * outputDim
-                vectors.append(Array(flat[start..<(start + outputDim)]))
-            }
-            return (vectors: vectors, promptTokens: totalTokens)
+            return (vectors: vectors, promptTokens: promptTokens)
         }
+    }
+
+    /// The token IDs of one input, or HTTP 400 when it is empty or longer than `limit`.
+    private static func tokens(of input: EmbeddingInput, context: EmbedderModelContext, limit: Int) throws -> [Int] {
+        let tokens: [Int] =
+            switch input {
+            case .text(let text): context.tokenizer.encode(text: text, addSpecialTokens: true)
+            case .tokens(let tokenIDs): tokenIDs
+            }
+        guard !tokens.isEmpty else {
+            throw APIError.invalidRequest("Embedding input produced zero tokens.")
+        }
+        guard tokens.count <= limit else {
+            throw APIError.invalidRequest(
+                "Embedding input has \(tokens.count) tokens, which exceeds the model's \(limit)-token limit.")
+        }
+        return tokens
+    }
+
+    /// Splits inputs into groups of similar length. A group holds at most `limit` tokens after padding, or one longer input.
+    ///
+    /// - Returns: the positions of the inputs in each group, from short to long inputs.
+    static func groups(lengths: [Int], limit: Int = groupTokens) -> [[Int]] {
+        var groups: [[Int]] = []
+        for index in lengths.indices.sorted(by: { lengths[$0] < lengths[$1] }) {
+            if let group = groups.last, (group.count + 1) * lengths[index] <= limit {
+                groups[groups.count - 1].append(index)
+            } else {
+                groups.append([index])
+            }
+        }
+        return groups
+    }
+
+    /// Runs one group through the model and returns its vectors in the same order.
+    private static func embed(
+        _ inputs: [[Int]], context: EmbedderModelContext, dimensions: Int?, normalize: Bool, promptTokens: Int,
+        failure: MLXFailure
+    ) throws -> [[Float]] {
+        let padTokenID =
+            context.tokenizer.convertTokenToId("[PAD]")
+            ?? context.tokenizer.convertTokenToId("<pad>")
+            ?? context.tokenizer.eosTokenId
+            ?? 0
+        let length = inputs.map(\.count).max() ?? 1
+        let padded = inputs.flatMap { tokens in
+            tokens.map(Int32.init) + [Int32](repeating: Int32(padTokenID), count: length - tokens.count)
+        }
+        let mask = MLXArray(
+            inputs.flatMap { tokens in
+                [Int32](repeating: 1, count: tokens.count) + [Int32](repeating: 0, count: length - tokens.count)
+            }, [inputs.count, length])
+        // A mask takes a byte per pair of tokens and a slower path through the attention. Qwen3 reads from left to right, so no token sees the padding behind it.
+        let needsMask = !(context.model is MLXEmbedders.Qwen3Model) && inputs.contains { $0.count < length }
+        let output = context.model(
+            MLXArray(padded, [inputs.count, length]), positionIds: nil, tokenTypeIds: nil,
+            attentionMask: needsMask ? mask : nil)
+        var pooled = context.pooling(output, mask: mask, normalize: false, applyLayerNorm: false)
+        if pooled.ndim == 1 {
+            pooled = pooled.expandedDimensions(axis: 0)
+        }
+        let fullDimension = pooled.dim(pooled.ndim - 1)
+        if let dimensions {
+            guard dimensions <= fullDimension else {
+                throw APIError.invalidRequest(
+                    "Requested \"dimensions\" (\(dimensions)) exceeds the model's \(fullDimension) embedding dimensions."
+                )
+            }
+            pooled = pooled[0..., ..<dimensions]
+        }
+        // A norm summed in bfloat16 leaves vectors visibly longer or shorter than 1.
+        pooled = pooled.asType(.float32)
+        if normalize {
+            let norm = MLX.sqrt(MLX.sum(pooled * pooled, axis: -1, keepDims: true))
+            pooled = pooled / MLX.maximum(norm, MLXArray(Float(1e-12)))
+        }
+        eval(pooled)
+        // A failed step leaves an array without data, and reading it can crash the process.
+        try failure.check(promptTokens: promptTokens)
+        let values = pooled.asArray(Float.self)
+        let dimension = pooled.dim(1)
+        return inputs.indices.map { Array(values[($0 * dimension)..<(($0 + 1) * dimension)]) }
     }
 
     /// Estimates on-disk weight bytes for co-residence memory checks before loading the embedder.
