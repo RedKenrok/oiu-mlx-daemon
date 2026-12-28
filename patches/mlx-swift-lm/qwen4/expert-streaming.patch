@@ -15,7 +15,7 @@ index 50c37ee..7af42f5 100644
          model.ngramTables + (lmHead == nil ? [] : [model.embedTokens])
      }
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index dcd8f20..846ae55 100644
+index dcd8f20..a2ff23c 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -1522,8 +1522,12 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
@@ -217,7 +217,7 @@ index dcd8f20..846ae55 100644
 +    }
 +
 +    /// The routed expert outputs of a prompt step in sorted order, one group of experts after the
-+    /// other, each as many as there are slots.
++    /// other.
 +    private func streamedExpertOutputs(
 +        _ x: MLXArray, _ indices: MLXArray, _ expertSlots: ExpertSlots
 +    ) -> (output: MLXArray, inverseOrder: MLXArray) {

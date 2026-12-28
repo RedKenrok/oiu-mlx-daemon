@@ -125,10 +125,9 @@ extension EngineActor {
             cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval,
             activeMemory: Memory.activeMemory)
         let prefillStepSize =
-            family.promptStepBytesPerToken.map { bytes in
+            family.promptStepMemory.map { memory in
                 governor.promptStep(
-                    base: self.prefillStepSize, largest: largestPrefillStepSize, bytesPerStepToken: bytes,
-                    requestTokens: prompt.tokens.count + answerReservation.reservedTokens,
+                    base: self.prefillStepSize, largest: largestPrefillStepSize, memory: memory,
                     activeMemory: Memory.activeMemory)
             } ?? self.prefillStepSize
         let parameters = {

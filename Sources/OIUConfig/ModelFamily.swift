@@ -83,6 +83,14 @@ public enum Int8PrefillPath: String, Equatable, Sendable {
     }
 }
 
+/// What reading a prompt adds to memory, measured on a real checkpoint.
+public struct PromptStepMemory: Equatable, Sendable {
+    /// The temporary memory of a step, per token of the step.
+    public let bytesPerStepToken: Int
+    /// The growth of the caches per token, used until a request has measured it.
+    public let cacheBytesPerToken: Int
+}
+
 /// Encapsulates all model-family-specific conventions so adding a new family is one file plus tests.
 ///
 /// Selected once from the checkpoint's `config.json` (`model_type` and `architectures`) and logged
@@ -106,8 +114,8 @@ public protocol ModelFamily: Sendable {
     var eightBitCacheNeedsSpeedPatches: Bool { get }
     /// Whether `expert_memory_gb` works for this family.
     var streamsExperts: Bool { get }
-    /// The temporary memory that a prompt step needs per token, for families that stream experts.
-    var promptStepBytesPerToken: Int? { get }
+    /// The memory that reading a prompt needs, for families that stream experts.
+    var promptStepMemory: PromptStepMemory? { get }
     /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
     var hasSlidingWindowLayers: Bool { get }
 
@@ -182,7 +190,7 @@ extension ModelFamily {
     public var streamsExperts: Bool { false }
 
     /// Only measured for families that stream experts.
-    public var promptStepBytesPerToken: Int? { nil }
+    public var promptStepMemory: PromptStepMemory? { nil }
 
     /// Default families do not require sliding-window snapshot handling beyond standard `KVCache.isTrimmable`.
     public var hasSlidingWindowLayers: Bool { false }

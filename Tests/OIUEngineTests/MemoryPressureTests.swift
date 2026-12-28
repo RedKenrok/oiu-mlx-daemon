@@ -24,25 +24,36 @@ struct MemoryPressureTests {
 
     /// With streamed experts, a prompt step grows only as far as the GPU working set and the free memory allow, and the pool of freed buffers stays small.
     @Test func streamedPromptStepsFollowTheFreeMemory() {
-        func governor(streamsExperts: Bool) -> EngineMemoryGovernor {
+        func governor(streamsExperts: Bool, memoryGuard: MemoryGuard = .balanced) -> EngineMemoryGovernor {
             EngineMemoryGovernor(
                 backedTableBytes: 4 << 30, cacheBudgetBytes: 1 << 30, residentTokenLimit: nil,
-                memoryGuard: .balanced, streamsExperts: streamsExperts, workingSetBytes: 20 << 30)
+                memoryGuard: memoryGuard, streamsExperts: streamsExperts, workingSetBytes: 20 << 30)
         }
-        /// The step for a model of 8 GiB with 4 GiB of tables in the checkpoint file.
-        func step(active: Int = 12 << 30, available: Int, largest: Int = 8192) -> Int {
-            governor(streamsExperts: true).promptStep(
-                base: 2048, largest: largest, bytesPerStepToken: 1 << 20, requestTokens: 20_000,
-                activeMemory: active, availableBytes: available)
+        // 1 MiB per token of a step, and 128 KiB of cache per token before a request has measured it.
+        let memory = PromptStepMemory(bytesPerStepToken: 1 << 20, cacheBytesPerToken: 1 << 17)
+        /// The step for a new prompt of 8,192 tokens without answer (1 GiB of cache), on a model of 8 GiB with 4 GiB of tables in the checkpoint file.
+        func step(
+            active: Int = 12 << 30, available: Int, largest: Int = 8192, prompt: Int = 8192,
+            memoryGuard: MemoryGuard = .balanced
+        ) -> Int {
+            let governor = governor(streamsExperts: true, memoryGuard: memoryGuard)
+            governor.makeRoomForRequest(
+                prompt: RenderedPrompt(tokens: Array(0..<prompt), primedReasoning: false), key: nil, answerTokens: 0,
+                cache: PromptCache(budget: 1 << 30), hasDrafter: false, snapshotInterval: 0, activeMemory: active)
+            return governor.promptStep(
+                base: 2048, largest: largest, memory: memory, activeMemory: active, availableBytes: available)
         }
-        #expect(step(available: 16 << 30) == 8192)
-        #expect(step(available: 5 << 30) == 4096)
+        // 8 GiB for the step, 1 GiB for the cache and the margin of 512 MiB.
+        #expect(step(available: 10 << 30) == 8192)
+        #expect(step(available: 9 << 30) == 4096)
+        #expect(step(available: 10 << 30, prompt: 16384) == 4096)
         // Too little memory never makes the step shorter than the setting.
         #expect(step(available: 1 << 30) == 2048)
-        // 19 GiB of the working set may fill, and 13 GiB are taken.
+        // Of the working set, 19 GiB may fill. 13 GiB and the cache are taken.
         #expect(step(active: 17 << 30, available: 16 << 30) == 4096)
         // A step that the user set is also the largest.
         #expect(step(available: 16 << 30, largest: 2048) == 2048)
+        #expect(step(available: 9 << 30, memoryGuard: .off) == 4096)
 
         let pool = { (governor: EngineMemoryGovernor) in
             governor.computeBufferCacheLimit(activeMemory: 12 << 30, defaultLimit: 30 << 30)

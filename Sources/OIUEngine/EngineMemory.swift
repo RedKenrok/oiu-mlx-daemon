@@ -211,6 +211,8 @@ public final class EngineMemoryGovernor {
     private(set) var drafterBytesPerToken: Int?
     /// Last valid measurement of one non-trimmable snapshot copy, retained after eviction.
     private(set) var snapshotBytes: Int = 0
+    /// What the current request adds to memory, from `makeRoomForRequest`: the tokens that are not in memory yet with the room for the answer, and the bytes of new snapshots and copies.
+    private(set) var requestGrowth: (tokens: Int, extraBytes: Int)?
     /// Lengths of the latest answers, oldest first, which tell how much room the next answer probably needs.
     private var recentAnswerTokens: [Int] = []
 
@@ -374,6 +376,7 @@ public final class EngineMemoryGovernor {
         activeMemory: Int
     ) -> Int {
         recordMeasurements(from: cache)
+        requestGrowth = nil
         var moved = 0
         if let limit = residentTokenLimit {
             moved += makeRoomInTokenLimit(
@@ -389,34 +392,34 @@ public final class EngineMemoryGovernor {
             let targetGrowth = growingTokens * targetPerToken
             let drafterGrowth = growingTokens * drafterPerToken
             let growth = targetGrowth + drafterGrowth + plan.extraBytes
+            requestGrowth = (growingTokens, plan.extraBytes)
             moved += makeRoomInWorkingSet(
                 growth: growth, continuing: prompt.cacheKeys, cache: cache, activeMemory: activeMemory)
         }
         return moved
     }
 
-    /// The prompt tokens per step for one request. A longer step reads the streamed experts fewer times, but needs more memory while it runs.
+    /// The prompt tokens per step for the request that `makeRoomForRequest` made room for. A longer step reads the streamed experts fewer times, but needs more memory while it runs.
     ///
     /// Doubles `base` up to `largest` as long as the step fits next to the model, the cached prompts and the request, in the GPU working set and in the free memory of the system. Nothing leaves memory for a longer step.
     /// - Parameters:
-    ///   - bytesPerStepToken: The temporary memory of a prompt step, per token.
-    ///   - requestTokens: The tokens of the prompt and the room for its answer.
+    ///   - memory: What a prompt of this model family needs, per token.
     func promptStep(
-        base: Int, largest: Int, bytesPerStepToken: Int, requestTokens: Int, activeMemory: Int,
-        availableBytes: Int? = nil
+        base: Int, largest: Int, memory: PromptStepMemory, activeMemory: Int, availableBytes: Int? = nil
     ) -> Int {
-        let growth = requestTokens * (combinedBytesPerToken ?? 0)
-        var room = Int.max
-        if let workingSetBytes {
-            let resident = max(0, activeMemory - backedTableBytes)
-            room =
-                Int(Double(workingSetBytes) * Self.workingSetShareForRequests) - resident - embeddingModelBytes - growth
-        }
-        if let available = availableBytes ?? MemoryBudget.availableBytes(memoryGuard: memoryGuard) {
-            room = min(room, available - growth)
-        }
+        // Without the memory guard, the free memory still decides here, because a longer step is only a choice.
+        let counted = memoryGuard == .off ? MemoryGuard.aggressive : memoryGuard
+        guard largest > base, let workingSetBytes, let requestGrowth,
+            let available = availableBytes ?? MemoryBudget.availableBytes(memoryGuard: counted)
+        else { return base }
+        // Before the first request, nothing has measured the cache yet.
+        let growth =
+            requestGrowth.tokens * (combinedBytesPerToken ?? memory.cacheBytesPerToken) + requestGrowth.extraBytes
+        let resident = max(0, activeMemory - backedTableBytes)
+        let ceiling = Int(Double(workingSetBytes) * Self.workingSetShareForRequests)
+        let room = min(ceiling - resident - embeddingModelBytes, available - MemoryBudget.margin) - growth
         var step = base
-        while step * 2 <= largest, step * 2 * bytesPerStepToken <= room { step *= 2 }
+        while step * 2 <= largest, step * 2 * memory.bytesPerStepToken <= room { step *= 2 }
         return step
     }
 

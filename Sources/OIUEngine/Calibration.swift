@@ -106,6 +106,8 @@ public enum Calibration {
         // Random prompts must not reach the SSD cache, and only the try itself may hold memory.
         trial.ssdCacheGB = 0
         trial.cacheMemoryMB = 0
+        // A fixed step: with streamed experts, a longer step for the longer probe would count as growth per token. The longest prompts have no room for a longer step anyway.
+        trial.sources["prefill_step_size"] = "calibration"
         let modelDirectory = URL(fileURLWithPath: model.model)
         let checkpointLimit = ModelCatalog.declaredContextLimit(modelDirectory) ?? 1 << 20
         let effectiveAnswer = effectiveAnswerTokens(forCheckpointLimit: checkpointLimit)

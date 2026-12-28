@@ -585,11 +585,13 @@ The main agent did not compact its context in either run. The difference in time
 | Qwen4-35B-A3B-oQ4e-mtp | on | 16 | 122,880 | 155 s |
 | Qwen4-35B-A3B-oQ4e-mtp | on | 8 | 210,944 | 204 s |
 | Qwen4-35B-A3B-oQ4e-mtp | off | 16 | 169,984 | 188 s |
+| Qwen4-35B-A3B-oQ4e-mtp, 25% of the experts in memory | on | 16 | 560,128 | 2,262 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 16 | 59,392 | 354 s |
 | Qwen3.8-27B-OptiQ-4bit | off | 16 | 67,584 | 389 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 8 | 86,016 | 1,330 s |
 
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
+- **[Expert streaming](#expert-streaming-on-qwen4) makes the window 4.6 times as large,** with `expert_memory_gb = 4.54` and `memory_guard = "aggressive"`. The largest prompt that fit had 559,616 tokens and took 1,084 s with its answer. The first try, with 622,080 tokens, ran out of GPU memory.
 - **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `common/mtp-prefill-memory-and-last-token-logits`, the window with MTP is 8,192 instead of 26,624 tokens. Without `common/tiled-quantized-prefill-attention`, the 8-bit window is 32,768 instead of 76,800.
 
 ## Comparison table for the README

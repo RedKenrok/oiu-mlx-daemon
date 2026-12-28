@@ -623,7 +623,7 @@ public struct Configuration: Sendable {
         if old.temperature != new.temperature { record("temperature") }
         if old.queueSize != new.queueSize { record("queue_size") }
         if old.socket != new.socket { record("socket") }
-        // A set value also replaces the shorter default of large dense models, so setting the general default changes those models.
+        // A set value also replaces the shorter default of large dense models, and stops the daemon from choosing longer steps with streamed experts. So setting the general default changes something.
         let wasDefault = (old.sources["prefill_step_size"] ?? "default") == "default"
         let isDefault = (new.sources["prefill_step_size"] ?? "default") == "default"
         if old.prefillStepSize != new.prefillStepSize || wasDefault != isDefault { record("prefill_step_size") }
