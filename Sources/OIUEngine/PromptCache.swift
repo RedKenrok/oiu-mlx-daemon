@@ -303,6 +303,12 @@ public final class PromptCache {
             layer is CacheList ? layer.maxTrimCount : layer.offset
         }
 
+        /// The token positions that this entry keeps in memory. After an answer, the layers also hold the answer, which `tokens` leaves out.
+        var heldPositions: Int {
+            layers.flatMap(Entry.parts).filter(Entry.canGoBackToAnyLength).map { Entry.heldTokens($0) }
+                .reduce(tokens.count, max)
+        }
+
         /// The lengths this entry can go back to, or nil when it can go back to any length.
         ///
         /// Layers that can all be cut back go back to any length, but a model that carries state
@@ -680,11 +686,13 @@ public final class PromptCache {
         let continued = longestContinued(prompt)
         let newTokens = prompt.count - (continued?.length ?? 0) + answerTokens
         var candidates = evictionOrder(keeping: continued?.entry)
-        var held = (entries + pending).reduce(0) { $0 + $1.tokens.count }
+        // The new tokens of a continued entry take the place of the answer that its layers still hold.
+        let requested = max((continued?.entry.tokens.count ?? 0) + newTokens, continued?.entry.heldPositions ?? 0)
+        var held = candidates.reduce(requested) { $0 + $1.heldPositions }
         var moved: [Entry] = []
-        while held + newTokens > limit, !candidates.isEmpty {
+        while held > limit, !candidates.isEmpty {
             let oldest = candidates.removeFirst()
-            held -= oldest.tokens.count
+            held -= oldest.heldPositions
             moved.append(oldest)
         }
         return moveOut(moved)

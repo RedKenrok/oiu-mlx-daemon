@@ -217,6 +217,20 @@ Two conversations of up to about 23,000 tokens took turns for five turns each, w
 
 Four conversations of 32,000 to 38,000 tokens with `cache_memory_mb` 8192 also passed. The footprint reached 24 GB, and swap did not grow.
 
+### Room for the answer
+
+A client such as uio sends the whole context window as `max_tokens`. Two conversations of about 21,000 tokens took turns for four turns each, with the window as `max_tokens` and answers of at most 84 tokens (`comparisons/alternate-conversations.sh`, 27 December 2026, Mac mini (M6, 32 GB)). The table compares room for `max_tokens` with [room for the longest recent answer](architecture.md#memory-pressure), as the time to the first token of a turn after the first:
+
+| Model | SSD cache | Room for `max_tokens` | Room for the longest recent answer |
+|---|---|---|---|
+| Qwen4-35B-A3B, limit of 48,012 tokens | on | 0.23 to 0.40 s | 0.21 to 0.23 s |
+| Qwen4-35B-A3B, limit of 48,012 tokens | off | 0.21 to 0.23 s for one conversation, 13.0 to 13.1 s for the other | 0.21 to 0.22 s |
+| Qwen3.8-27B, no calibration | on | 0.78 to 1.50 s, three moves to the SSD | 0.74 to 1.14 s, no moves |
+
+- **The SSD cache hides most of the cost.** Without it, a conversation that leaves memory must be read again.
+- **Qwen4 without a calibration does not change.** Three conversations stay in memory both ways.
+- **An answer that outgrows its room moves the other conversation out in time.** With the same limit, an answer of 13,223 tokens passed its reservation of 4,096 tokens. The other conversation went to the SSD during that answer, which then went on to its end.
+
 ## Qwen3.8-27B on the Mac mini (M6, 32 GB)
 
 - **Memory.** The model loads in 5.0 to 6.2 s and holds 17 GB. After a prompt of 21,066 tokens it holds 20 GB, or 21 to 22 GB with the MTP head.

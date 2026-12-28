@@ -29,7 +29,8 @@ esac
 # curl splits a received block over lines of 64 characters, so each block is joined before it is
 # searched. The trace also holds the request body, which is skipped because it is sent, not received.
 awk '
-function seconds(stamp,    part) { split(stamp, part, ":"); return part[1] * 3600 + part[2] * 60 + part[3] }
+# The trace has times of day, so a time before the start belongs to the next day.
+function seconds(stamp,    part, total) { split(stamp, part, ":"); total = part[1] * 3600 + part[2] * 60 + part[3]; return (start != "" && total < start) ? total + 86400 : total }
 function finish() {
     if (!receiving) return
     if (block ~ /"(content|reasoning_content|reasoning)":"[^"]|"tool_calls":\[/) { if (first == "") first = moment; last = moment }

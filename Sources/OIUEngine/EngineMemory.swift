@@ -182,6 +182,8 @@ public final class EngineMemoryGovernor {
     /// Share of the GPU working set that the model, cached prompts, and one request may fill.
     /// Matches the point where MLX starts to empty its pool of freed buffers.
     static let workingSetShareForRequests = 0.95
+    /// How many answers `reservedAnswerTokens` looks back.
+    static let recentAnswerCount = 8
 
     /// Resident model weights in GPU memory (excluding file-backed lookup tables).
     private(set) var residentModelBytes: Int = 0
@@ -207,6 +209,8 @@ public final class EngineMemoryGovernor {
     private(set) var drafterBytesPerToken: Int?
     /// Last valid measurement of one non-trimmable snapshot copy, retained after eviction.
     private(set) var snapshotBytes: Int = 0
+    /// Lengths of the latest answers, oldest first, which tell how much room the next answer probably needs.
+    private var recentAnswerTokens: [Int] = []
 
     /// Creates a memory governor for one loaded model inside `EngineActor`.
     init(
@@ -340,6 +344,18 @@ public final class EngineMemoryGovernor {
         return nil
     }
 
+    /// Keeps the length of a finished answer for the reservations of later requests.
+    func recordAnswer(tokens: Int) {
+        recentAnswerTokens = (recentAnswerTokens + [tokens]).suffix(Self.recentAnswerCount)
+    }
+
+    /// The answer tokens to make room for before a request that may write `maxTokens` tokens.
+    ///
+    /// Clients often send the whole context window as `max_tokens`. Room for all of it would push every other conversation out of memory, although most answers are short. So this is the longest recent answer, and `AnswerReservation` makes more room while a longer answer is written.
+    func reservedAnswerTokens(maxTokens: Int) -> Int {
+        min(maxTokens, max(AnswerReservation.stepTokens, recentAnswerTokens.max() ?? 0))
+    }
+
     /// Question 2 (inside `EngineActor` right before leasing): decides what must leave memory first
     /// so the request stays within both the calibrated resident token limit and 95% of the GPU
     /// working set, accounting separately for target growth, drafter growth, snapshots, and step peak.
@@ -356,9 +372,10 @@ public final class EngineMemoryGovernor {
         recordMeasurements(from: cache)
         var moved = 0
         if let limit = residentTokenLimit {
-            moved += cache.makeRoom(for: prompt.cacheKeys, answerTokens: answerTokens, limit: limit)
+            moved += makeRoomInTokenLimit(
+                limit, for: prompt.cacheKeys, answerTokens: answerTokens, cache: cache)
         }
-        if let workingSetBytes {
+        if workingSetBytes != nil {
             let plan = cache.plan(
                 for: prompt, key: key, snapshotInterval: snapshotInterval,
                 maxOptionalSnapshotBytes: cache.budget / 2, preferringDrafter: hasDrafter)
@@ -368,21 +385,96 @@ public final class EngineMemoryGovernor {
             let targetGrowth = growingTokens * targetPerToken
             let drafterGrowth = growingTokens * drafterPerToken
             let growth = targetGrowth + drafterGrowth + plan.extraBytes
-            let needed = stepReserveBytes + embeddingModelBytes + growth
-            // MLX counts the tables that stay in the checkpoint file as active memory. Their pages are
-            // file cache that macOS can drop, so they take no room from the prompt caches.
-            let resident = max(0, activeMemory - backedTableBytes)
-            let ceiling = Int(Double(workingSetBytes) * Self.workingSetShareForRequests)
-            let workingSetMoved = cache.makeRoom(for: prompt.cacheKeys, bytes: resident + needed - ceiling)
-            if workingSetMoved > 0 {
-                log(
-                    String(
-                        format: "moved %d cached prompts out of memory to leave %.1f GB for the request",
-                        workingSetMoved, Double(needed) / 1e9))
-            }
-            moved += workingSetMoved
+            moved += makeRoomInWorkingSet(
+                growth: growth, continuing: prompt.cacheKeys, cache: cache, activeMemory: activeMemory)
         }
         return moved
+    }
+
+    /// Makes room for the next part of an answer that outgrows its reservation, and returns how many cached prompts left memory.
+    ///
+    /// Call this only on the thread that generates the answer, between two tokens. The request holds the exclusive turn of `EngineActor`, so nothing else uses `cache` then. The entry of the request is on lease and not in `cache`, so it cannot leave.
+    /// - Parameters:
+    ///   - heldTokens: The tokens of the prompt and of the answer so far.
+    ///   - growingTokens: The tokens that the answer may still add with the new reservation.
+    ///   - activeMemory: Reads the bytes that MLX uses now.
+    @discardableResult
+    func makeRoomForAnswer(
+        heldTokens: Int, growingTokens: Int, cache: PromptCache, hasDrafter: Bool,
+        activeMemory: () -> Int
+    ) -> Int {
+        var moved = 0
+        if let limit = residentTokenLimit {
+            moved += makeRoomInTokenLimit(limit, for: [], answerTokens: heldTokens + growingTokens, cache: cache)
+        }
+        let bytesPerToken = (targetBytesPerToken ?? 0) + (hasDrafter ? drafterBytesPerToken ?? 0 : 0)
+        // A branch shares snapshots with the entry it came from, so that entry can free less than it holds. Memory is therefore measured again after each move.
+        while true {
+            let count = makeRoomInWorkingSet(
+                growth: growingTokens * bytesPerToken, continuing: [], cache: cache, activeMemory: activeMemory())
+            if count == 0 { return moved }
+            moved += count
+        }
+    }
+
+    /// Moves cached prompts out until the new tokens of `prompt` and `answerTokens` fit in the calibrated token limit.
+    private func makeRoomInTokenLimit(
+        _ limit: Int, for prompt: [Int], answerTokens: Int, cache: PromptCache
+    ) -> Int {
+        let moved = cache.makeRoom(for: prompt, answerTokens: answerTokens, limit: limit)
+        if moved > 0 {
+            log("moved \(moved) cached prompts out of memory to stay within the calibrated \(limit) tokens")
+        }
+        return moved
+    }
+
+    /// Moves cached prompts out until `growth` bytes and the peak of a step fit in the share of the GPU working set for requests. The entry that `prompt` continues stays.
+    private func makeRoomInWorkingSet(
+        growth: Int, continuing prompt: [Int], cache: PromptCache, activeMemory: Int
+    ) -> Int {
+        guard let workingSetBytes else { return 0 }
+        let needed = stepReserveBytes + embeddingModelBytes + growth
+        // MLX counts the tables that stay in the checkpoint file as active memory. Their pages are
+        // file cache that macOS can drop, so they take no room from the prompt caches.
+        let resident = max(0, activeMemory - backedTableBytes)
+        let ceiling = Int(Double(workingSetBytes) * Self.workingSetShareForRequests)
+        let moved = cache.makeRoom(for: prompt, bytes: resident + needed - ceiling)
+        if moved > 0 {
+            log(
+                String(
+                    format: "moved %d cached prompts out of memory to leave %.1f GB for the request",
+                    moved, Double(needed) / 1e9))
+        }
+        return moved
+    }
+}
+
+/// The room that one answer has in memory, which grows in steps while the answer is written.
+struct AnswerReservation {
+    /// The smallest reservation, and the size of each later step.
+    static let stepTokens = 4096
+    /// How many tokens before the end of the reservation the next step follows. MTP adds several tokens at once, and a prompt cache allocates 256 tokens at a time.
+    static let marginTokens = 512
+
+    /// The most tokens that the answer can have.
+    let maxTokens: Int
+    /// The answer tokens that have room now.
+    private(set) var reservedTokens: Int
+    /// The answer tokens so far.
+    private(set) var generatedTokens = 0
+
+    /// Starts with the room that was made before the request.
+    init(reservedTokens: Int, maxTokens: Int) {
+        self.reservedTokens = reservedTokens
+        self.maxTokens = maxTokens
+    }
+
+    /// Counts one token. Returns how many more tokens need room when the reservation runs out, and otherwise nil.
+    mutating func addToken() -> Int? {
+        generatedTokens += 1
+        guard reservedTokens < maxTokens, generatedTokens + Self.marginTokens >= reservedTokens else { return nil }
+        reservedTokens = min(maxTokens, reservedTokens + Self.stepTokens)
+        return reservedTokens - generatedTokens
     }
 }
 
