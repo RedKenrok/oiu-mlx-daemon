@@ -52,6 +52,18 @@ enum TestCheckpoint {
         return true
     }
 
+    /// Whether experts can leave memory, which needs the speed patches.
+    static var hasStreamedExperts: Bool {
+        #if OIU_REQUIRED_PATCHES_ONLY
+            return false
+        #else
+            return directory.map { ModelFamilyRegistry.detect(in: $0).streamsExperts } ?? false
+        #endif
+    }
+
+    /// Whether this is a small checkpoint from `make test-engine`, whose experts always fit.
+    static var isTiny: Bool { directory?.lastPathComponent.hasPrefix("tiny-") ?? false }
+
     /// Whether the library knows how this model marks its reasoning. Gemma 3 does not reason.
     static var hasReasoning: Bool { !modelType.hasPrefix("gemma3") }
 }
@@ -127,8 +139,8 @@ struct PromptCacheCorrectnessTests {
     static let testChatTemplate = ProcessInfo.processInfo.environment["OIU_TEST_CHAT_TEMPLATE"]
 
     /// The `expert_memory_gb` that OIU_TEST_EXPERT_MEMORY_GB sets, to run every test with streamed experts.
-    static let testExpertMemoryGB =
-        ProcessInfo.processInfo.environment["OIU_TEST_EXPERT_MEMORY_GB"].flatMap(Double.init) ?? 0
+    static let testExpertMemory =
+        ProcessInfo.processInfo.environment["OIU_TEST_EXPERT_MEMORY_GB"].flatMap(ExpertMemory.init) ?? .all
 
     /// Loads the model that OIU_TEST_MODEL names, with a renderer for its chat template.
     ///
@@ -139,8 +151,9 @@ struct PromptCacheCorrectnessTests {
         let directory = URL(fileURLWithPath: path)
         let container = try await loadModelContainer(
             from: LocalFilesOnly(), using: TransformersTokenizerLoader(),
-            configuration: Engine.modelConfiguration(directory: directory, expertMemoryGB: testExpertMemoryGB))
-        await Engine.prepareExpertStreaming(container, requested: testExpertMemoryGB > 0)
+            configuration: Engine.modelConfiguration(
+                directory: directory, expertMemoryBytes: testExpertMemory.mostBytes))
+        await Engine.prepareExpertStreaming(container, requested: testExpertMemory != .all)
         let backed = try await container.memory().backed
         await MLXProcessSettings.shared.applyBackedTablesLimit(backedTableBytes: backed)
         let rawTokenizer = await container.tokenizer
@@ -278,7 +291,7 @@ struct PromptCacheCorrectnessTests {
         var configuration = Configuration()
         configuration.model = modelPath
         configuration.chatTemplate = Self.testChatTemplate
-        configuration.expertMemoryGB = Self.testExpertMemoryGB
+        configuration.expertMemory = Self.testExpertMemory
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-mtp-correct-\(UUID().uuidString)").path
@@ -370,7 +383,7 @@ struct PromptCacheCorrectnessTests {
         var configA = Configuration()
         configA.model = modelPath
         configA.chatTemplate = Self.testChatTemplate
-        configA.expertMemoryGB = Self.testExpertMemoryGB
+        configA.expertMemory = Self.testExpertMemory
         configA.cacheDirectory = tempRoot.appendingPathComponent("cache").path
         configA.ssdCacheGB = 0
         configA.keepWarmSeconds = 0
@@ -479,7 +492,7 @@ struct PromptCacheCorrectnessTests {
         var configuration = Configuration()
         configuration.model = modelPath
         configuration.chatTemplate = Self.testChatTemplate
-        configuration.expertMemoryGB = Self.testExpertMemoryGB
+        configuration.expertMemory = Self.testExpertMemory
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-seed-\(UUID().uuidString)").path
@@ -498,6 +511,89 @@ struct PromptCacheCorrectnessTests {
         let second = try await Self.generate(seededRequest, prompt: seededPrompt, on: engine)
         #expect(first.content == second.content)
         #expect(first.reasoning == second.reasoning)
+    }
+
+    /// Experts that leave memory and come back between requests do not change an answer, and their memory becomes free.
+    @Test(.enabled(if: TestCheckpoint.hasStreamedExperts, "The experts of this model stay in memory."))
+    func resizedExpertsKeepTheAnswer() async throws {
+        let directory = try #require(TestCheckpoint.directory)
+        var configuration = Configuration()
+        configuration.model = directory.path
+        configuration.chatTemplate = Self.testChatTemplate
+        configuration.expertMemory = .automatic
+        // The free memory of the Mac must not change the sizes that this test sets.
+        configuration.memoryGuard = .off
+        // Another length of the prompt steps would round differently.
+        configuration.sources["prefill_step_size"] = "test"
+        configuration.keepWarmSeconds = 0
+        configuration.ssdCacheGB = 0
+        configuration.cacheDirectory =
+            FileManager.default.temporaryDirectory
+            .appendingPathComponent("oiu-experts-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+        let engine = try await Engine.load(configuration)
+        let plan = try #require(await engine.runtime.expertPlan)
+        #expect(plan.current >= plan.smallest)
+
+        var request = try Self.request(Self.question)
+        request.maxTokens = 12
+        request.temperature = 0
+        let prompt = try engine.renderer.render(request)
+        var expected: String?
+        var activeBeside: Int?
+        for slots in [plan.smallest, plan.expertsPerLayer, plan.smallest + 1, plan.smallest] {
+            await engine.runtime.resizeExperts(to: slots, because: "for a test")
+            await engine.releaseCaches()
+            Memory.clearCache()
+            let answer = try await Self.generate(request, prompt: prompt, on: engine)
+            let text = "\(answer.reasoning)|\(answer.content)"
+            #expect(expected == nil || text == expected, "\(slots) experts")
+            expected = text
+            #expect(engine.memoryFacts.withLockedValue { $0.expertMemory?.expertsInMemory } == slots)
+
+            await engine.releaseCaches()
+            let active = Memory.activeMemory - slots * plan.bytesPerSlot
+            // What is in memory next to the experts stays the same.
+            if let activeBeside {
+                #expect(abs(active - activeBeside) < max(plan.bytesPerSlot, 1 << 24), "\(slots) experts")
+            }
+            activeBeside = activeBeside ?? active
+        }
+    }
+
+    /// Experts grow after a pause, a cancelled growth changes nothing, and memory pressure makes them shrink.
+    @Test(.enabled(if: TestCheckpoint.hasStreamedExperts && TestCheckpoint.isTiny, "Needs a small model with experts."))
+    func expertsGrowAfterAPause() async throws {
+        let directory = try #require(TestCheckpoint.directory)
+        var configuration = Configuration()
+        configuration.model = directory.path
+        configuration.expertMemory = .automatic
+        configuration.memoryGuard = .off
+        configuration.keepWarmSeconds = 0
+        configuration.ssdCacheGB = 0
+        configuration.cacheDirectory =
+            FileManager.default.temporaryDirectory
+            .appendingPathComponent("oiu-growth-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+        let engine = try await Engine.load(configuration)
+        let plan = try #require(await engine.runtime.expertPlan)
+        #expect(plan.current == plan.expertsPerLayer)
+        let reported = OSAllocatedUnfairLock(initialState: [Int]())
+        engine.observeExpertMemory { status in reported.withLock { $0.append(status?.expertsInMemory ?? -1) } }
+
+        await engine.shrinkExperts()
+        let shrunk = try #require(await engine.runtime.expertPlan?.current)
+        #expect(shrunk < plan.expertsPerLayer)
+        #expect(engine.memoryFacts.withLockedValue { $0.expertsCanGrow })
+
+        engine.scheduleExpertGrowth(after: .seconds(30))
+        await engine.cancelExpertGrowth()?.value
+        #expect(await engine.runtime.expertPlan?.current == shrunk)
+
+        engine.scheduleExpertGrowth(after: .milliseconds(20))
+        await engine.expertGrowthTask.withLockedValue { $0 }?.value
+        #expect(await engine.runtime.expertPlan?.current == plan.expertsPerLayer)
+        #expect(reported.withLock { $0 } == [plan.expertsPerLayer, shrunk, plan.expertsPerLayer])
     }
 
     /// A raw prompt with the text of the chat template gives the same tokens and answer as the chat request, and a changed last line reuses the lines before it.
@@ -546,7 +642,7 @@ struct PromptCacheCorrectnessTests {
         var configuration = Configuration()
         configuration.model = modelPath
         configuration.chatTemplate = Self.testChatTemplate
-        configuration.expertMemoryGB = Self.testExpertMemoryGB
+        configuration.expertMemory = Self.testExpertMemory
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-budget-\(UUID().uuidString)").path

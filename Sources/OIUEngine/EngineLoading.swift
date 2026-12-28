@@ -164,7 +164,7 @@ extension Engine {
     /// and `EngineActor` so every MLX allocation and process-wide limit has one owner.
     public static func load(
         _ configuration: Configuration, renderer prepared: PromptRenderer? = nil,
-        settings: MLXProcessSettings = .shared
+        settings: MLXProcessSettings = .shared, keepsFewestExperts: Bool = false
     ) async throws -> Engine {
         let directory = URL(fileURLWithPath: configuration.model)
         let started: ContinuousClock.Instant = .now
@@ -183,10 +183,10 @@ extension Engine {
                 using: TransformersTokenizerLoader(prepared: preparedMLXTokenizer, cacheDirectory: cacheDirectory),
                 configuration: Engine.modelConfiguration(
                     directory: directory, embeddingStorage: configuration.embeddingStorage,
-                    expertMemoryGB: configuration.expertMemoryGB))
+                    expertMemoryBytes: configuration.expertMemory == .all ? nil : 0))
         }
-        let streamsExperts = await Engine.prepareExpertStreaming(
-            container, requested: configuration.expertMemoryGB > 0)
+        let streamedExperts = await Engine.prepareExpertStreaming(
+            container, requested: configuration.expertMemory != .all)
         let weightsLoaded: ContinuousClock.Instant = .now
         let backedTableBytes = try await container.memory().backed
         await settings.applyBackedTablesLimit(backedTableBytes: backedTableBytes)
@@ -215,6 +215,17 @@ extension Engine {
         let drafterLoaded: ContinuousClock.Instant = .now
         let hasDrafter = drafterContainer != nil
         let cacheBudget = configuration.cacheMemoryMB * 1024 * 1024
+        let stepMemory = renderer.family.promptStepMemory
+        let expertPlan = streamedExperts.map { experts in
+            ExpertPlan(
+                memory: configuration.expertMemory, expertsPerLayer: experts.perLayer, fewest: experts.fewest,
+                bytesPerSlot: experts.bytesPerSlot, isFixed: keepsFewestExperts,
+                promptBytes: min(configuration.contextWindow, ExpertPlan.promptTokens)
+                    * (stepMemory?.cacheBytesPerToken ?? 0),
+                stepBytes: configuration.prefillStepSize * (stepMemory?.bytesPerStepToken ?? 0),
+                longestStepBytes: Engine.largestPrefillStepSize(for: configuration)
+                    * (stepMemory?.bytesPerStepToken ?? 0))
+        }
         let runtime = try await EngineActor.build(
             container: container,
             drafterContainer: drafterContainer,
@@ -226,7 +237,7 @@ extension Engine {
             hasDrafter: hasDrafter,
             effectiveKVBits: effectiveKVBits,
             int8Prefill: int8Prefill,
-            streamsExperts: streamsExperts,
+            experts: expertPlan,
             family: renderer.family,
             settings: settings)
         let hasDiskCache = await runtime.hasDiskCache
@@ -241,6 +252,8 @@ extension Engine {
             kvBits: effectiveKVBits,
             keepWarmSeconds: configuration.keepWarmSeconds,
             keepWarmOnBattery: configuration.keepWarmOnBattery)
+        // The model is in memory with as few experts as possible, so the free memory shows how many fit.
+        await runtime.growExperts(isLoading: true)
         // Warm-up runs the widest step inside `EngineActor`, measuring step peak and capping
         // MLX's buffer pool in one place through `EngineMemoryGovernor`.
         let warmUpStarted: ContinuousClock.Instant = .now
@@ -252,8 +265,10 @@ extension Engine {
                 weightsLoaded.duration(to: drafterLoaded).secondsDouble,
                 warmUpStarted.duration(to: .now).secondsDouble),
             category: .engine)
+        engine.publish(await runtime.initialFacts())
         engine.lastActive.withLockedValue { $0 = .now }
         engine.startKeepingWarm()
+        engine.scheduleExpertGrowth()
         return engine
     }
 
@@ -403,44 +418,49 @@ extension Engine {
     }
 
     /// What mlx-swift-lm needs to load `directory`: where its lookup tables stay, and how much memory its
-    /// routed experts may take (`expertMemoryGB`, 0 for all of them).
+    /// routed experts may take (`expertMemoryBytes`, nil when they never leave memory).
     static func modelConfiguration(
-        directory: URL, embeddingStorage mode: EmbeddingStorageMode = .auto, expertMemoryGB: Double = 0
+        directory: URL, embeddingStorage mode: EmbeddingStorageMode = .auto, expertMemoryBytes: Int? = nil
     ) -> ModelConfiguration {
         var configuration = ModelConfiguration(
             directory: directory, embeddingStorage: embeddingStorage(for: directory, mode: mode))
-        if expertMemoryGB > 0 {
+        if let expertMemoryBytes {
             #if OIU_REQUIRED_PATCHES_ONLY
                 log(
                     "expert_memory_gb needs the speed patches; this build keeps all experts in memory",
                     category: .engine)
             #else
-                configuration.expertMemoryBytes = Int(exactly: (expertMemoryGB * 1e9).rounded()) ?? .max
+                configuration.expertMemoryBytes = expertMemoryBytes
             #endif
         }
         return configuration
     }
 
-    /// Logs how many experts stay in memory, and keeps a failed read outside a request from ending the
-    /// process. A request sets its own handler, so that it fails with an error answer. Returns whether some experts stay on the SSD.
+    /// The longest prompt step for a model whose experts can leave memory. A step that the user chose always wins.
+    static func largestPrefillStepSize(for configuration: Configuration) -> Int {
+        (configuration.sources["prefill_step_size"] ?? "default") == "default"
+            ? max(configuration.prefillStepSize, Configuration.largestStreamingPrefillStepSize)
+            : configuration.prefillStepSize
+    }
+
+    /// Keeps a failed read of an expert outside a request from ending the process. A request sets its own handler, so that it fails with an error answer.
+    ///
+    /// Returns the experts per layer, the fewest that a layer can run with, and the size of one in every layer, or nil when the experts of this model never leave memory.
     @discardableResult
-    static func prepareExpertStreaming(_ container: ModelContainer, requested: Bool) async -> Bool {
+    static func prepareExpertStreaming(
+        _ container: ModelContainer, requested: Bool
+    ) async -> (perLayer: Int, fewest: Int, bytesPerSlot: Int)? {
         #if OIU_REQUIRED_PATCHES_ONLY
-            return false
+            return nil
         #else
-            guard requested else { return false }
+            guard requested else { return nil }
             return await container.perform { context in
                 guard let streaming = expertStreaming(of: context.model) else {
                     log("expert_memory_gb is not used: all experts of this model are in memory", category: .engine)
-                    return false
+                    return nil
                 }
                 streaming.onReadFailure = { log($0, category: .engine) }
-                log(
-                    String(
-                        format: "expert streaming: %d of %d experts per layer in memory, %.1f GB",
-                        streaming.slotsPerLayer, streaming.expertsPerLayer, Double(streaming.slotBytes) / 1e9),
-                    category: .engine)
-                return true
+                return (streaming.expertsPerLayer, streaming.fewestSlotsPerLayer, streaming.bytesPerSlot)
             }
         #endif
     }

@@ -124,6 +124,7 @@ extension EngineActor {
             prompt: prompt, key: request.promptCacheKey, answerTokens: answerReservation.reservedTokens,
             cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval,
             activeMemory: Memory.activeMemory)
+        await shrinkExpertsForRequest()
         let prefillStepSize =
             family.promptStepMemory.map { memory in
                 governor.promptStep(

@@ -12,6 +12,8 @@ A mixture-of-experts model uses a few of its experts for each token, but all of 
 - **Slots** (`ExpertSlots`). A table maps an expert to its slot. The expert that was used the longest ago leaves. Reads run on several threads, because an SSD is much slower with one read at a time.
 - **Safety.** The CPU writes into memory that the GPU reads. So the outputs that use the slots are remembered, together with their slots, and a slot changes only after the GPU has finished the outputs that read it. This matters for the last layer of a prompt chunk: the next chunk does not depend on its output.
 - **More experts than slots.** A step can use more experts than fit. `rowRuns` splits a few tokens into runs, and `expertGroups` splits the experts of a prompt chunk into groups, first the ones that are already in memory. When some must be read, a group takes half of the slots. The CPU then reads the next group into the other half while the GPU works.
+- **Another size.** `ExpertStreaming.resize(slotsPerLayer:)` changes the slots of all layers between steps, one layer at a time. It copies the most recently used experts to a new tensor and puts that into the array that the module holds.
+- **All experts in memory.** With a slot for every expert, each expert is read into the slot with its own number (`ExpertSlots.isComplete`). The model then needs no slots and runs as if it did not stream, and it can still shrink later.
 - **Same bits.** MLX has two quantized kernels for sorted routes, which round differently, and it chooses by the number of routes per expert. `SwitchLinear.sortedProduct` makes a group follow the choice of the whole step.
 - **Errors.** A failed read calls `ExpertStreaming.onReadFailure`. Without a handler, the process ends, because the output would be wrong. After an MLX error, the caller uses `discardPending`, so that the next step does not run what the failed one left behind.
 
@@ -23,7 +25,7 @@ A model takes part with `ExpertStreamingModel`, and each of its expert layers wi
 
 ## Checks
 
-`ExpertStreamingTests` writes a small Qwen4 checkpoint and compares the logits of prompt chunks, single tokens and verify steps with 4, 7, 15 and all 16 experts in memory. They are the same bit for bit in bfloat16 and float32, with and without the prompt kernels, and with the 8-bit ones. Other tests cover chunks that are queued without waiting, outputs that are discarded after an error, the counts of used experts, the size of the slots, and a checkpoint file that became shorter.
+`ExpertStreamingTests` writes a small Qwen4 checkpoint and compares the logits of prompt chunks, single tokens and verify steps with 4, 7, 15 and all 16 experts in memory, also when the number changes between steps. They are the same bit for bit in bfloat16 and float32, with and without the prompt kernels, and with the 8-bit ones. Other tests cover chunks that are queued without waiting, outputs that are discarded after an error, the counts of used experts, the size of the slots, and a checkpoint file that became shorter.
 
 ## Upstream note
 

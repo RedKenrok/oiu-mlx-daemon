@@ -220,10 +220,12 @@ extension Engine {
             current = nil
             return existing
         }
+        let growthTask = cancelExpertGrowth()
         keepTask?.cancel()
         warmTask?.cancel()
         await keepTask?.value
         await warmTask?.value
+        await growthTask?.value
     }
 
     /// Returns true when the Mac is currently running on battery power, reading IOKit's power source info.

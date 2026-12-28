@@ -113,7 +113,8 @@ public enum Calibration {
         let effectiveAnswer = effectiveAnswerTokens(forCheckpointLimit: checkpointLimit)
         print("Loading \(model.resolvedModelID)")
         fflush(stdout)
-        let engine = try await Engine.load(trial)
+        // The daemon shrinks the experts for a long prompt, so the longest prompt meets as few of them as that allows.
+        let engine = try await Engine.load(trial, keepsFewestExperts: true)
         let tokenSampler = randomTokenSampler(for: modelDirectory)
         let swapAtStart = swapUsed()
         let workingSet = GPU.maxRecommendedWorkingSetBytes() ?? 0
@@ -231,7 +232,7 @@ public enum Calibration {
             contextWindow: window, largestPrompt: passing, workingSetBytes: workingSet,
             fingerprint: checkpointFingerprint, mtp: model.mtp, mtpDrafts: model.mtpDrafts,
             prefillStepSize: model.prefillStepSize, wireMemory: model.wireMemory, kvBits: model.kvBits ?? 16,
-            expertMemoryGB: model.expertMemoryGB
+            expertMemory: model.expertMemory
         )
         .save(folder: model.folderName, cacheDirectory: model.cacheDirectory)
         print("Saved \(key) = \(window) in \(settings.file.path) (was \(model.contextWindow)).")

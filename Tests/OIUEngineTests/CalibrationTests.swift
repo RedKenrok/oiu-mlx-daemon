@@ -185,19 +185,27 @@ struct CalibrationTests {
             try Data(#"{"model_type":"\#(type)"}"#.utf8).write(to: directory.appendingPathComponent("config.json"))
             var model = Configuration()
             model.model = directory.path
-            model.expertMemoryGB = 6
+            model.expertMemory = .gigabytes(6)
             #expect(
                 record.mismatches(for: model, workingSetBytes: nil, currentFingerprint: nil).count == count,
                 "\(type)")
         }
     }
 
+    /// The setting of a calibration survives the file, also as `auto`.
+    @Test func recordKeepsTheExpertMemory() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for memory in [ExpertMemory.automatic, .gigabytes(4.5), .all] {
+            let record = Calibration.Record(
+                contextWindow: 65_536, largestPrompt: 70_000, workingSetBytes: 24_000_000_000, expertMemory: memory)
+            try record.save(folder: "Model", cacheDirectory: directory.path)
+            #expect(Calibration.Record.load(cacheDirectory: directory.path)["Model"]?.expertMemory == memory)
+        }
+    }
+
     /// A size in bytes instead of GB asks for more than any model needs, and must not end the process.
     @Test func hugeExpertMemoryDoesNotOverflow() {
-        let directory = FileManager.default.temporaryDirectory
-        let configuration = Engine.modelConfiguration(directory: directory, expertMemoryGB: 1e300)
-        #if !OIU_REQUIRED_PATCHES_ONLY
-            #expect(configuration.expertMemoryBytes == .max)
-        #endif
+        #expect(ExpertMemory("1e300")?.mostBytes == .max)
     }
 }

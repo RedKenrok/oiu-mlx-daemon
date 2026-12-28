@@ -31,7 +31,7 @@ struct FeatureSettingsTests {
 
         let defaults = Configuration()
         #expect(defaults.embeddingStorage == .auto)
-        #expect(defaults.expertMemoryGB == 0)
+        #expect(defaults.expertMemory == .all)
         #expect(defaults.wireMemory == true)
         #expect(defaults.keepWarmSeconds == 300)
         #expect(defaults.ssdCacheGB == 5)
@@ -42,7 +42,7 @@ struct FeatureSettingsTests {
         let toml = """
             models_directory = "\(root.path)"
             embedding_storage = "backed"
-            expert_memory_gb = 6
+            expert_memory_gb = "auto"
             wire_memory = false
             keep_warm_seconds = 120
             ssd_cache_gb = 0
@@ -70,7 +70,7 @@ struct FeatureSettingsTests {
 
         // LargeModel inherits global TOML settings.
         #expect(large.embeddingStorage == .backed)
-        #expect(large.expertMemoryGB == 6)
+        #expect(large.expertMemory == .automatic)
         #expect(large.wireMemory == false)
         #expect(large.keepWarmSeconds == 120)
         #expect(large.ssdCacheGB == 0)
@@ -80,7 +80,7 @@ struct FeatureSettingsTests {
 
         // SmallModel overrides every feature setting from its [models."SmallModel"] table.
         #expect(small.embeddingStorage == .resident)
-        #expect(small.expertMemoryGB == 2.5)
+        #expect(small.expertMemory == .gigabytes(2.5))
         #expect(small.wireMemory == true)
         #expect(small.keepWarmSeconds == 0)
         #expect(small.ssdCacheGB == 4)
@@ -93,6 +93,7 @@ struct FeatureSettingsTests {
             arguments: [
                 "--config=\(configFile.path)",
                 "--embedding-storage=auto",
+                "--expert-memory-gb=auto",
                 "--wire-memory", "false",
                 "--keep-warm-seconds=45",
                 "--ssd-cache-gb=0",
@@ -102,6 +103,7 @@ struct FeatureSettingsTests {
             ])
         let flaggedSmall = try #require(try ModelCatalog(withFlags).model(named: "SmallModel"))
         #expect(flaggedSmall.embeddingStorage == .auto)
+        #expect(flaggedSmall.expertMemory == .automatic)
         #expect(flaggedSmall.wireMemory == false)
         #expect(flaggedSmall.keepWarmSeconds == 45)
         #expect(flaggedSmall.ssdCacheGB == 0)

@@ -458,6 +458,8 @@ public final class Server: Sendable {
         // critical event that the watcher has not read yet.
         let (pressureEvents, pressureContinuation) = AsyncStream<MemoryPressureLevel>.makeStream()
         let monitor = MemoryPressureMonitor { pressureContinuation.yield($0) }
+        let state = self.state
+        await host.observeExpertMemory { experts in state.update { $0.expertMemory = experts } }
         if let preloaded = catalog.models.first(where: \.preload) {
             let loadStarted: ContinuousClock.Instant = .now
             state.update {
@@ -594,7 +596,7 @@ public final class Server: Sendable {
                 // waits merge into one more shed.
                 let (shedRequests, requestShed) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
                 let shedding = Task {
-                    for await _ in shedRequests { _ = await self.host.shed() }
+                    for await _ in shedRequests { await self.host.relievePressure() }
                 }
                 defer {
                     requestShed.finish()

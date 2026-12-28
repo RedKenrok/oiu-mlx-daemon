@@ -72,10 +72,10 @@ index 9c73c4e..171bcd8 100644
  
 diff --git a/Libraries/MLXLMCommon/ExpertStreaming.swift b/Libraries/MLXLMCommon/ExpertStreaming.swift
 new file mode 100644
-index 0000000..092dbe0
+index 0000000..3c3d9ee
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/ExpertStreaming.swift
-@@ -0,0 +1,409 @@
+@@ -0,0 +1,502 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -119,9 +119,13 @@ index 0000000..092dbe0
 +    }
 +
 +    public let expertsPerLayer: Int
-+    public let slotsPerLayer: Int
++    /// The fewest slots a layer can run with, because a token must find all of its experts.
++    public let fewestSlotsPerLayer: Int
++    public private(set) var slotsPerLayer: Int
++    /// The size of one slot in every layer.
++    public let bytesPerSlot: Int
 +    /// The size of the slots of all layers.
-+    public let slotBytes: Int
++    public var slotBytes: Int { slotsPerLayer * bytesPerSlot }
 +    public fileprivate(set) var statistics = Statistics()
 +    /// Called when an expert cannot be read. The output of the step is then wrong, so the caller
 +    /// must stop. Without a handler, the process ends.
@@ -136,17 +140,53 @@ index 0000000..092dbe0
 +
 +    /// Slots change only after the outputs that read them are done.
 +    private var pending = [Pending]()
++    /// Each layer keeps this object, so it holds the layers weakly.
++    private struct Layer {
++        weak var slots: ExpertSlots?
++    }
++    private var layers = [Layer]()
 +
-+    fileprivate init(expertsPerLayer: Int, slotsPerLayer: Int, slotBytes: Int) {
++    fileprivate init(expertsPerLayer: Int, fewest: Int, slotsPerLayer: Int, bytesPerSlot: Int) {
 +        self.expertsPerLayer = expertsPerLayer
++        self.fewestSlotsPerLayer = fewest
 +        self.slotsPerLayer = slotsPerLayer
-+        self.slotBytes = slotBytes
++        self.bytesPerSlot = bytesPerSlot
++    }
++
++    /// Change how many experts each layer keeps in memory. The most recently used ones stay, as far
++    /// as steps with slots have used them: with all experts in memory, no use is recorded.
++    ///
++    /// With a slot for every expert, the missing ones are read now, and the model then runs as if
++    /// it did not stream. One layer changes at a time, so memory grows by at most one layer above
++    /// the larger of the two sizes. Call it only between steps. When `isCancelled` turns true
++    /// between two layers, the finished ones go back to the size before.
++    public func resize(slotsPerLayer count: Int, isCancelled: () -> Bool = { false }) {
++        let count = min(max(count, fewestSlotsPerLayer), expertsPerLayer)
++        guard count != slotsPerLayer else { return }
++        finishPending()
++        Stream.gpu.synchronize()
++        for (index, layer) in layers.enumerated() {
++            if isCancelled() {
++                for finished in layers[..<index] {
++                    finished.slots?.resize(to: slotsPerLayer)
++                    Memory.clearCache()
++                }
++                return
++            }
++            layer.slots?.resize(to: count)
++            Memory.clearCache()
++        }
++        slotsPerLayer = count
 +    }
 +
 +    fileprivate func finishPending() {
 +        guard !pending.isEmpty else { return }
 +        eval(pending.map(\.output))
 +        pending = []
++    }
++
++    fileprivate func add(_ layer: ExpertSlots) {
++        layers.append(Layer(slots: layer))
 +    }
 +
 +    /// Finish the outputs that read one of `slots` of `layer`. The GPU goes on with the others.
@@ -183,16 +223,19 @@ index 0000000..092dbe0
 +package final class ExpertSlots {
 +    /// One weight of the layer: its slots in memory and all of its experts in the file.
 +    fileprivate final class Table {
++        /// The array that the module holds, so new contents reach the module too.
 +        let slots: MLXArray
 +        let file: ExpertCheckpoint.File
 +        let offset: Int64
 +        let expertBytes: Int
 +        /// The memory of `slots`, which is allocated once the model is evaluated.
-+        lazy var memory: UnsafeMutableRawPointer = {
++        lazy var memory = Self.memory(of: slots)
++
++        private static func memory(of slots: MLXArray) -> UnsafeMutableRawPointer {
 +            let data = slots.asData(access: .noCopy).data
 +            precondition(data.count == slots.nbytes, "expert slots must be contiguous")
 +            return data.withUnsafeBytes { UnsafeMutableRawPointer(mutating: $0.baseAddress!) }
-+        }()
++        }
 +
 +        init(slots: MLXArray, file: ExpertCheckpoint.File, offset: Int64) {
 +            self.slots = slots
@@ -200,10 +243,25 @@ index 0000000..092dbe0
 +            self.offset = offset
 +            self.expertBytes = slots.nbytes / slots.dim(0)
 +        }
++
++        /// Take memory for `count` slots, and copy the experts of `moves` from old to new slots.
++        func resize(to count: Int, moves: [(from: Int, to: Int)]) {
++            let resized = MLXArray.zeros([count] + slots.shape.dropFirst(), dtype: slots.dtype)
++            eval(resized)
++            let destination = Self.memory(of: resized)
++            for (from, to) in moves {
++                (destination + to * expertBytes).copyMemory(
++                    from: memory + from * expertBytes, byteCount: expertBytes)
++            }
++            slots._updateInternal(resized)
++            memory = destination
++        }
 +    }
 +
 +    let streaming: ExpertStreaming
-+    let count: Int
++    private(set) var count: Int
++    /// Whether every expert is in the slot with its own number, so steps need no slots.
++    private(set) var isComplete = false
 +    private let tables: [Table]
 +    private var slotOfExpert: [Int?]
 +    private var expertInSlot: [Int?]
@@ -218,6 +276,41 @@ index 0000000..092dbe0
 +        slotOfExpert = Array(repeating: nil, count: streaming.expertsPerLayer)
 +        expertInSlot = Array(repeating: nil, count: count)
 +        lastUse = Array(repeating: 0, count: count)
++    }
++
++    /// Keep the most recently used experts that fit in `newCount` slots.
++    fileprivate func resize(to newCount: Int) {
++        let holdsAll = newCount == slotOfExpert.count
++        let kept = expertInSlot.indices.filter { expertInSlot[$0] != nil }
++            .sorted { lastUse[$0] > lastUse[$1] }.prefix(newCount)
++        let moves = kept.enumerated().map { index, slot in
++            (from: slot, to: holdsAll ? expertInSlot[slot]! : index)
++        }
++        for table in tables { table.resize(to: newCount, moves: moves) }
++
++        let experts = expertInSlot
++        let uses = lastUse
++        slotOfExpert = Array(repeating: nil, count: slotOfExpert.count)
++        expertInSlot = Array(repeating: nil, count: newCount)
++        lastUse = Array(repeating: 0, count: newCount)
++        for (from, to) in moves {
++            slotOfExpert[experts[from]!] = to
++            expertInSlot[to] = experts[from]
++            lastUse[to] = uses[from]
++        }
++        count = newCount
++        isComplete = false
++        if holdsAll { readAll() }
++    }
++
++    /// Read the experts that are not in memory, each into the slot with its own number.
++    fileprivate func readAll() {
++        let missing = expertInSlot.indices.filter { expertInSlot[$0] == nil }
++        read(missing.map { ($0, $0) })
++        // No step has used them, so they are the first to leave.
++        for slot in missing { lastUse[slot] = 0 }
++        // After a failed read, the layer goes on with slots.
++        isComplete = expertInSlot.indices.allSatisfy { expertInSlot[$0] == $0 }
 +    }
 +
 +    /// The expert numbers in `indices`. Waits for the GPU.
@@ -431,7 +524,7 @@ index 0000000..092dbe0
 +    }
 +
 +    /// Give each layer of `model` slots for as many experts as fit in `memoryBytes` over all
-+    /// layers. `checkpoint` is the prepared one that `model` was updated with.
++    /// layers, up to all of them. `checkpoint` is the prepared one that `model` was updated with.
 +    func install(_ checkpoint: ModelCheckpoint, in model: BaseLanguageModel, memoryBytes: Int)
 +        throws
 +    {
@@ -459,17 +552,14 @@ index 0000000..092dbe0
 +
 +        let experts = layers[0].routedExperts.numExperts
 +        // One slot in every layer.
-+        let slotBytes = layerSources.reduce(0) { total, sources in
++        let bytesPerSlot = layerSources.reduce(0) { total, sources in
 +            total + sources.values.reduce(0) { $0 + $1.array.nbytes / experts }
 +        }
 +        let fewest = layers.map(\.expertsPerToken).max()!
-+        let slots = Swift.max(memoryBytes / slotBytes, fewest)
-+        guard slots < experts else {
-+            expertStreamingLogger.info("all experts fit in memory")
-+            return
-+        }
++        let slots = Swift.min(Swift.max(memoryBytes / bytesPerSlot, fewest), experts)
 +        let streaming = ExpertStreaming(
-+            expertsPerLayer: experts, slotsPerLayer: slots, slotBytes: slots * slotBytes)
++            expertsPerLayer: experts, fewest: fewest, slotsPerLayer: slots,
++            bytesPerSlot: bytesPerSlot)
 +        for (layer, sources) in zip(layers, layerSources) {
 +            let empty = sources.mapValues {
 +                MLXArray.zeros([slots] + $0.array.shape.dropFirst(), dtype: $0.array.dtype)
@@ -481,7 +571,10 @@ index 0000000..092dbe0
 +                    slots: slots, file: sources[path]!.file,
 +                    offset: sources[path]!.span.byteOffset)
 +            }
-+            layer.expertSlots = ExpertSlots(streaming: streaming, tables: tables)
++            let expertSlots = ExpertSlots(streaming: streaming, tables: tables)
++            streaming.add(expertSlots)
++            layer.expertSlots = expertSlots
++            if slots == experts { expertSlots.readAll() }
 +        }
 +    }
 +}

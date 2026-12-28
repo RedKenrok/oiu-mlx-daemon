@@ -121,7 +121,7 @@ actor EngineActor {
         hasDrafter: Bool,
         effectiveKVBits: Int? = nil,
         int8Prefill: Set<Int8PrefillPath> = [],
-        streamsExperts: Bool = false,
+        experts: ExpertPlan? = nil,
         family: any ModelFamily = GenericFamily(),
         settings: MLXProcessSettings
     ) async throws -> EngineActor {
@@ -147,16 +147,14 @@ actor EngineActor {
             cacheBudgetBytes: cacheBudget,
             residentTokenLimit: residentTokenLimit,
             memoryGuard: configuration.memoryGuard,
-            streamsExperts: streamsExperts)
-        // A step that the user chose always wins.
-        let choosesStep = streamsExperts && (configuration.sources["prefill_step_size"] ?? "default") == "default"
+            experts: experts)
         return EngineActor(
             container: container,
             drafter: extractedDrafter,
             cache: cache,
             memoryGovernor: governor,
             prefillStepSize: configuration.prefillStepSize,
-            largestPrefillStepSize: choosesStep ? Configuration.largestStreamingPrefillStepSize : nil,
+            largestPrefillStepSize: experts == nil ? nil : Engine.largestPrefillStepSize(for: configuration),
             snapshotInterval: configuration.snapshotInterval,
             mtpDrafts: configuration.mtpDrafts,
             copyDrafts: configuration.copyDrafts,
@@ -193,11 +191,15 @@ actor EngineActor {
     func warmUpAndConfigureMemory() async throws {
         Memory.peakMemory = 0
         try await warmUp()
-        let active = Memory.activeMemory
-        let reserve = memoryGovernor.recordWarmUpPeak(peakMemory: Memory.peakMemory, activeMemory: active)
+        let reserve = memoryGovernor.recordWarmUpPeak(
+            peakMemory: Memory.peakMemory, activeMemory: Memory.activeMemory)
         log(String(format: "a model step needs up to %.1f GB above the cached prompts", Double(reserve) / 1e9))
-        let defaultLimit = settings.defaultBufferCacheLimit
-        if let limit = memoryGovernor.computeBufferCacheLimit(activeMemory: active, defaultLimit: defaultLimit) {
+        await applyBufferCacheLimit()
+    }
+
+    /// Caps MLX's pool of freed buffers for the current size of the model.
+    func applyBufferCacheLimit() async {
+        if let limit = memoryGovernor.bufferCacheLimit(defaultLimit: settings.defaultBufferCacheLimit) {
             await settings.applyBufferCacheLimit(limit)
             log(
                 String(
@@ -246,9 +248,19 @@ actor EngineActor {
         for prompt: RenderedPrompt, key: String?, stopPendingWrites: @escaping @Sendable () -> Bool
     ) async -> (error: APIError?, facts: MemoryFacts) {
         await withExclusiveTurn {
-            let error = memoryGovernor.checkSystemHeadroomAndShed(
-                prompt: prompt, key: key, cache: cache, hasDrafter: drafter != nil,
-                snapshotInterval: snapshotInterval, stopPendingWrites: stopPendingWrites)
+            let check = {
+                self.memoryGovernor.checkSystemHeadroomAndShed(
+                    prompt: prompt, key: key, cache: self.cache, hasDrafter: self.drafter != nil,
+                    snapshotInterval: self.snapshotInterval, stopPendingWrites: stopPendingWrites)
+            }
+            var error = check()
+            // Other conversations have left memory by now, so only the experts can still make room. macOS can count freed memory late or in part, so this goes on until the prompt fits or no more experts may leave.
+            while error != nil, let plan = memoryGovernor.experts,
+                await resizeExperts(
+                    to: plan.shrunk(by: memoryGovernor.missingSystemBytes), because: "to fit a request")
+            {
+                error = check()
+            }
             return (error, memoryGovernor.facts(from: cache))
         }
     }
@@ -356,6 +368,12 @@ public final class Engine: Sendable {
     let keepWarmTask = NIOLockedValueBox<Task<Void, Never>?>(nil)
     /// One-shot background task compiling wide copy-verify widths after the first generation.
     let deferredWarmUpTask = NIOLockedValueBox<Task<Void, Never>?>(nil)
+    /// The planned growth of the experts, cancelled by the next request and with the engine.
+    let expertGrowthTask = NIOLockedValueBox<Task<Void, Never>?>(nil)
+    /// When the experts may grow again after a memory pressure warning.
+    let expertGrowthPause = NIOLockedValueBox<ContinuousClock.Instant?>(nil)
+    /// Tells the server about the memory of the experts.
+    let expertMemoryHandler = NIOLockedValueBox<(@Sendable (ExpertMemoryStatus?) -> Void)?>(nil)
     /// Whether the deferred wide verify warm-up has already been scheduled.
     let deferredWarmUpScheduled = NIOLockedValueBox(false)
     /// How long the engine must be idle before the deferred warm-up compiles one more verify width.
@@ -456,6 +474,7 @@ public final class Engine: Sendable {
     deinit {
         stopKeepingWarm()
         cancelDeferredWarmUp()
+        cancelExpertGrowth()
     }
 
     /// Writes prompt cache entries to the SSD, newest first, until `deadline` expires (or all
@@ -470,18 +489,23 @@ public final class Engine: Sendable {
     public func shed(includingLatest: Bool = false, reason: String? = nil) async -> Int {
         // Memory pressure stops keep-warm ticks so macOS can reclaim or unwire buffers freely.
         stopKeepingWarm()
+        cancelExpertGrowth()
+        defer { scheduleExpertGrowth() }
         let (count, facts) = await runtime.shed(
             includingLatest: includingLatest, reason: reason, stopPendingWrites: { self.shouldStopPendingWrites() })
-        memoryFacts.withLockedValue { $0 = facts }
+        publish(facts)
         return count
     }
 
     /// Checks system memory headroom for `prompt` through `EngineMemoryGovernor`, shedding caches
     /// if needed and throwing `APIError.insufficientMemory` when the prompt still does not fit.
     public func checkMemory(for prompt: RenderedPrompt, key: String?) async throws {
+        // A running growth would keep the request waiting. When no answer follows this check, the experts must still come back.
+        cancelExpertGrowth()
+        defer { scheduleExpertGrowth() }
         let (error, facts) = await runtime.checkSystemHeadroom(
             for: prompt, key: key, stopPendingWrites: { self.shouldStopPendingWrites() })
-        memoryFacts.withLockedValue { $0 = facts }
+        publish(facts)
         if let error { throw error }
     }
 
@@ -503,14 +527,14 @@ public final class Engine: Sendable {
     /// Moves every cached prompt out of memory, so the next request starts with the memory of
     /// a fresh daemon. Calibration needs this between tries, because each try fills the memory.
     public func releaseCaches() async {
-        let facts = await runtime.releaseCaches()
-        memoryFacts.withLockedValue { $0 = facts }
+        publish(await runtime.releaseCaches())
     }
 
     /// Flags the engine to stop the running request at the next prefill chunk or generated token.
     public func requestStop(reason: EngineStopReason = .memoryPressure) {
         stopKeepingWarm()
         cancelDeferredWarmUp()
+        cancelExpertGrowth()
         let cancel = stopState.withLockedValue { state -> (@Sendable () -> Void)? in
             state.requested = true
             state.stopPendingWrites = true
@@ -562,6 +586,7 @@ public final class Engine: Sendable {
             ? request.tools.map(Self.toolsAllowingMissingNullableArguments) : request.tools
         let tools = parserTools?.compactMap { $0.plainValue as? [String: any Sendable] }
         stopKeepingWarm()
+        cancelExpertGrowth()
         lastActive.withLockedValue { $0 = .now }
         // A long request counts as work until its end, not only from its start. Restart keep-warm
         // once the request finishes, re-checking battery state unless the engine is stopping.
@@ -569,6 +594,7 @@ public final class Engine: Sendable {
             lastActive.withLockedValue { $0 = .now }
             if !isStopRequested {
                 startKeepingWarm()
+                scheduleExpertGrowth()
             }
         }
 
@@ -596,7 +622,7 @@ public final class Engine: Sendable {
                 try await self.runtime.generate(
                     prompt: prompt, request: request, maxTokens: maxTokens, parameters: parameters, tools: tools,
                     failure: failure, stopChecks: stopHooks,
-                    onFactsUpdated: { facts in self.memoryFacts.withLockedValue { $0 = facts } },
+                    onFactsUpdated: { facts in self.publish(facts) },
                     onEvent: onEvent)
             }
             // The cache entry is evaluated after the last token, so an error can first show there.

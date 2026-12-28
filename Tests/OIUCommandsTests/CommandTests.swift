@@ -337,5 +337,14 @@ struct ModelDefaultsTests {
         let edited = try Settings(explicit: file.path).report(key: "models.Capped.temperature", describe: false)
         #expect(edited.first?["value"] as? Double == 0)
         #expect((edited.first?["source"] as? String)?.hasSuffix("[models.\"Capped\"]") == true)
+        let experts = "models.Capped.expert_memory_gb"
+        for (text, value) in [("auto", "auto"), ("4.5", "4.5"), ("0", "0")] {
+            try Settings.edit(file: file, arguments: [experts, text], unset: false)
+            let stored = try Settings(explicit: file.path).report(key: experts, describe: false).first?["value"]
+            #expect(stored.map { "\($0)" }?.hasPrefix(value) == true, "\(text)")
+        }
+        #expect(throws: ConfigurationError.self) {
+            try Settings.edit(file: file, arguments: [experts, "all"], unset: false)
+        }
     }
 }

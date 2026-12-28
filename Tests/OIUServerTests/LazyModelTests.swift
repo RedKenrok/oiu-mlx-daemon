@@ -20,6 +20,29 @@ import Testing
 /// tracking, `model_idle_seconds` unloading, `preload`, `keep_warm_on_battery`, background
 /// priority transitions, and `/health` + `daemon.json` model state reporting.
 struct LazyModelTests {
+    /// Memory pressure frees memory of the experts after the cold prompt caches, but not of a model that was unloaded in the meantime.
+    @Test func memoryPressureShrinksOnlyTheLoadedModel() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-relieve-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var configuration = Configuration()
+        configuration.model = try Self.makeCheckpoint(in: root, name: "Alpha").path
+        configuration.cacheDirectory = root.appendingPathComponent("cache").path
+        for isUnloaded in [false, true] {
+            let gate = Gate()
+            let engine = FakeHostedEngine(shedGate: gate)
+            let host = ModelHost(
+                readMemoryLimit: { 1 << 34 }, writeMemoryLimit: { _ in }, clearMLXCache: {},
+                releaseWiredBuffers: {}, engineLoader: { _, _, _ in engine })
+            _ = try await host.loadHosted(for: configuration)
+            let relief = Task { await host.relievePressure() }
+            while engine.shedCalls.withLockedValue({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+            if isUnloaded { await host.unload() }
+            gate.open()
+            await relief.value
+            #expect(engine.expertShrinks.withLockedValue { $0 } == (isUnloaded ? 0 : 1))
+        }
+    }
+
     /// Creates a minimal valid synthetic checkpoint folder with a chat template and offline tokenizer.
     static func makeCheckpoint(in root: URL, name: String) throws -> URL {
         let folder = root.appendingPathComponent(name)
