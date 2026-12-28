@@ -127,6 +127,8 @@ public final class DaemonState: Sendable {
         public var model: String?
         public var modelState: ModelState = .configured
         public var lastLoadError: String?
+        /// The memory of the loaded model, when its experts can leave memory.
+        public var expertMemory: ExpertMemoryStatus?
         public var running: Running?
         /// Requests that hold a place in the queue but do not have the model yet.
         public var waiting = 0
@@ -393,6 +395,9 @@ public final class DaemonState: Sendable {
             "counters": encodeCounters(values.counters, segmentationFallbacks: values.segmentationFallbacks),
         ]
         if let model = values.model { object["model"] = model }
+        if values.modelState == .loaded, let expertMemory = values.expertMemory {
+            object["expert_memory"] = expertMemory.fields
+        }
         if let lastLoadError = values.lastLoadError { object["last_load_error"] = lastLoadError }
         if let running = values.running {
             object["running"] =
@@ -442,6 +447,7 @@ public final class DaemonState: Sendable {
             "model_state": modelState,
         ]
         if let model { report["model"] = model }
+        if let expertMemory = object["expert_memory"] as? [String: Any] { report.merge(expertMemory) { $1 } }
         if let lastLoadError = object["last_load_error"] as? String { report["last_load_error"] = lastLoadError }
         if let running = object["running"] as? [String: Any] {
             report["request"] = running["phase"] as? String ?? "running"

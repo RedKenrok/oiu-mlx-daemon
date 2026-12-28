@@ -24,11 +24,18 @@ public protocol HostedEngine: AnyObject, Sendable {
     func stopKeepingWarm()
     func persist(until deadline: ContinuousClock.Instant?) async
     func shed(includingLatest: Bool, reason: String?) async -> Int
+    /// Frees memory of the experts because macOS asks for memory.
+    func shrinkExperts() async
+    func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void)
     func writePendingToDisk() async
     func takeDiskIOStats() async -> DiskIOStats
 }
 
 extension HostedEngine {
+    /// Default for engines whose experts never leave memory.
+    public func shrinkExperts() async {}
+    /// Default for engines whose experts never leave memory.
+    public func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void) { handler(nil) }
     /// Default SSD byte counter drain for engines without a disk cache.
     public func takeDiskIOStats() async -> DiskIOStats { DiskIOStats() }
     /// Default exact memory check for test doubles using `memoryPlan` and `shed`.
@@ -72,6 +79,7 @@ public actor ModelHost {
     public static let defaultSwitchWriteBudget: Duration = .seconds(15)
 
     private var current: (any HostedEngine)?
+    private var expertMemoryHandler: (@Sendable (ExpertMemoryStatus?) -> Void)?
     private var identifier: String?
     private var loadedConfiguration: Configuration?
     /// One embedding model may stay co-resident alongside the chat model when memory allows.
@@ -239,6 +247,7 @@ public actor ModelHost {
         identifier = model.resolvedModelID
         loadedConfiguration = model
         current = loaded
+        if let expertMemoryHandler { loaded.observeExpertMemory(expertMemoryHandler) }
         log(
             String(format: "model loaded in %.1f s", started.duration(to: .now).secondsDouble)
                 + " (\(model.resolvedModelID))")
@@ -369,6 +378,21 @@ public actor ModelHost {
     /// Under a memory warning, keep only the prompt cache the next request most likely needs.
     public func shed(includingLatest: Bool = false, reason: String? = nil) async -> Int {
         await current?.shed(includingLatest: includingLatest, reason: reason) ?? 0
+    }
+
+    /// Under a memory pressure warning, moves the cold prompt caches out of memory and then frees memory of the experts.
+    public func relievePressure() async {
+        let engine = current
+        _ = await shed()
+        // The model can have been unloaded while this waited for the running request.
+        guard let engine, engine === current else { return }
+        await engine.shrinkExperts()
+    }
+
+    /// Calls `handler` with the memory of the experts after each load and each change, or with nil when they never leave memory.
+    public func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void) {
+        expertMemoryHandler = handler
+        current?.observeExpertMemory(handler)
     }
 
     /// Under critical memory pressure or a cut-short stop, stop the running request and any load in progress.

@@ -121,9 +121,9 @@ public struct ModelCatalog: Sendable {
                 }
                 continue
             }
-            if key == "expert_memory_gb", let number = Double(value) {
+            if key == "expert_memory_gb", let memory = ExpertMemory(value) {
                 if base.sources[key] != "flag" {
-                    model.expertMemoryGB = number
+                    model.expertMemory = memory
                     model.sources[key] = "profile"
                 }
                 continue

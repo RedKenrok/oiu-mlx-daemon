@@ -15,10 +15,10 @@ index 50c37ee..7af42f5 100644
          model.ngramTables + (lmHead == nil ? [] : [model.embedTokens])
      }
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index dcd8f20..a2ff23c 100644
+index dcd8f20..305a288 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -1522,8 +1522,12 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
+@@ -1522,8 +1522,16 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
      }
  }
  
@@ -27,22 +27,26 @@ index dcd8f20..a2ff23c 100644
      let topK: Int
 +    /// The routed experts in memory, when the others stay in the checkpoint file.
 +    var expertSlots: ExpertSlots?
++    /// The slots that steps must use, or `nil` while every expert is in memory.
++    var streamedSlots: ExpertSlots? {
++        expertSlots.flatMap { $0.isComplete ? nil : $0 }
++    }
 +    var routedExperts: SwitchGLU { switchMLP }
 +    var expertsPerToken: Int { topK }
      /// Whether a long prompt step may round the expert activations to 8 bits when
      /// `Qwen4PromptKernels.int8Experts` is on. The MTP head keeps 16 bits, as in oMLX.
      let allowsInt8Prefill: Bool
-@@ -1551,7 +1555,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1551,7 +1559,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
      }
  
      func callAsFunction(_ x: MLXArray) -> MLXArray {
 -        guard x.size == x.dim(-1) else { return forward(x) }
 +        // A trace cannot wait for the picks and read experts.
-+        guard x.size == x.dim(-1), expertSlots == nil else { return forward(x) }
++        guard x.size == x.dim(-1), streamedSlots == nil else { return forward(x) }
          // Decoding runs as one compiled trace, which merges the elementwise steps.
          tracedFusion.validate([compiledForward], for: fusionState)
          return compiledForward(self, x)
-@@ -1574,6 +1579,12 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1574,6 +1583,12 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          _ x: MLXArray,
          residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?
      ) -> MLXArray {
@@ -55,7 +59,7 @@ index dcd8f20..a2ff23c 100644
          let logits =
              type(of: gate) == Linear.self && gate.bias == nil
                  && qwen4ExpSupportsRouterLogits(x, weight: gate.weight)
-@@ -1594,6 +1605,14 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1594,6 +1609,14 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                  argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
              topLogits = takeAlong(logits, indices, axis: -1)
          }
@@ -70,14 +74,14 @@ index dcd8f20..a2ff23c 100644
          if let residual,
              qwen4ExpSupportsMoEDecode(
                  x, indices: indices, logits: topLogits, hyper: residual.hyper,
-@@ -1605,9 +1624,19 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1605,9 +1628,19 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                  dtype: x.dtype),
              type(of: switchMLP) == SwitchGLU.self, switchMLP.activationProduct != nil
          {
 -            return qwen4ExpMoEDecode(
 -                x, indices: indices, logits: topLogits, weights: weights, hyper: residual.hyper,
 -                inject: residual.inject, streams: residual.connection.hc)
-+            guard let expertSlots else {
++            guard let expertSlots = streamedSlots else {
 +                return qwen4ExpMoEDecode(
 +                    x, indices: indices, logits: topLogits, weights: weights, hyper: residual.hyper,
 +                    inject: residual.inject, streams: residual.connection.hc)
@@ -93,7 +97,7 @@ index dcd8f20..a2ff23c 100644
          }
          let shared: MLXArray
          let sharedGate: MLXArray
-@@ -1620,10 +1649,23 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1620,10 +1653,23 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          }
  
          // Prefill sorts the routes; unsorted routes, as in decoding, are their own order.
@@ -103,7 +107,7 @@ index dcd8f20..a2ff23c 100644
 -        let routed = sorted?.output ?? switchMLP(x, indices)
 +        let sorted: (output: MLXArray, inverseOrder: MLXArray)?
 +        let routed: MLXArray
-+        if let expertSlots {
++        if let expertSlots = streamedSlots {
 +            sorted =
 +                switchMLP.sortsRoutes(indices.size)
 +                ? streamedExpertOutputs(x, indices, expertSlots) : nil
@@ -121,7 +125,7 @@ index dcd8f20..a2ff23c 100644
          let order = sorted?.inverseOrder ?? qwen4ExpRouteIndices(indices.size)
  
          let y: MLXArray
-@@ -1664,12 +1706,30 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1664,12 +1710,30 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          output: MLXArray, inverseOrder: MLXArray
      )? {
          let rows = x.reshaped(-1, x.dim(-1))
@@ -157,7 +161,7 @@ index dcd8f20..a2ff23c 100644
          // The down product follows the gate and up products, so it never rounds the few rows of a
          // verify step, whose routes can still pass the row floor.
          let int8 =
-@@ -1678,18 +1738,101 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1678,18 +1742,101 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          let activated =
              int8
              ? qwen4ExpInt8GatherGateUp(
@@ -269,7 +273,18 @@ index dcd8f20..a2ff23c 100644
      }
  
      private var sharedProjections: [Linear] {
-@@ -2546,7 +2689,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -1713,7 +1860,9 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+     }
+ 
+     var isFused: Bool { sharedProjection.isReady(sharedProjections) }
+-    var fusionState: [Bool] { [isFused, router.ready(for: gate) != nil] }
++    var fusionState: [Bool] {
++        [isFused, router.ready(for: gate) != nil, streamedSlots != nil]
++    }
+     var fusedModules: [Module] { sharedProjection.modules + router.modules }
+ 
+     func prepareFusedProjection() throws {
+@@ -2546,7 +2695,7 @@ private final class Qwen4ExpDecoderLayer: Module {
          let (x, inject) = layer.attnHyperConnection(arguments[0])
          let (out, convState, recurrentState) = layer.linearAttn!.forward(
              x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil)
@@ -278,7 +293,7 @@ index dcd8f20..a2ff23c 100644
      }
  
      /// A verify step: the states after each of its tokens but the last come back too.
-@@ -2558,11 +2701,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2558,11 +2707,8 @@ private final class Qwen4ExpDecoderLayer: Module {
          let (out, convState, recurrentState) = layer.linearAttn!.forward(
              x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil,
              checkpoint: checkpoint)
@@ -292,7 +307,7 @@ index dcd8f20..a2ff23c 100644
      }
  
      private let compiledAttentionInput = CompiledTrace<Qwen4ExpDecoderLayer>(
-@@ -2575,16 +2715,29 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2575,16 +2721,29 @@ private final class Qwen4ExpDecoderLayer: Module {
      private let compiledAttentionOutput = CompiledTrace<Qwen4ExpDecoderLayer>(
          state: { [$0] + $0.fusedModules }
      ) { layer, arguments in
@@ -310,7 +325,7 @@ index dcd8f20..a2ff23c 100644
      {
          let (h, x, mlpInject) = mlpHyperConnection.injectAndMix(hyper, out, inject)
 -        return mlp.forward(x, residual: (h, mlpInject!, mlpHyperConnection))
-+        guard mlp.expertSlots != nil else {
++        guard mlp.streamedSlots != nil else {
 +            return [mlp.forward(x, residual: (h, mlpInject!, mlpHyperConnection))]
 +        }
 +        let (indices, topLogits) = mlp.routes(x)
@@ -319,14 +334,14 @@ index dcd8f20..a2ff23c 100644
 +
 +    /// The streams after the MoE block, from what ``mlpBlock(_:injecting:_:)`` returned.
 +    private func mlpOutput(_ block: [MLXArray]) -> MLXArray {
-+        guard mlp.expertSlots != nil else { return block[0] }
++        guard mlp.streamedSlots != nil else { return block[0] }
 +        return mlp.forward(
 +            block[1], indices: block[3], topLogits: block[4],
 +            residual: (block[0], block[2], mlpHyperConnection))
      }
  
      /// A few tokens through the compiled linear layer, or `nil` for a checkpoint it does not
-@@ -2600,14 +2753,14 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2600,14 +2759,14 @@ private final class Qwen4ExpDecoderLayer: Module {
          let out =
              checkpointed
              ? compiledLinearCheckpointLayer(self, arguments) : compiledLinearLayer(self, arguments)
@@ -345,7 +360,7 @@ index dcd8f20..a2ff23c 100644
      }
  
      private func decodeAttentionLayer(
-@@ -2617,7 +2770,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2617,7 +2776,7 @@ private final class Qwen4ExpDecoderLayer: Module {
          validateTraces()
          let input = compiledAttentionInput(self, [h])
          let out = selfAttn!(input[0], mask: mask, cache: cache, rotary: rotary)
@@ -354,7 +369,7 @@ index dcd8f20..a2ff23c 100644
      }
  }
  
-@@ -2652,6 +2805,9 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2652,6 +2811,9 @@ package final class Qwen4ExpModelInner: Module {
      /// The LoRA targets.
      package var decoderLayers: [Module] { layers }
  
@@ -364,14 +379,14 @@ index dcd8f20..a2ff23c 100644
      /// The n-gram tables of the PLE layers. Only lookups read them.
      package var ngramTables: [Embedding] {
          layers.flatMap { $0.ple?.pleEmbedding.ngramEmbedding ?? [] }
-@@ -2719,7 +2875,9 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2719,7 +2881,9 @@ package final class Qwen4ExpModelInner: Module {
          // A decode or verify step builds its graph while the GPU waits: the n-gram lookup of an
          // early layer reads its rows back, and the GPU then idles until the rest is built. Sent
          // in groups of layers, the GPU runs each group while the next one is built.
 -        let submitsInGroups = h.dim(1) <= Self.groupedSubmitMaximumTokens
 +        // Streamed experts wait for the GPU in every layer, so there is nothing to group.
 +        let submitsInGroups =
-+            h.dim(1) <= Self.groupedSubmitMaximumTokens && layers[0].mlp.expertSlots == nil
++            h.dim(1) <= Self.groupedSubmitMaximumTokens && layers[0].mlp.streamedSlots == nil
          for (i, layer) in layers.enumerated() {
              h = layer(
                  h, mask: mask, convMask: convMask, cache: cache?[i], ids: ids, rotary: rotary,
@@ -496,10 +511,10 @@ index 7fcebf7..10701d5 100644
      }
 diff --git a/Tests/MLXLMTests/ExpertStreamingTests.swift b/Tests/MLXLMTests/ExpertStreamingTests.swift
 new file mode 100644
-index 0000000..d303ed7
+index 0000000..a1aceb1
 --- /dev/null
 +++ b/Tests/MLXLMTests/ExpertStreamingTests.swift
-@@ -0,0 +1,222 @@
+@@ -0,0 +1,318 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -695,10 +710,106 @@ index 0000000..d303ed7
 +            XCTAssertEqual(value.dim(0), 6, name)
 +        }
 +        XCTAssertEqual(try XCTUnwrap(expertStreaming(of: model)).slotBytes, try 6 * expertBytes())
-+        XCTAssertNil(expertStreaming(of: try load(slots: Self.experts)))
++        let whole = try XCTUnwrap(expertStreaming(of: try load(slots: Self.experts + 1)))
++        XCTAssertEqual(whole.slotsPerLayer, Self.experts)
 +        // A token must find all of its experts in memory.
 +        let smallest = try XCTUnwrap(expertStreaming(of: try load(slots: 0)))
 +        XCTAssertEqual(smallest.slotsPerLayer, Self.expertsPerToken)
++    }
++
++    /// With all experts in memory, the model runs without slots, as one that does not stream.
++    func testAllExpertsInMemoryNeedNoSlots() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let model = try load(slots: Self.experts)
++        let streaming = try XCTUnwrap(expertStreaming(of: model))
++        assertSame(try logits(model), try logits(load(slots: nil)), "all in memory")
++        XCTAssertEqual(streaming.statistics.used, 0)
++    }
++
++    /// Slots that come and go between steps do not change the logits, and memory follows them.
++    func testResizingKeepsTheLogits() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let expected = try logits(load(slots: nil))
++        for start in [Self.expertsPerToken, 7, Self.experts] {
++            let model = try load(slots: start)
++            let streaming = try XCTUnwrap(expertStreaming(of: model))
++            for slots in [Self.experts, 9, 0, 6, Self.experts + 5, 5] {
++                streaming.resize(slotsPerLayer: slots)
++                let count = min(max(slots, Self.expertsPerToken), Self.experts)
++                XCTAssertEqual(streaming.slotsPerLayer, count)
++                XCTAssertEqual(streaming.slotBytes, try count * expertBytes())
++                for layer in model.expertStreamingLayers {
++                    for (name, value) in layer.routedExperts.parameters().flattened() {
++                        XCTAssertEqual(value.dim(0), count, name)
++                    }
++                    XCTAssertEqual(layer.expertSlots?.isComplete, count == Self.experts)
++                }
++                assertSame(try logits(model), expected, "\(start), then \(slots) slots")
++            }
++        }
++    }
++
++    /// The experts that were used last stay in memory when the slots shrink.
++    func testShrinkingKeepsTheLatestExperts() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let model = try load(slots: 12)
++        let streaming = try XCTUnwrap(expertStreaming(of: model))
++        let slots = try XCTUnwrap(model.expertStreamingLayers[0].expertSlots)
++        slots.hold(0 ..< 6)
++        slots.hold(6 ..< 12)
++        streaming.resize(slotsPerLayer: 6)
++        let read = streaming.statistics.read
++        slots.hold(6 ..< 12)
++        XCTAssertEqual(streaming.statistics.read, read)
++        slots.hold([0])
++        XCTAssertEqual(streaming.statistics.read, read + 1)
++    }
++
++    /// Experts that came in only because there was room for all leave first.
++    func testShrinkingFromAllKeepsTheUsedExperts() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let model = try load(slots: 6)
++        let streaming = try XCTUnwrap(expertStreaming(of: model))
++        let slots = try XCTUnwrap(model.expertStreamingLayers[0].expertSlots)
++        slots.hold(5 ..< 11)
++        streaming.resize(slotsPerLayer: Self.experts)
++        streaming.resize(slotsPerLayer: 6)
++        let read = streaming.statistics.read
++        slots.hold(5 ..< 11)
++        XCTAssertEqual(streaming.statistics.read, read)
++    }
++
++    /// A cancelled change leaves every layer at the size before, and the logits stay the same.
++    func testCancelledResizeKeepsTheSize() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let expected = try logits(load(slots: nil))
++        for (start, target) in [(6, Self.experts), (Self.experts, 6)] {
++            let model = try load(slots: start)
++            let streaming = try XCTUnwrap(expertStreaming(of: model))
++            var checks = 0
++            streaming.resize(slotsPerLayer: target) {
++                checks += 1
++                return checks > 1
++            }
++            XCTAssertEqual(checks, 2)
++            XCTAssertEqual(streaming.slotsPerLayer, start)
++            for layer in model.expertStreamingLayers {
++                XCTAssertEqual(layer.expertSlots?.count, start)
++            }
++            assertSame(try logits(model), expected, "cancelled at \(start) slots")
++        }
++    }
++
++    /// The streaming state does not keep an unloaded model in memory.
++    func testModelIsReleased() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        weak var slots: ExpertSlots?
++        try autoreleasepool {
++            let model = try load(slots: 6)
++            slots = model.expertStreamingLayers[0].expertSlots
++            XCTAssertNotNil(slots)
++        }
++        XCTAssertNil(slots)
 +    }
 +
 +    /// A checkpoint that became shorter is reported and does not end the process.

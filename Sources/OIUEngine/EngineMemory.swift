@@ -142,6 +142,12 @@ public struct MemoryFacts: Sendable {
     public var latestTokens: [Int]
     /// The bytes all entries in memory hold, which moving them to the SSD or dropping them frees.
     public var cachedBytes: Int
+    /// The memory of the experts, or nil for a model whose experts never leave memory.
+    public var expertMemory: ExpertMemoryStatus?
+    /// The bytes that shrinking the experts can still free.
+    public var releasableExpertBytes = 0
+    /// Whether more experts may come into memory when there is room.
+    var expertsCanGrow = false
 
     /// Creates a `MemoryFacts` snapshot, defaulting split measurements for tests.
     public init(
@@ -201,8 +207,12 @@ public final class EngineMemoryGovernor {
     let workingSetBytes: Int?
     /// Temporary peak memory a model step needs above what it leaves behind, measured at warm-up.
     private(set) var stepReserveBytes: Int = 0
-    /// Whether some experts of the model stay on the SSD, to leave memory for other programs.
-    let streamsExperts: Bool
+    /// How many experts are in memory, or nil when experts never leave memory.
+    private(set) var experts: ExpertPlan?
+    /// Whether some experts of the model stay on the SSD now.
+    var streamsExperts: Bool { experts?.isStreaming ?? false }
+    /// The bytes that the last request refused by `checkSystemHeadroomAndShed` was short of.
+    private(set) var missingSystemBytes = 0
     /// Current MLX buffer-pool limit computed after warm-up.
     private(set) var bufferPoolLimitBytes: Int = 0
     /// Last valid measurement of target-model KV growth per token, retained after eviction.
@@ -212,7 +222,7 @@ public final class EngineMemoryGovernor {
     /// Last valid measurement of one non-trimmable snapshot copy, retained after eviction.
     private(set) var snapshotBytes: Int = 0
     /// What the current request adds to memory, from `makeRoomForRequest`: the tokens that are not in memory yet with the room for the answer, and the bytes of new snapshots and copies.
-    private(set) var requestGrowth: (tokens: Int, extraBytes: Int)?
+    private(set) var requestGrowth: (tokens: Int, promptTokens: Int, extraBytes: Int)?
     /// Lengths of the latest answers, oldest first, which tell how much room the next answer probably needs.
     private var recentAnswerTokens: [Int] = []
 
@@ -223,7 +233,7 @@ public final class EngineMemoryGovernor {
         cacheBudgetBytes: Int,
         residentTokenLimit: Int?,
         memoryGuard: MemoryGuard,
-        streamsExperts: Bool = false,
+        experts: ExpertPlan? = nil,
         workingSetBytes: Int? = GPU.maxRecommendedWorkingSetBytes()
     ) {
         self.backedTableBytes = max(0, backedTableBytes)
@@ -231,7 +241,7 @@ public final class EngineMemoryGovernor {
         self.cacheBudgetBytes = max(0, cacheBudgetBytes)
         self.residentTokenLimit = residentTokenLimit
         self.memoryGuard = memoryGuard
-        self.streamsExperts = streamsExperts
+        self.experts = experts
         self.workingSetBytes = workingSetBytes
     }
 
@@ -251,14 +261,72 @@ public final class EngineMemoryGovernor {
 
     /// Computes MLX's buffer-pool limit (`Memory.cacheLimit`), keeping 15% of the working set free. With streamed experts, the pool stays at its smallest size, because it would otherwise fill the memory that streaming frees.
     func computeBufferCacheLimit(activeMemory: Int, defaultLimit: Int) -> Int? {
+        guard workingSetBytes != nil else { return nil }
+        residentModelBytes = max(0, activeMemory - backedTableBytes)
+        return bufferCacheLimit(defaultLimit: defaultLimit)
+    }
+
+    /// The buffer-pool limit for the current size of the model.
+    func bufferCacheLimit(defaultLimit: Int) -> Int? {
         guard let workingSetBytes else { return nil }
-        let resident = max(0, activeMemory - backedTableBytes)
-        residentModelBytes = resident
+        let resident = residentModelBytes
         let room =
             Int(Double(workingSetBytes) * Self.bufferCacheShare) - resident - embeddingModelBytes - cacheBudgetBytes
         let limit = min(streamsExperts ? Self.minimumBufferCache : max(Self.minimumBufferCache, room), defaultLimit)
         bufferPoolLimitBytes = limit
         return limit
+    }
+
+    /// Records that each layer now has `count` experts in memory.
+    func recordExperts(_ count: Int) {
+        guard let before = experts else { return }
+        experts?.current = count
+        residentModelBytes = max(0, residentModelBytes + (count - before.current) * before.bytesPerSlot)
+    }
+
+    /// The bytes that are free for a request, in the GPU working set and in the system. The memory guard `memoryGuard` decides what counts as free in the system, and `off` leaves the system out.
+    private func freeBytes(activeMemory: Int, memoryGuard: MemoryGuard, availableBytes: Int?) -> Int? {
+        guard let workingSetBytes else { return nil }
+        let resident = max(0, activeMemory - backedTableBytes)
+        let ceiling = Int(Double(workingSetBytes) * Self.workingSetShareForRequests)
+        let inWorkingSet = ceiling - resident - embeddingModelBytes
+        guard memoryGuard != .off else { return inWorkingSet }
+        guard let available = availableBytes ?? MemoryBudget.availableBytes(memoryGuard: memoryGuard) else {
+            return nil
+        }
+        return min(inWorkingSet, available - MemoryBudget.margin)
+    }
+
+    /// The bytes that the current request adds to its caches. Before the first request, nothing has measured the cache yet, and `cacheBytesPerToken` stands in.
+    private func requestBytes(cacheBytesPerToken: Int) -> Int? {
+        requestGrowth.map { $0.tokens * (combinedBytesPerToken ?? cacheBytesPerToken) + $0.extraBytes }
+    }
+
+    /// The bytes that the experts must free for the request that `makeRoomForRequest` made room for, or 0 when it fits.
+    func missingBytesForRequest(cacheBytesPerToken: Int, activeMemory: Int, availableBytes: Int? = nil) -> Int {
+        guard let experts, let requestGrowth, let growth = requestBytes(cacheBytesPerToken: cacheBytesPerToken),
+            let free = freeBytes(activeMemory: activeMemory, memoryGuard: memoryGuard, availableBytes: availableBytes)
+        else { return 0 }
+        let missing = growth + max(stepReserveBytes, experts.stepBytes) - free
+        // With all experts in memory, a longer step gains nothing. So a long prompt gets one only when experts are on the SSD anyway.
+        guard requestGrowth.promptTokens >= ExpertPlan.longPromptTokens, missing > 0 || experts.isStreaming else {
+            return max(0, missing)
+        }
+        return max(0, missing + experts.longestStepBytes - experts.stepBytes)
+    }
+
+    /// The experts per layer to grow to, or nil when there is no clear gain. Leaves more room than `missingBytesForRequest` asks for, so the next request does not shrink them again.
+    func expertsToGrowTo(activeMemory: Int, cachedBytes: Int = 0, availableBytes: Int? = nil) -> Int? {
+        // Without the memory guard, the free memory still decides here, because growing is only a choice.
+        let counted = memoryGuard == .off ? MemoryGuard.aggressive : memoryGuard
+        guard let experts, experts.current < experts.largest,
+            let free = freeBytes(activeMemory: activeMemory, memoryGuard: counted, availableBytes: availableBytes)
+        else { return nil }
+        let slots = experts.fitting(room: free + experts.currentBytes, cachedBytes: cachedBytes)
+        let isWorthIt =
+            slots == experts.largest || experts.current < experts.smallest
+            || slots - experts.current >= experts.expertsPerLayer / ExpertPlan.changeShare
+        return slots > experts.current && isWorthIt ? slots : nil
     }
 
     /// Refreshes retained measurements (target growth, drafter growth, snapshot size) from `cache`.
@@ -273,13 +341,22 @@ public final class EngineMemoryGovernor {
     /// Builds a lock-free `MemoryFacts` snapshot for pre-admission refusal outside `EngineActor`.
     func facts(from cache: PromptCache) -> MemoryFacts {
         recordMeasurements(from: cache)
-        return MemoryFacts(
+        var facts = MemoryFacts(
             bytesPerToken: combinedBytesPerToken,
             targetBytesPerToken: targetBytesPerToken,
             drafterBytesPerToken: drafterBytesPerToken,
             snapshotBytes: snapshotBytes,
             latestTokens: cache.latestTokens,
             cachedBytes: cache.entries.reduce(0) { $0 + $1.bytes })
+        if let experts {
+            facts.expertMemory = ExpertMemoryStatus(
+                expertsInMemory: experts.current, expertsPerLayer: experts.expertsPerLayer,
+                expertBytes: experts.currentBytes,
+                otherModelBytes: max(0, residentModelBytes - experts.currentBytes))
+            facts.releasableExpertBytes = experts.releasableBytes
+            facts.expertsCanGrow = experts.current < experts.largest
+        }
+        return facts
     }
 
     /// Decides what the daemon must do when macOS delivers a memory pressure event.
@@ -290,7 +367,7 @@ public final class EngineMemoryGovernor {
     }
 
     /// Question 1 (pre-admission, lock-free): refuses before queueing only a prompt that cannot
-    /// fit even after every cached prompt leaves memory.
+    /// fit even after every cached prompt leaves memory and the experts shrink.
     public static func canEverFit(
         prompt: RenderedPrompt, facts: MemoryFacts, memoryGuard: MemoryGuard,
         availableBytes: Int? = nil
@@ -301,7 +378,7 @@ public final class EngineMemoryGovernor {
         }
         let reused = zip(facts.latestTokens, prompt.cacheKeys).prefix { $0 == $1 }.count
         let neededBytes = (prompt.tokens.count - reused) * bytesPerToken
-        let mostAvailable = available + facts.cachedBytes
+        let mostAvailable = available + facts.cachedBytes + facts.releasableExpertBytes
         guard !MemoryBudget.fits(neededBytes: neededBytes, available: mostAvailable) else { return nil }
         return .insufficientMemory(
             neededMB: (neededBytes + MemoryBudget.margin) >> 20, availableMB: mostAvailable >> 20)
@@ -344,6 +421,7 @@ public final class EngineMemoryGovernor {
                 }
                 continue
             }
+            missingSystemBytes = neededBytes + MemoryBudget.margin - available
             return .insufficientMemory(
                 neededMB: (neededBytes + MemoryBudget.margin) >> 20, availableMB: available >> 20)
         }
@@ -392,7 +470,7 @@ public final class EngineMemoryGovernor {
             let targetGrowth = growingTokens * targetPerToken
             let drafterGrowth = growingTokens * drafterPerToken
             let growth = targetGrowth + drafterGrowth + plan.extraBytes
-            requestGrowth = (growingTokens, plan.extraBytes)
+            requestGrowth = (growingTokens, plan.newTokens, plan.extraBytes)
             moved += makeRoomInWorkingSet(
                 growth: growth, continuing: prompt.cacheKeys, cache: cache, activeMemory: activeMemory)
         }
@@ -409,17 +487,12 @@ public final class EngineMemoryGovernor {
     ) -> Int {
         // Without the memory guard, the free memory still decides here, because a longer step is only a choice.
         let counted = memoryGuard == .off ? MemoryGuard.aggressive : memoryGuard
-        guard largest > base, let workingSetBytes, let requestGrowth,
-            let available = availableBytes ?? MemoryBudget.availableBytes(memoryGuard: counted)
+        // With all experts in memory, a longer step gains nothing.
+        guard streamsExperts, largest > base, let growth = requestBytes(cacheBytesPerToken: memory.cacheBytesPerToken),
+            let free = freeBytes(activeMemory: activeMemory, memoryGuard: counted, availableBytes: availableBytes)
         else { return base }
-        // Before the first request, nothing has measured the cache yet.
-        let growth =
-            requestGrowth.tokens * (combinedBytesPerToken ?? memory.cacheBytesPerToken) + requestGrowth.extraBytes
-        let resident = max(0, activeMemory - backedTableBytes)
-        let ceiling = Int(Double(workingSetBytes) * Self.workingSetShareForRequests)
-        let room = min(ceiling - resident - embeddingModelBytes, available - MemoryBudget.margin) - growth
         var step = base
-        while step * 2 <= largest, step * 2 * memory.bytesPerStepToken <= room { step *= 2 }
+        while step * 2 <= largest, step * 2 * memory.bytesPerStepToken <= free - growth { step *= 2 }
         return step
     }
 

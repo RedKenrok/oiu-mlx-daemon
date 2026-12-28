@@ -79,6 +79,8 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
     let gate: Gate?
     /// Optional gate waited on right after emitting the first scripted event, used to inject mid-generation stops.
     let postFirstEventGate: Gate?
+    /// Where each shed waits, when set.
+    let shedGate: Gate?
     /// Simulated reused prompt tokens returned by `memoryPlan` and `generate`.
     let simulatedReusedTokens: Int
     /// Simulated terminal finish reason returned by `generate` when no stop sequence or stop flag triggers.
@@ -99,7 +101,7 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
     init(
         backedTableBytes: Int = 0, hasDiskCache: Bool = false, pendingWriteDelayNanoseconds: UInt64 = 0,
         cache: PromptCache? = nil, script: [EngineEvent] = [.content("Hello.")], gate: Gate? = nil,
-        postFirstEventGate: Gate? = nil, simulatedReusedTokens: Int = 0,
+        postFirstEventGate: Gate? = nil, shedGate: Gate? = nil, simulatedReusedTokens: Int = 0,
         simulatedFinish: GenerationSummary.Finish = .stop
     ) {
         self.backedTableBytes = backedTableBytes
@@ -109,6 +111,7 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
         self.script = script
         self.gate = gate
         self.postFirstEventGate = postFirstEventGate
+        self.shedGate = shedGate
         self.simulatedReusedTokens = simulatedReusedTokens
         self.simulatedFinish = simulatedFinish
         renderer = FakeHostedEngine.renderer
@@ -251,7 +254,16 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
         while busy.withLockedValue({ $0 }), !Task.isCancelled {
             try? await Task.sleep(for: .milliseconds(10))
         }
+        try? await shedGate?.wait()
         return 0
+    }
+
+    /// How often memory of the experts had to come free.
+    let expertShrinks = NIOLockedValueBox(0)
+
+    /// Only counts the call.
+    func shrinkExperts() async {
+        expertShrinks.withLockedValue { $0 += 1 }
     }
 
     /// Simulates a slow SSD write of evicted cache entries.

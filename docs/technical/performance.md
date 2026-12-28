@@ -273,6 +273,27 @@ The length of the prompt step and the pool of freed buffers decide the peak. The
 
 The larger pool gains no speed, so oiu keeps it at 1 GB with streamed experts.
 
+**`"auto"` costs no speed while all experts fit.** The same requests on fresh servers, mean of two runs each, with `memory_guard = "aggressive"`:
+
+| MTP head | `expert_memory_gb` | Story / paragraph / edit (tok/s) | First token, 21,060 tokens | Footprint, peak |
+|---|---|---|---|---|
+| off | 0 | 43.4 / 42.6 / 43.2 | 13.6 s | 21 GB, 23 GB |
+| off | `"auto"` | 43.8 / 42.9 / 43.4 | 13.5 s | 21 GB, 23 GB |
+| on | 0 | 56.6 / 61.4 / 109.5 | 13.7 s | 22 GB, 24 GB |
+| on | `"auto"` | 56.6 / 61.5 / 109.5 | 13.8 s | 22 GB, 24 GB |
+
+- **A change of the size** takes 0.3 to 1.1 s when experts leave, because the others are copied. Growing back to all experts takes 3 to 7 s, because the missing ones are read from the SSD.
+- **A prompt that needs the room** makes the experts shrink before it starts. With `"auto"`, a prompt of 202,288 tokens fits. With all experts in memory, [calibration](#calibration) finds a context window of 122,880 tokens.
+
+When a prompt fills the memory, more room for experts means less room for a long prompt step. Two sizes with the MTP head, a cold prompt and then the answer after it, mean of two runs each:
+
+| Experts per layer | First token, 202,288 tokens | Read from the SSD | Answer (tok/s) | First token, 22,268 tokens | Answer (tok/s) |
+|---|---|---|---|---|---|
+| 105 (7.5 GB) | 222 s | 264 GB | 29.2 | 24.6 s | 32.0 |
+| 173 (12.3 GB) | 258 s | 458 GB | 32.1 | 24.8 s | 36.2 |
+
+So oiu gives room to the long step only for prompts with at least 65,536 new tokens. The value lies between the two measured lengths.
+
 ## Qwen3.8-27B on the Mac mini (M6, 32 GB)
 
 - **Memory.** The model loads in 5.0 to 6.2 s and holds 17 GB. After a prompt of 21,066 tokens it holds 20 GB, or 21 to 22 GB with the MTP head.

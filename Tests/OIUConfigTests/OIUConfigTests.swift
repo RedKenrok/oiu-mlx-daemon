@@ -30,6 +30,19 @@ struct OIUConfigTests {
         #expect(report["model"] as? String == "Demo")
         #expect(report["model_state"] as? String == "loaded")
         #expect(report["queued"] as? Int == 2)
+        #expect(report["expert_memory_mb"] == nil)
+
+        state.update {
+            $0.expertMemory = ExpertMemoryStatus(
+                expertsInMemory: 64, expertsPerLayer: 256, expertBytes: 4 << 30, otherModelBytes: 3 << 30)
+        }
+        let streaming = try #require(DaemonState.report(cacheDirectory: directory.path, pid: getpid()))
+        #expect(streaming["experts_in_memory"] as? String == "64 of 256 per layer")
+        #expect(streaming["expert_memory_mb"] as? Int == 4096)
+        #expect(streaming["other_model_memory_mb"] as? Int == 3072)
+        state.update { $0.modelState = .configured }
+        let unloaded = try #require(DaemonState.report(cacheDirectory: directory.path, pid: getpid()))
+        #expect(unloaded["expert_memory_mb"] == nil)
 
         state.remove()
         #expect(!FileManager.default.fileExists(atPath: state.file.path))

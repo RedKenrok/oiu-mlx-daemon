@@ -32,6 +32,8 @@ public enum SettingValueType: Sendable, Equatable {
     case int(min: Int, max: Int?)
     case intSet([Int])
     case double(min: Double, max: Double?)
+    /// A number, or the word `auto`.
+    case doubleOrAuto(min: Double)
     case enumeration([String])
     case stringList(allowed: [String])
 
@@ -76,6 +78,10 @@ public enum SettingValueType: Sendable, Equatable {
             } else if number < minimum {
                 throw ConfigurationError(message: "\(key) must be a number of at least \(minimum)")
             }
+        case .doubleOrAuto(let minimum):
+            guard input == "auto" || Double(input).map({ $0.isFinite && $0 >= minimum }) == true else {
+                throw ConfigurationError(message: "\(key) must be auto or a number of at least \(minimum)")
+            }
         case .enumeration(let allowed):
             guard allowed.contains(input) else {
                 let list =
@@ -99,6 +105,8 @@ public enum SettingValueType: Sendable, Equatable {
             return String(Int(input)!)
         case .double:
             return String(Double(input)!)
+        case .doubleOrAuto:
+            return Double(input).map { String($0) } ?? OrderedJSON.string(input).serialized
         case .string, .enumeration:
             return OrderedJSON.string(input).serialized
         case .stringList(let allowed):
@@ -115,6 +123,7 @@ public enum SettingValueType: Sendable, Equatable {
         case .int: return "N"
         case .intSet(let allowed): return allowed.map(String.init).joined(separator: "|")
         case .double: return "T"
+        case .doubleOrAuto: return "auto|N"
         case .enumeration(let allowed): return allowed.joined(separator: "|")
         case .string: return "VALUE"
         case .stringList: return "LIST"
@@ -366,12 +375,12 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .restartDaemon,
             purpose: "Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto."),
         SettingDescriptor(
-            key: "expert_memory_gb", flag: "expert-memory-gb", valueType: .double(min: 0, max: nil),
+            key: "expert_memory_gb", flag: "expert-memory-gb", valueType: .doubleOrAuto(min: 0),
             defaultDisplay: "0",
-            defaultValue: { Configuration().expertMemoryGB }, scopes: [.global, .profile], group: .tuning,
+            defaultValue: { Configuration().expertMemory.settingValue }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Memory in GB for the routed experts of a Qwen4 model; the others are read from the SSD when needed, which is slower. Zero keeps all in memory."
+                "Most memory in GB for the routed experts of a Qwen4 model, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero always keeps all in memory."
         ),
         SettingDescriptor(
             key: "wire_memory", flag: "wire-memory", valueType: .bool, defaultDisplay: "true",

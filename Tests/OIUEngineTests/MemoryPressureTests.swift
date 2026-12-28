@@ -22,12 +22,112 @@ struct MemoryPressureTests {
         return entry
     }
 
+    /// A plan for 128 experts of 128 MiB per layer, so 16 GiB together. Prompts take 1 GiB, and a prompt step 1 to 4 GiB.
+    private static func expertPlan(memory: ExpertMemory = .automatic, current: Int, isFixed: Bool = false) -> ExpertPlan
+    {
+        var plan = ExpertPlan(
+            memory: memory, expertsPerLayer: 128, fewest: 8, bytesPerSlot: 1 << 27, isFixed: isFixed,
+            promptBytes: 1 << 30, stepBytes: 1 << 30, longestStepBytes: 4 << 30)
+        plan.current = current
+        return plan
+    }
+
+    /// The setting limits the largest size, and oiu never shrinks below a quarter of the experts by itself.
+    @Test func expertPlanStaysWithinItsLimits() {
+        let automatic = Self.expertPlan(current: 128)
+        #expect((automatic.smallest, automatic.largest) == (32, 128))
+        let half = Self.expertPlan(memory: .gigabytes(8.6), current: 64)
+        #expect((half.smallest, half.largest) == (32, 64))
+        // A setting below a quarter is also the smallest size, and a token must find all of its experts.
+        let few = Self.expertPlan(memory: .gigabytes(2.2), current: 16)
+        #expect((few.smallest, few.largest) == (16, 16))
+        #expect(Self.expertPlan(memory: .gigabytes(0.1), current: 8).largest == 8)
+        // A calibration measures with the smallest size.
+        #expect(Self.expertPlan(current: 32, isFixed: true).largest == 32)
+
+        // Prompts and a step need 2 GiB.
+        #expect(automatic.fitting(room: 18 << 30) == 128)
+        #expect(automatic.fitting(room: 14 << 30) == 96)
+        #expect(automatic.fitting(room: 1 << 30) == 32)
+        // Cached prompts take the room that is meant for prompts, and not more.
+        #expect(automatic.fitting(room: 17 << 30, cachedBytes: 1 << 30) == 128)
+        #expect(automatic.fitting(room: 17 << 30, cachedBytes: 9 << 30) == 128)
+        #expect(automatic.fitting(room: 13 << 30, cachedBytes: 9 << 30) == 96)
+        #expect(half.fitting(room: 30 << 30) == 64)
+
+        #expect(automatic.shrunk(by: 0) == 128)
+        // A change frees at least an eighth.
+        #expect(automatic.shrunk(by: 1) == 112)
+        #expect(automatic.shrunk(by: 4 << 30) == 96)
+        #expect(automatic.shrunk(by: 100 << 30) == 32)
+        #expect(Self.expertPlan(current: 32).releasableBytes == 0)
+    }
+
+    /// Experts leave memory only for what a request is short of, and come back only when there is clearly room.
+    @Test func expertsFollowTheRoomForRequests() {
+        func governor(current: Int, prompt: Int = 8192) -> EngineMemoryGovernor {
+            let governor = EngineMemoryGovernor(
+                backedTableBytes: 4 << 30, cacheBudgetBytes: 1 << 30, residentTokenLimit: nil,
+                memoryGuard: .balanced, experts: Self.expertPlan(current: current), workingSetBytes: 20 << 30)
+            governor.makeRoomForRequest(
+                prompt: RenderedPrompt(tokens: Array(0..<prompt), primedReasoning: false), key: nil, answerTokens: 0,
+                cache: PromptCache(budget: 1 << 30), hasDrafter: false, snapshotInterval: 0, activeMemory: 0)
+            return governor
+        }
+        /// The missing bytes for a prompt of 1 GiB of cache and a step of 1 GiB, with 19 GiB of the working set to fill.
+        func missing(model: Int, available: Int, prompt: Int = 8192, current: Int = 128) -> Int {
+            governor(current: current, prompt: prompt).missingBytesForRequest(
+                cacheBytesPerToken: 1 << 17, activeMemory: (4 + model) << 30, availableBytes: available << 30)
+        }
+        #expect(missing(model: 17, available: 10) == 0)
+        #expect(missing(model: 18, available: 10) == 1 << 30)
+        // The system has 1 GiB, of which 512 MiB stay free.
+        #expect(missing(model: 10, available: 1) == 3 << 29)
+        // A prompt of 8 GiB also gets the 3 GiB more of a long step, but only when experts are on the SSD anyway.
+        #expect(missing(model: 10, available: 10, prompt: 65_536) == 0)
+        #expect(missing(model: 11, available: 10, prompt: 65_536) == 4 << 30)
+        #expect(missing(model: 10, available: 10, prompt: 65_536, current: 96) == 3 << 30)
+        #expect(missing(model: 10, available: 10, prompt: 65_535, current: 96) == 0)
+
+        // The model takes 2 GiB without its experts.
+        #expect(governor(current: 32).expertsToGrowTo(activeMemory: 10 << 30, availableBytes: 30 << 30) == 120)
+        // With 3.5 GiB free, 12 more experts would fit, which is less than an eighth.
+        #expect(governor(current: 32).expertsToGrowTo(activeMemory: 10 << 30, availableBytes: 4 << 30) == nil)
+        #expect(governor(current: 128).expertsToGrowTo(activeMemory: 22 << 30, availableBytes: 30 << 30) == nil)
+
+        // The memory of the experts follows the plan, and a prompt that needs it is not refused early.
+        let shrunk = governor(current: 128)
+        let cache = PromptCache(budget: 1 << 30)
+        shrunk.recordWarmUpPeak(peakMemory: 22 << 30, activeMemory: 22 << 30)
+        var facts = shrunk.facts(from: cache)
+        #expect(facts.releasableExpertBytes == 12 << 30)
+        #expect(facts.expertsCanGrow == false)
+        facts.bytesPerToken = 1 << 20
+        let prompt = RenderedPrompt(tokens: Array(0..<8192), primedReasoning: false)
+        #expect(
+            EngineMemoryGovernor.canEverFit(
+                prompt: prompt, facts: facts, memoryGuard: .balanced, availableBytes: 1 << 30) == nil)
+        shrunk.recordExperts(32)
+        facts = shrunk.facts(from: cache)
+        #expect(
+            facts.expertMemory
+                == ExpertMemoryStatus(
+                    expertsInMemory: 32, expertsPerLayer: 128, expertBytes: 4 << 30, otherModelBytes: 2 << 30))
+        #expect(facts.releasableExpertBytes == 0)
+        #expect(facts.expertsCanGrow)
+        facts.bytesPerToken = 1 << 20
+        #expect(
+            EngineMemoryGovernor.canEverFit(
+                prompt: prompt, facts: facts, memoryGuard: .balanced, availableBytes: 1 << 30) != nil)
+    }
+
     /// With streamed experts, a prompt step grows only as far as the GPU working set and the free memory allow, and the pool of freed buffers stays small.
     @Test func streamedPromptStepsFollowTheFreeMemory() {
         func governor(streamsExperts: Bool, memoryGuard: MemoryGuard = .balanced) -> EngineMemoryGovernor {
             EngineMemoryGovernor(
                 backedTableBytes: 4 << 30, cacheBudgetBytes: 1 << 30, residentTokenLimit: nil,
-                memoryGuard: memoryGuard, streamsExperts: streamsExperts, workingSetBytes: 20 << 30)
+                memoryGuard: memoryGuard, experts: Self.expertPlan(current: streamsExperts ? 32 : 128),
+                workingSetBytes: 20 << 30)
         }
         // 1 MiB per token of a step, and 128 KiB of cache per token before a request has measured it.
         let memory = PromptStepMemory(bytesPerStepToken: 1 << 20, cacheBytesPerToken: 1 << 17)
