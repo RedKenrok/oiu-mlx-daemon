@@ -95,10 +95,7 @@ public struct Configuration: Sendable {
     /// has one that mlx-swift-lm can run, and checks the draft in the same model step as the
     /// token before it. The answers stay the same, but decoding is faster.
     public var mtp = true
-    /// The most tokens the MTP head drafts per model step, from 1 to 7. Each further draft
-    /// chains the head on its own output, so it is accepted less often, while every drafted
-    /// token makes the step that checks it longer. Above 1, the engine picks the number for each
-    /// step from the acceptance and the step times so far.
+    /// The most tokens that are drafted per model step, from 1 to 15. An MTP head drafts at most 7, and chains each further draft on its own output, so it is accepted less often. Every drafted token makes the step that checks it longer. Above 1, the engine picks the number for each step from the acceptance and the step times so far. When it is not set, a draft model that writes a whole block at once drafts that whole block.
     public var mtpDrafts = 1
     /// Canonical list of Qwen4 prompt-step Metal kernels that can be toggled at run time.
     public static let allPromptKernels = [
@@ -485,7 +482,9 @@ public struct Configuration: Sendable {
             configuration.mtp = value
         }
         if let drafts = try int("mtp_drafts") {
-            guard (1...7).contains(drafts) else { throw ConfigurationError(message: "mtp_drafts must be from 1 to 7") }
+            guard (1...15).contains(drafts) else {
+                throw ConfigurationError(message: "mtp_drafts must be from 1 to 15")
+            }
             configuration.mtpDrafts = drafts
         }
         if let text = string("copy_drafts") {

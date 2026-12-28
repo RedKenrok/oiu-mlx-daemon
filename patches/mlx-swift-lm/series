@@ -46,3 +46,5 @@ speed common/map-unaligned-tables.patch
 speed common/top-k-from-best-blocks.patch
 speed common/expert-streaming.patch
 speed qwen4/expert-streaming.patch
+speed common/dflash2-drafts.patch
+speed muse-glimmer/dflash2-target.patch

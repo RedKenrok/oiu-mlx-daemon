@@ -85,6 +85,8 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [common/top-k-from-best-blocks](mlx-swift-lm/common/top-k-from-best-blocks.md) | [MIT](LICENSE-MIT) | Finds the `top_k` best tokens in a few blocks of the vocabulary, instead of sorting all tokens twice per row. |
 | [common/expert-streaming](mlx-swift-lm/common/expert-streaming.md) | [MIT](LICENSE-MIT) | Keeps only some routed experts of a mixture-of-experts model in memory and reads the others from the checkpoint file when a step needs them (`expert_memory_gb`), in `ExpertStreaming.swift`. |
 | [qwen4/expert-streaming](mlx-swift-lm/qwen4/expert-streaming.md) | [MIT](LICENSE-MIT) | Uses it for Qwen4: ends the decode traces at the router, and runs a prompt chunk in groups of experts. |
+| [common/dflash2-drafts](mlx-swift-lm/common/dflash2-drafts.md) | [MIT](LICENSE-MIT) | Adds the DFlash 2 draft model of mlx-swift-lm#909, which drafts a whole block of tokens at once, with Meta's configuration format, sliding draft layers, and a state that the turn cache can keep. |
+| [muse-glimmer/dflash2-target](mlx-swift-lm/muse-glimmer/dflash2-target.md) | [MIT](LICENSE-MIT) | Returns the layer outputs of Muse Glimmer that its DFlash 2 draft model reads. |
 
 ## mlx
 
