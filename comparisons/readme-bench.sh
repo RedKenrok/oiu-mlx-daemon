@@ -1,6 +1,6 @@
 #!/bin/sh
 # Unified comparison benchmark for the README performance table (docs/technical/performance.md).
-# Runs decode (story, paragraph, edit), agent-turn cache reuse (turn 2 of Tests/Fixtures/qwen4-session after turn 1),
+# Runs decode (story, paragraph, edit, copy), agent-turn cache reuse (turn 2 of Tests/Fixtures/qwen4-session after turn 1),
 # long prefill (~21,000 tokens), and peak physical footprint on one model and one program at a time,
 # restarting the server between runs and writing JSON lines to comparisons/out/readme-bench/.
 #
@@ -13,9 +13,11 @@
 #   MODELS_DIR          checkpoint parent directory (default $HOME/Code/_models)
 #   OIU_BINARY          path to oiu Release binary (default .build/xcode/Build/Products/Release/oiu)
 #   OIU_BASELINE_BINARY path to PATCH_SET=required oiu binary (default .build/xcode-required/Build/Products/Release/oiu)
+#   OIU_MODEL_SETTINGS  lines of TOML for the model's own table in oiu, such as 'draft_model = "/path"'
 #   OUT_FILE            JSONL output file (default comparisons/out/readme-bench/<MODEL>-<PROGRAM>.jsonl)
 #   PREFILL_CHARS       characters sliced from MLX C++ sources for long prefill (default 68000, ~21k tokens)
 #   DECODE_MAX_TOKENS   optional cap on max_tokens for decode prompts (unset uses each fixture's value)
+#   DECODE_CHANGES      optional jq filter for the decode prompts, such as '.reasoning_effort = "low"'
 #   OMLX_PORT           TCP port for temporary oMLX server (default 8010)
 #   OMLX_MODEL_SETTINGS JSON object of oMLX model settings (default {"a8_prefill_enabled": false}, which
 #                       keeps INT8 activation prefill off)
@@ -137,11 +139,11 @@ prepare_decode_body() {
     dst=$2
     if [ -n "$decode_max_tokens" ]; then
         jq --arg model "$model" --argjson max "$decode_max_tokens" \
-            '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = $max' \
+            '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0 | .max_tokens = $max'"${DECODE_CHANGES:+ | $DECODE_CHANGES}" \
             "$src" > "$dst"
     else
         jq --arg model "$model" \
-            '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0' \
+            '.model = $model | .stream = true | .stream_options = {include_usage: true} | .temperature = 0'"${DECODE_CHANGES:+ | $DECODE_CHANGES}" \
             "$src" > "$dst"
     fi
 }
@@ -165,7 +167,7 @@ prepare_source_body() {
 }
 
 prepare_source_body 50000 2000 8 "$work/warm.json"
-for name in story paragraph edit; do
+for name in story paragraph edit copy; do
     prepare_decode_body "$root/comparisons/requests/$name.json" "$work/$name.json"
 done
 prepare_session_body "$root/Tests/Fixtures/qwen4-session/1-change.json" "$work/session-1.json"
@@ -187,6 +189,7 @@ if [ "$program" = "omlx" ]; then
     program_version=$(omlx --version 2>&1 | tail -1)
 else
     printf 'models_directory = "%s"\nmemory_guard = "aggressive"\n' "$models_dir" > "$work/config.toml"
+    printf '[models."%s"]\n%s\n' "$model" "${OIU_MODEL_SETTINGS:-}" >> "$work/config.toml"
     # Fetch an external chat template only if the checkpoint lacks one (e.g., Qwen4).
     if [ ! -f "$model_path/chat_template.jinja" ]; then
         "$binary" models template "$model" --yes --config "$work/config.toml" >/dev/null 2>&1 || true
@@ -233,14 +236,25 @@ emit_record() {
         >> "$out_file"
 }
 
-# Times one request. oMLX holds back an unfinished tool call, so an answer cut off inside one carries no text to time. oMLX's own log then has the time to the first token.
+# Times one request. Both programs can hold back an unfinished tool call, so an answer cut off inside one carries no text to time. The log of the server then has the time to the first token. For oiu that is the sum of the wait, the preparation and the prompt.
 time_request() {
-    if comparisons/stream-time.sh "$1" "$target" 2>"$work/timing-error"; then return 0; fi
-    if [ "$program" = "omlx" ] && grep -q "no text or no token counts" "$work/timing-error"; then
+    timing=$(comparisons/stream-time.sh "$1" "$target" 2>"$work/timing-error") || timing=
+    # A speed of 0 means that all text came in one block at the end, which does not show when the first token was ready.
+    case $timing in
+    "" | *'"decode_tps":0.0}') ;;
+    *) echo "$timing"; return 0 ;;
+    esac
+    if [ -n "$timing" ] || grep -q "no text or no token counts" "$work/timing-error"; then
         # The log line can arrive just after the answer.
         sleep 1
-        line=$(grep "Chat completion: model=" "$work/server-$run.log" | tail -1)
-        timing=$(printf '%s\n' "$line" | sed -nE 's/.* ([0-9]+) tokens in .*prompt: ([0-9]+),.*stream_model_ttft=([0-9.]+)s.*/\2 \1 \3/p')
+        if [ "$program" = "omlx" ]; then
+            timing=$(grep "Chat completion: model=" "$work/server-$run.log" | tail -1 \
+                | sed -nE 's/.* ([0-9]+) tokens in .*prompt: ([0-9]+),.*stream_model_ttft=([0-9.]+)s.*/\2 \1 \3/p')
+        else
+            timing=$(grep " request queue=" "$work/server-$run.log" | tail -1 \
+                | sed -nE 's/.* queue=([0-9.]+)s prompt=([0-9]+) .* prefill=([0-9.]+)s generated=([0-9]+) .* prepare=([0-9.]+)s.*/\2 \4 \1 \3 \5/p' \
+                | awk '{ print $1, $2, $3 + $4 + $5 }')
+        fi
         if [ -n "$timing" ]; then
             printf '%s\n' "$timing" | awk '{ printf "{\"prompt_tokens\":%s,\"completion_tokens\":%s,\"prefill_seconds\":%.3f,\"prefill_tps\":%.1f,\"decode_tps\":0,\"source\":\"server log\"}\n", $1, $2, $3, ($3 > 0 ? $1 / $3 : 0) }'
             return 0
@@ -292,8 +306,8 @@ while [ "$run" -le "$runs" ]; do
     # Warm up weights and kernels.
     comparisons/stream-time.sh "$work/warm.json" "$target" >/dev/null
 
-    # 1. Decode prompts (story, paragraph, edit).
-    for name in story paragraph edit; do
+    # 1. Decode prompts (story, paragraph, edit, copy).
+    for name in story paragraph edit copy; do
         timing=$(comparisons/stream-time.sh "$work/$name.json" "$target")
         emit_record "decode" "$name" "$run" "$timing"
         echo "  decode/$name: $timing"
