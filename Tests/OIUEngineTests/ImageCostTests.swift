@@ -200,17 +200,56 @@ struct ImageCostTests {
 
     /// An image that is scaled when the model reads it has the size and the pixels of one that is scaled on arrival.
     @Test func imageScaledWhenReadHasTheSamePixels() throws {
-        let original = try InlineImage.fromBytes(
-            try Self.makeGradientPNG(width: 1_280, height: 960), mediaType: "image/png")
+        let upright = try Self.makeGradientPNG(width: 1_280, height: 960)
+        let turned = try Self.rotated(upright)
         let rule = QwenVLImageSizeRule(
             patchSize: 16, mergeSize: 2, minPixels: 4 * 32 * 32, maxPixels: 64 * 32 * 32)
-        let scaled = try original.prepareScaled(using: rule)
-        let deferred = original.scaledWhenRead(toWidth: scaled.width, height: scaled.height, using: rule)
-        #expect(deferred.hasRawBytes)
-        #expect(deferred == scaled)
-        let expected = try #require(try scaled.ciImage().cgImage?.dataProvider?.data as Data?)
-        let found = try #require(try deferred.ciImage().cgImage?.dataProvider?.data as Data?)
-        #expect(found == expected)
+        for (data, isTurned) in [(upright, false), (turned, true)] {
+            let sizes = ScaledImageSizes()
+            let scaled = try sizes.prepare(InlineImage.fromBytes(data, mediaType: "image/png"), using: rule)
+            #expect(!scaled.hasRawBytes)
+            #expect((scaled.height > scaled.width) == isTurned)
+            // Clients can name another type for the same bytes.
+            let known = try sizes.prepare(InlineImage.fromBytes(data, mediaType: "image/jpeg"), using: rule)
+            #expect(known.hasRawBytes)
+            #expect(known.width == scaled.width && known.height == scaled.height)
+            let expected = try #require(try scaled.ciImage().cgImage?.dataProvider?.data as Data?)
+            let found = try #require(try known.ciImage().cgImage?.dataProvider?.data as Data?)
+            #expect(found == expected)
+        }
+    }
+
+    /// An image that could not be prepared is refused every time.
+    @Test func refusesAFailedImageEveryTime() throws {
+        /// A rule that refuses every image.
+        struct RefusingRule: ImageSizeRule {
+            let ruleName = "refusing"
+            let scaleFilter = ImageScaleFilter.bicubic
+            let capabilityDescriptor: ImageSizeDescriptor? = nil
+
+            /// Throws for every size.
+            func targetSize(width: Int, height: Int) throws -> (width: Int, height: Int) {
+                throw APIError.invalidRequest("refused")
+            }
+        }
+        let sizes = ScaledImageSizes()
+        let image = try InlineImage.fromBytes(
+            try Self.makeGradientPNG(width: 64, height: 64), mediaType: "image/png")
+        for _ in 0..<2 {
+            #expect(throws: APIError.self) { _ = try sizes.prepare(image, using: RefusingRule()) }
+        }
+    }
+
+    /// The same PNG, with a note in the file that viewers must turn it by 90 degrees.
+    private static func rotated(_ png: Data) throws -> Data {
+        let source = try #require(CGImageSourceCreateWithData(png as CFData, nil))
+        let image = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+        let output = NSMutableData()
+        let destination = try #require(
+            CGImageDestinationCreateWithData(output, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: 6] as CFDictionary)
+        CGImageDestinationFinalize(destination)
+        return output as Data
     }
 
     /// In a ten-image conversation where the first nine images are already inside `lease.reused`,

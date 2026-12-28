@@ -37,6 +37,15 @@ struct PieceTokenCacheTests {
         #expect(encoded.last == "a")
     }
 
+    /// Checks that a text larger than a half is not kept, and does not push out the others.
+    @Test func doesNotKeepAnOversizedText() {
+        let cache = PieceTokenCache(tokensPerHalf: 2)
+        _ = cache.tokens(of: "small") { _ in [1] }
+        _ = cache.tokens(of: "large") { _ in [1, 2, 3] }
+        #expect(cache.tokens(of: "large") { _ in [4] } == [4])
+        #expect(cache.tokens(of: "small") { _ in [5] } == [1])
+    }
+
     /// Checks that a failure is not stored.
     @Test func doesNotStoreAFailure() throws {
         /// The error of the failing encoder.

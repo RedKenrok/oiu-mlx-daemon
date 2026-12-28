@@ -324,6 +324,8 @@ public actor ModelHost {
     public func unload(until deadline: ContinuousClock.Instant? = nil) async -> String? {
         let hadChat = identifier
         let hadEmbedding = embeddingIdentifier
+        // A renderer keeps the text of recent conversations, so it goes away as well.
+        prepared = nil
         guard hadChat != nil || hadEmbedding != nil else { return nil }
         if let engine = current {
             engine.stopKeepingWarm()

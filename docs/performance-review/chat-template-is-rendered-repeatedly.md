@@ -17,7 +17,7 @@ One request renders the chat template several times: the full prompt, the prompt
 
 ## Expected impact
 
-All of the preparation takes 0.18 to 0.19 s for 207,555 tokens on the Mac mini (M6, 32 GB) ([measured](../technical/performance.md#turn-cache)). The renders are only a part of this, and that part is not known. The MacBook Air (M1, 8 GB) needs a new measurement.
+On the next turn of a conversation of 185,600 tokens, all of the preparation takes 0.03 s on the Mac mini (M6, 32 GB) ([measured](../technical/performance.md#turn-cache)). The renders are only a part of this. The MacBook Air (M1, 8 GB) needs a new measurement.
 
 ## Possible solution
 

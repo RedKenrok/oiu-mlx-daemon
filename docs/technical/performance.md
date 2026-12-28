@@ -638,7 +638,7 @@ A uio conversation of 12 steps, up to 4,725 tokens, takes 96 s of prefill with t
 - **A snapshot costs memory, not time.** One is about 48 MiB for Qwen3.5-4B.
 - **A cancelled prompt keeps its work** up to its last snapshot.
 - **Request preparation is quick.** With the Qwen4 tokenizer and template on the Mac mini (M6, 32 GB), a conversation of 185,600 tokens in about 200 messages takes 0.15 s when all its text is new. One message of 135,922 tokens with 12,000 lines takes 0.08 to 0.09 s. Both are whole `count_tokens` requests, without a loaded model.
-- **The next turn only prepares what is new.** The same conversation then takes 0.03 s, also with Qwen3.5-4B, which needs 0.24 s when all text is new. Decoding and scaling a screenshot of 2560 by 1440 pixels takes about 0.035 s, and happens once. A request with ten images takes 0.03 s to prepare when they are known.
+- **The next turn only prepares what is new.** The same conversation then takes 0.03 s, also with Qwen3.5-4B, which needs 0.24 s when all text is new. Decoding and scaling a screenshot of 2560 by 1440 pixels takes about 0.035 s. It happens when the image is new, and again only when the model must read it once more. A request with ten images takes 0.03 s to prepare when they are known.
 
 ## SSD cache
 

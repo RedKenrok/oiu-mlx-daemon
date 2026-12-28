@@ -2,7 +2,7 @@ import os
 
 /// Keeps the tokens of message texts, because an agent sends the same conversation again on every turn.
 ///
-/// The texts stay in memory only, and go away together with the renderer when the model is unloaded.
+/// The texts stay in memory only, and go away together with the renderer, at an unload or when another model takes its place.
 /// The cache has two halves. A full half replaces the older one, so texts that no recent request used disappear.
 final class PieceTokenCache: Sendable {
     /// A text that only equals a text with the same bytes.
@@ -70,9 +70,9 @@ final class PieceTokenCache: Sendable {
         state.withLock { Self.insert(tokens, for: text, in: &$0, tokensPerHalf: tokensPerHalf) }
     }
 
-    /// Adds an entry, after making the newer half the older one when it is full.
+    /// Adds an entry, after making the newer half the older one when it is full. A text that is larger than a half is not kept.
     private static func insert(_ tokens: [Int32], for text: ExactText, in state: inout State, tokensPerHalf: Int) {
-        guard state.recent[text] == nil else { return }
+        guard tokens.count <= tokensPerHalf, state.recent[text] == nil else { return }
         if state.recentTokens + tokens.count > tokensPerHalf, !state.recent.isEmpty {
             state.older = state.recent
             state.recent = [:]

@@ -218,6 +218,8 @@ struct PromptSafetyTests {
         #expect(encoded.filter { $0 == 995 }.count == 4)
         // Three messages = 3 `<|im_end|>` tokens, not 6.
         #expect(encoded.filter { $0 == 996 }.count == 3)
+        // The second time, the data pieces come from the cache and must still be plain text.
+        #expect(try encoder.encode(segments, in: text).tokens == encoded)
     }
 
     /// The body of a Qwen XML tool call is one data piece, also when an argument holds the closing tag, and the example in the instructions stays control text.
