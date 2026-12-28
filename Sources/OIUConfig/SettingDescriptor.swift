@@ -324,10 +324,11 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .restartDaemon,
             purpose: "Draft tokens with the checkpoint's MTP head when one is present."),
         SettingDescriptor(
-            key: "mtp_drafts", flag: "mtp-drafts", valueType: .int(min: 1, max: 7), defaultDisplay: "1",
+            key: "mtp_drafts", flag: "mtp-drafts", valueType: .int(min: 1, max: 15),
+            defaultDisplay: "1 (the whole block with a DFlash 2 draft model)",
             defaultValue: { Configuration().mtpDrafts }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .immediate,
-            purpose: "Maximum tokens the MTP head drafts per model step, from 1 to 7. "
+            purpose: "Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. "
                 + "Above 1, each step chooses how many. Use 3 for Qwen3.8-27B."),
         SettingDescriptor(
             key: "copy_drafts", flag: "copy-drafts", valueType: .bool, defaultDisplay: "true",

@@ -83,6 +83,8 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [qwen4/8-bit-key-value-cache](mlx-swift-lm/qwen4/8-bit-key-value-cache.md) | [Apache-2.0](LICENSE-APACHE) | Lets the Qwen4 prompt and decode attention kernels read 8-bit keys and values from a `QuantizedKVCache`, and marks the indexer keys as 16-bit. |
 | [common/map-unaligned-tables](mlx-swift-lm/common/map-unaligned-tables.md) | [MIT](LICENSE-MIT) | Keeps the Qwen4 lookup tables in the checkpoint file at any byte offset, instead of copying 7.5 GB of them to a temporary file on every load. |
 | [common/top-k-from-best-blocks](mlx-swift-lm/common/top-k-from-best-blocks.md) | [MIT](LICENSE-MIT) | Finds the `top_k` best tokens in a few blocks of the vocabulary, instead of sorting all tokens twice per row. |
+| [common/dflash2-drafts](mlx-swift-lm/common/dflash2-drafts.md) | [MIT](LICENSE-MIT) | Adds the DFlash 2 draft model of mlx-swift-lm#909, which drafts a whole block of tokens at once, with Meta's configuration format, sliding draft layers, and a state that the turn cache can keep. |
+| [muse-glimmer/dflash2-target](mlx-swift-lm/muse-glimmer/dflash2-target.md) | [MIT](LICENSE-MIT) | Returns the layer outputs of Muse Glimmer that its DFlash 2 draft model reads. |
 
 ## mlx
 

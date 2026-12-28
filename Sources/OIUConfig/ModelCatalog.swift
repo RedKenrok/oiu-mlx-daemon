@@ -181,11 +181,27 @@ public struct ModelCatalog: Sendable {
             model.contextWindow = limit
             model.sources["context_window"] = "checkpoint"
         }
+        if model.mtp, (model.sources["mtp_drafts"] ?? "default") == "default", let draftPath = model.draftModel,
+            let drafts = declaredDraftsPerBlock(URL(fileURLWithPath: Configuration.expand(draftPath)))
+        {
+            model.mtpDrafts = min(drafts, 15)
+            model.sources["mtp_drafts"] = "draft_model"
+        }
         if model.temperature == nil {
             let fallback = declaredTemperature(modelDirectory: folder)
             model.sources["temperature"] = fallback == nil ? "default" : "generation_config.json"
         }
         return model
+    }
+
+    /// The tokens that a DFlash 2 draft model writes at once, from its `config.json`, or nil for any other draft model. The first token of the block is the last token of the answer.
+    static func declaredDraftsPerBlock(_ folder: URL) -> Int? {
+        guard let data = try? Data(contentsOf: folder.appendingPathComponent("config.json")),
+            let values = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let draft = values["dflash_config"] as? [String: Any],
+            let block = ((values["block_size"] ?? draft["block_size"]) as? NSNumber)?.intValue, block > 1
+        else { return nil }
+        return block - 1
     }
 
     /// Reads the default temperature declared in `generation_config.json`, or nil when absent.

@@ -55,6 +55,8 @@ The turn cache has its own check in the daemon's tests, `PromptCacheCorrectnessT
 TEST_RUNNER_OIU_TEST_MODEL=~/Code/_models/Qwen3.5-0.8B-OptiQ-4bit make test
 ```
 
+For a model with a separate draft model, such as Muse Glimmer, name that folder in `TEST_RUNNER_OIU_TEST_DRAFT_MODEL`. The MTP check then drafts with it.
+
 It renders two conversations that share a start. It measures the noise by reading the second prompt fresh with chunks of 512 and of 64 tokens, and then reads it after a cache `hit` and after a `branch`. A fixed answer follows each prompt (teacher forcing). Each cached path must stay within twice the noise, and must agree on the top token wherever the lead of that token is larger than the noise.
 
 The `reused` count in the log is never equal to `prompt`, even for the same request sent twice. A turn cache entry resumes at the end of the last message, before the generation prompt (the tokens that open the assistant turn), because the next request of a conversation diverges there. So those tokens are always read again. With a 15-token prompt on Qwen3.5-0.8B, 8 tokens were reused. A test must not expect `reused` to equal `prompt`.

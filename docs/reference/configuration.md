@@ -116,7 +116,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `cache_memory_mb` | `--cache-memory-mb` | 512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+) | live | Memory in MiB for older prompt caches besides the most recent conversation. |
 | `snapshot_interval` | `--snapshot-interval` | 16384 | live | Tokens between extra snapshots during long prefills; zero disables them. |
 | `mtp` | `--mtp` | true | restart | Draft tokens with the checkpoint's MTP head when one is present. |
-| `mtp_drafts` | `--mtp-drafts` | 1 | live | Maximum tokens the MTP head drafts per model step, from 1 to 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
+| `mtp_drafts` | `--mtp-drafts` | 1 (the whole block with a DFlash 2 draft model) | live | Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
 | `copy_drafts` | `--copy-drafts` | true | live | Draft tokens by copying repeated spans of the conversation when MTP is active. |
 | `kv_bits` | `--kv-bits` | 16 | restart | Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift). |
 | `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer; faster, with small measured drift). |

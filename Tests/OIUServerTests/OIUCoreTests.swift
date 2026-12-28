@@ -234,7 +234,7 @@ struct ConfigurationTests {
         #expect(defaults.copyDrafts)
         #expect(try Configuration.load(arguments: base + ["--mtp-drafts", "3"]).mtpDrafts == 3)
         #expect(try !Configuration.load(arguments: base + ["--copy-drafts", "false"]).copyDrafts)
-        #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--mtp-drafts", "8"]) }
+        #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--mtp-drafts", "16"]) }
         #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--copy-drafts", "yes"]) }
     }
 

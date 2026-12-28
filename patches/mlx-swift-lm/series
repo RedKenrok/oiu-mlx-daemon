@@ -44,3 +44,5 @@ speed common/eight-bit-list-caches.patch
 speed qwen4/8-bit-key-value-cache.patch
 speed common/map-unaligned-tables.patch
 speed common/top-k-from-best-blocks.patch
+speed common/dflash2-drafts.patch
+speed muse-glimmer/dflash2-target.patch

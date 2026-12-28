@@ -148,6 +148,29 @@ struct ModelDefaultsTests {
         }
     }
 
+    /// A draft model that writes a whole block drafts all of it, unless the user sets another number.
+    @Test func draftsTheWholeBlockOfADraftModel() throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.checkpoint(root, "Target")
+        try Self.checkpoint(root, "Plain")
+        let draft = root.appendingPathComponent("Draft")
+        try FileManager.default.createDirectory(at: draft, withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: ["dflash_config": ["block_size": 16]]).write(
+            to: draft.appendingPathComponent("config.json"))
+        /// The number of drafts and its source with these settings of the model.
+        func drafts(_ settings: [String: String]) throws -> (Int, String?) {
+            var base = Configuration()
+            base.profiles = ["Target": settings]
+            let model = try ModelCatalog.configure(base, folder: root.appendingPathComponent("Target"))
+            return (model.mtpDrafts, model.sources["mtp_drafts"])
+        }
+        #expect(try drafts(["draft_model": draft.path]) == (15, "draft_model"))
+        #expect(try drafts(["draft_model": draft.path, "mtp_drafts": "3"]) == (3, "profile"))
+        #expect(try drafts(["draft_model": root.appendingPathComponent("Plain").path]).0 == 1)
+        #expect(try drafts([:]).0 == 1)
+    }
+
     /// A temporary directory that each test removes again.
     static func directory() throws -> URL {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

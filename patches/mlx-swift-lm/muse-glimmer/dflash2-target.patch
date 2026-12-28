@@ -1,0 +1,327 @@
+diff --git a/Libraries/MLXVLM/Models/MuseGlimmer.swift b/Libraries/MLXVLM/Models/MuseGlimmer.swift
+index 13a6d1c..7ba8401 100644
+--- a/Libraries/MLXVLM/Models/MuseGlimmer.swift
++++ b/Libraries/MLXVLM/Models/MuseGlimmer.swift
+@@ -555,7 +555,8 @@ private class MuseGlimmerTextModel: Module {
+     func callAsFunction(
+         _ inputs: MLXArray?,
+         cache: [KVCache?]? = nil,
+-        inputEmbedding: MLXArray? = nil
++        inputEmbedding: MLXArray? = nil,
++        capture: ((Int, MLXArray) -> Void)? = nil
+     ) -> MLXArray {
+         var h: MLXArray
+         if let inputEmbedding {
+@@ -579,6 +580,7 @@ private class MuseGlimmerTextModel: Module {
+ 
+         for (i, layer) in layers.enumerated() {
+             h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i])
++            capture?(i, h)
+         }
+         return norm(h)
+     }
+@@ -614,10 +616,12 @@ private class MuseGlimmerLanguageModel: Module, KVCacheDimensionProvider {
+     func callAsFunction(
+         _ inputs: MLXArray? = nil,
+         cache: [KVCache]? = nil,
+-        inputEmbedding: MLXArray? = nil
++        inputEmbedding: MLXArray? = nil,
++        capture: ((Int, MLXArray) -> Void)? = nil
+     ) -> LMOutput {
+         let optionalCache = cache?.map { $0 as KVCache? }
+-        let out = model(inputs, cache: optionalCache, inputEmbedding: inputEmbedding)
++        let out = model(
++            inputs, cache: optionalCache, inputEmbedding: inputEmbedding, capture: capture)
+ 
+         var logits = lmHead(out) * config.outputMultiplier
+         let cap = config.finalLogitSoftcapping
+@@ -1234,16 +1238,34 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
+         // full mask from the per-layer caches, which a single `.causal` mode
+         // could not express.
+         let totalPositions = embeddings.dim(1)
++        var features = MuseGlimmerDraftFeatures(state)
+         let processed = try prefill.forEachChunk(total: totalPositions) { range in
+             _ = languageModel(
+-                nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...])
+-            asyncEval(cache)
++                nil, cache: convertedCache, inputEmbedding: embeddings[0..., range, 0...],
++                capture: features?.capture)
++            features?.finishChunk()
++            asyncEval(cache, features?.chunks ?? [])
+         }
+         if processed > 0 { eval(cache) }
+         let result = languageModel(
+-            nil, cache: convertedCache, inputEmbedding: embeddings[0..., processed..., 0...])
++            nil, cache: convertedCache, inputEmbedding: embeddings[0..., processed..., 0...],
++            capture: features?.capture)
++        features?.finishChunk()
+         prefill.progress?(totalPositions, totalPositions)
+-        return .logits(result)
++        return .logits(
++            LMOutput(logits: result.logits, state: features?.outputState(state) ?? result.state))
++    }
++
++    /// Also emits the layer outputs that a drafter asks for.
++    public func callAsFunction(
++        _ input: LMInput.Text, cache: [any KVCache]?, state: LMOutput.State?
++    ) -> LMOutput {
++        guard var features = MuseGlimmerDraftFeatures(state) else {
++            return languageModel(input.tokens, cache: cache)
++        }
++        let output = languageModel(input.tokens, cache: cache, capture: features.capture)
++        features.finishChunk()
++        return LMOutput(logits: output.logits, state: features.outputState(state))
+     }
+ 
+     public func callAsFunction(_ inputs: MLXArray, cache: [any KVCache]?) -> MLXArray {
+@@ -1274,6 +1296,65 @@ public class MuseGlimmer: Module, VLMModel, KVCacheDimensionProvider {
+     }
+ }
+ 
++/// Collects the layer outputs that a drafter reads, over the chunks of one call.
++private struct MuseGlimmerDraftFeatures {
++    /// The outputs of one chunk, in layer order.
++    private final class Chunk {
++        var outputs = [MLXArray]()
++    }
++
++    private let layers: Set<Int>
++    private let chunk = Chunk()
++    /// `[1, L, layers * D]` per chunk.
++    private(set) var chunks = [MLXArray]()
++
++    /// `nil` when no drafter asks for layer outputs.
++    init?(_ state: LMOutput.State?) {
++        guard state?[mtpEmitFlagKey] ?? false, let ids = state?[mtpTargetLayerIdsKey],
++            !ids.isEmpty
++        else { return nil }
++        layers = Set(ids)
++    }
++
++    var capture: (Int, MLXArray) -> Void {
++        { [layers, chunk] index, output in
++            if layers.contains(index) { chunk.outputs.append(output) }
++        }
++    }
++
++    mutating func finishChunk() {
++        chunks.append(concatenated(chunk.outputs, axis: -1))
++        chunk.outputs = []
++    }
++
++    /// `state` with the features of all chunks. The drafter reads no K/V of the target.
++    func outputState(_ state: LMOutput.State?) -> LMOutput.State {
++        var state = state ?? LMOutput.State()
++        state[mtpLastHiddenStatesKey] = chunks.count == 1 ? chunks[0] : concatenated(chunks, axis: 1)
++        state[mtpSharedKVStatesKey] = [:]
++        state[mtpSharedKVOffsetsKey] = [:]
++        state[mtpSharedKVSourceIndicesKey] = [:]
++        return state
++    }
++}
++
++extension MuseGlimmer: MTPChunkedPromptPrefillModel {}
++
++extension MuseGlimmer: DFlash2Target {
++    package var logicalLayerCount: Int { config.textConfiguration.hiddenLayers }
++    package var hiddenSize: Int { config.textConfiguration.hiddenSize }
++
++    /// The draft reads the embeddings before `embed_norm`.
++    package func embed(_ tokens: MLXArray) -> MLXArray {
++        languageModel.model.embedTokens(tokens)
++    }
++
++    /// The draft was trained without the target's output multiplier and soft cap.
++    package func draftLogits(_ hiddenStates: MLXArray) -> MLXArray {
++        languageModel.lmHead(hiddenStates)
++    }
++}
++
+ extension MuseGlimmer: LoRAModel {
+     public var loraLayers: [Module] {
+         languageModel.model.layers
+diff --git a/Tests/MLXLMTests/DFlash2MuseGlimmerTests.swift b/Tests/MLXLMTests/DFlash2MuseGlimmerTests.swift
+new file mode 100644
+index 0000000..3a8a9c4
+--- /dev/null
++++ b/Tests/MLXLMTests/DFlash2MuseGlimmerTests.swift
+@@ -0,0 +1,179 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// The DFlash 2 drafts of a tiny Muse Glimmer model, whose draft layers slide over 6 tokens.
++@Suite(.serialized)
++struct DFlash2MuseGlimmerTests {
++    private final class Handoff: @unchecked Sendable {
++        var continuation: MTPDrafterContinuation?
++    }
++
++    /// Shaped like the configuration of Muse-Glimmer-1.5-30B-assistant.
++    private static let draftJSON = """
++        {
++          "architectures": ["DFlash2DraftModel"],
++          "model_type": "qwen3",
++          "hidden_size": 32,
++          "intermediate_size": 64,
++          "num_hidden_layers": 2,
++          "num_attention_heads": 4,
++          "num_key_value_heads": 2,
++          "head_dim": 8,
++          "rms_norm_eps": 1e-05,
++          "rope_parameters": { "rope_theta": 500000.0, "rope_type": "default" },
++          "vocab_size": 64,
++          "hidden_act": "silu",
++          "num_target_layers": 5,
++          "dflash_config": {
++            "block_size": 5,
++            "mask_token_id": 63,
++            "target_layer_ids": [1, 3],
++            "conv_kernel_size": 2,
++            "conv_group_size": 8,
++            "selector_rank": 4,
++            "selector_top_k": 4
++          },
++          "sliding_window": 7,
++          "layer_types": ["sliding_attention", "sliding_attention"]
++        }
++        """
++
++    private static func models() throws -> (MuseGlimmer, DFlash2DraftModel) {
++        try withRandomState(MLXRandom.RandomState(seed: 4)) {
++            let target = try MuseGlimmerForwardTests.model()
++            let draft = try DFlash2DraftModel(
++                modelType: "qwen3", configuration: Data(draftJSON.utf8))
++            eval(target, draft)
++            return (target, draft)
++        }
++    }
++
++    private static func input(_ tokens: some Sequence<Int>) -> LMInput {
++        LMInput(tokens: MLXArray(tokens.map(Int32.init)))
++    }
++
++    @Test("reads the nested block size and rotary base, and the registry finds the drafter")
++    func configuration() async throws {
++        let (target, draft) = try Self.models()
++        #expect(draft.maximumBlockSize == 5)
++        #expect(draft.configuration.ropeTheta == 500_000)
++        #expect(draft.isCompatible(with: target))
++        let model = try await MTPDrafterTypeRegistry.shared.createModel(
++            configuration: Data(Self.draftJSON.utf8), modelType: "qwen3")
++        #expect(model is DFlash2DraftModel)
++    }
++
++    @Test("emits the same features for any prefill step size", arguments: [3, 4, 64])
++    func features(stepSize: Int) throws {
++        let (target, _) = try Self.models()
++        let tokens = (0 ..< 13).map { ($0 * 7 + 3) % 60 }
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        state[mtpTargetLayerIdsKey] = [1, 3]
++        let whole = target(
++            LMInput.Text(tokens: MLXArray(tokens.map(Int32.init)).reshaped([1, -1])),
++            cache: try target.newCache(parameters: nil), state: state)
++        let expected = try #require(whole.state?[mtpLastHiddenStatesKey])
++        #expect(expected.shape == [1, 13, 64])
++        guard
++            case .logits(let output) = try target.prepare(
++                Self.input(tokens), cache: try target.newCache(parameters: nil), state: state,
++                prefill: PrefillParameters(stepSize: stepSize))
++        else {
++            Issue.record("expected logits")
++            return
++        }
++        let features = try #require(output.state?[mtpLastHiddenStatesKey])
++        #expect(allClose(features, expected, rtol: 1e-2, atol: 1e-2).item(Bool.self))
++        // A saved cache keeps what is left, and the request for features must not be part of it.
++        #expect(persistentTargetState(from: output.state) == nil)
++    }
++
++    /// The K/V and the boundary row of a drafter state that followed every token in turn.
++    private static func generate(
++        _ tokens: some Sequence<Int>, target: MuseGlimmer, draft: DFlash2DraftModel,
++        cache: [KVCache], continuation: MTPDrafterContinuation?, maxTokens: Int = 12
++    ) throws -> (tokens: [Int], iterator: MTPSpeculativeTokenIterator, end: MTPDrafterContinuation?)
++    {
++        let handoff = Handoff()
++        var iterator = try MTPSpeculativeTokenIterator(
++            input: input(tokens), mainModel: target, drafter: draft, mainCache: cache,
++            mtpContinuation: continuation,
++            parameters: GenerateParameters(maxTokens: maxTokens, temperature: 0), blockSize: 5
++        ) { handoff.continuation = $0 }
++        let answer = Array(AnyIterator { iterator.next() })
++        iterator.finalizeGeneration()
++        return (answer, iterator, handoff.continuation)
++    }
++
++    @Test("writes the greedy tokens, and a warm cache continues like a cold one")
++    func continuation() throws {
++        let (target, draft) = try Self.models()
++        let parameters = GenerateParameters(maxTokens: 12, temperature: 0)
++        let prompt = (0 ..< 11).map { ($0 * 7 + 3) % 60 }
++        var plain = try TokenIterator(
++            input: Self.input(prompt), model: target, parameters: parameters)
++        let expected = Array(AnyIterator { plain.next() })
++
++        let cache = try target.newCache(parameters: nil)
++        let first = try Self.generate(
++            prompt, target: target, draft: draft, cache: cache, continuation: nil)
++        #expect(first.tokens == expected)
++        #expect(first.iterator.passthroughReason == nil)
++        #expect(first.iterator.proposedDraftTokens > 0)
++        let end = try #require(first.end)
++        let held = end.targetProcessedTokenCount
++        #expect(end.state.cache.allSatisfy { $0.offset == held - 1 })
++
++        let sequence = prompt + first.tokens + [5, 6, 7]
++        let warm = try Self.generate(
++            sequence[held...], target: target, draft: draft, cache: cache, continuation: end)
++        let cold = try Self.generate(
++            sequence, target: target, draft: draft, cache: try target.newCache(parameters: nil),
++            continuation: nil)
++        #expect(warm.tokens == cold.tokens)
++        #expect(warm.iterator.passthroughReason == nil)
++        #expect(warm.iterator.acceptedDraftTokens == cold.iterator.acceptedDraftTokens)
++        let left = try #require(warm.end)
++        let right = try #require(cold.end)
++        #expect(left.targetProcessedTokenCount == right.targetProcessedTokenCount)
++        for (x, y) in zip(left.state.cache, right.state.cache) {
++            #expect(x.offset == y.offset)
++            for (u, v) in zip(x.state, y.state) {
++                #expect(allClose(u, v, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++            }
++        }
++    }
++
++    @Test("a sliding draft layer reads only the rows inside its window")
++    func slidingWindow() throws {
++        let (target, draft) = try Self.models()
++        /// Drafts after 12 rows of features, of which the first `changed` rows differ.
++        func drafts(changed: Int) -> [Int] {
++            let rows = MLXRandom.normal([1, 12, 64], key: MLXRandom.key(8))
++            let other = MLXRandom.normal([1, 12, 64], key: MLXRandom.key(9)) * 5
++            let features = concatenated(
++                [other[0..., ..<changed], rows[0..., changed...]], axis: 1)
++            var state = draft.makeState(parameters: nil)
++            let token = MLXArray([Int32(9)])
++            draft.prepareDrafterState(
++                target: target, promptTokens: token, targetHidden: features, firstBonus: token,
++                positionDeltas: nil, state: &state, sampler: ArgMaxSampler())
++            return draft.draftBlock(
++                target: target, lastToken: token, lastHidden: features[0..., (-1)...],
++                sharedKV: [:], positionDeltas: nil, queryOffset: 12, blockSize: 5, state: &state,
++                sampler: ArgMaxSampler()
++            ).asArray(Int.self)
++        }
++        #expect(drafts(changed: 0) == drafts(changed: 6))
++        #expect(drafts(changed: 0) != drafts(changed: 12))
++    }
++}

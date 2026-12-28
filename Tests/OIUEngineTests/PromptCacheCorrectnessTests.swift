@@ -36,8 +36,12 @@ enum TestCheckpoint {
     /// Whether the checkpoint reads images.
     static var hasVision: Bool { configuration["vision_config"] is [String: Any] }
 
-    /// Whether the checkpoint declares or ships an MTP head.
+    /// The folder of a separate draft model that OIU_TEST_DRAFT_MODEL names, or nil.
+    static let draftModel = ProcessInfo.processInfo.environment["OIU_TEST_DRAFT_MODEL"]
+
+    /// Whether the checkpoint declares or ships an MTP head, or the test names a draft model.
     static var hasMTPHead: Bool {
+        if draftModel != nil { return true }
         let text = configuration["text_config"] as? [String: Any]
         let layers = (text?["mtp_num_hidden_layers"] ?? configuration["mtp_num_hidden_layers"]) as? NSNumber
         return (layers?.intValue ?? 0) > 0 || directory.map(ModelCatalog.hasMTPHead) ?? false
@@ -280,11 +284,13 @@ struct PromptCacheCorrectnessTests {
         defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
         configuration.ssdCacheGB = 0
         configuration.mtp = true
-        configuration.mtpDrafts = 2
+        configuration.draftModel = TestCheckpoint.draftModel
+        // A draft model that writes a whole block also shows that a wide step can be taken back.
+        configuration.mtpDrafts = TestCheckpoint.draftModel == nil ? 2 : 15
         configuration.keepWarmSeconds = 0
 
         let engine = try await Engine.load(configuration)
-        try #require(engine.hasDrafter, "the checkpoint has an MTP head, but the drafter did not load")
+        try #require(engine.hasDrafter, "the checkpoint has an MTP head or a draft model, but the drafter did not load")
 
         // Run turn 1 with MTP enabled, then turn 2 reusing turn 1's cache, and verify logits match fresh.
         let req1 = try Self.request(Self.question)
