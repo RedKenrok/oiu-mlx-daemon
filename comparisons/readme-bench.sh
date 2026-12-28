@@ -238,6 +238,8 @@ emit_record() {
 
 # Times one request. Both programs can hold back an unfinished tool call, so an answer cut off inside one carries no text to time. The log of the server then has the time to the first token. For oiu that is the sum of the wait, the preparation and the prompt.
 time_request() {
+    if [ "$program" = "omlx" ]; then log_line="Chat completion: model="; else log_line=" request queue="; fi
+    lines_before=$(grep -c "$log_line" "$work/server-$run.log" || true)
     timing=$(comparisons/stream-time.sh "$1" "$target" 2>"$work/timing-error") || timing=
     # A speed of 0 means that all text came in one block at the end, which does not show when the first token was ready.
     case $timing in
@@ -245,13 +247,19 @@ time_request() {
     *) echo "$timing"; return 0 ;;
     esac
     if [ -n "$timing" ] || grep -q "no text or no token counts" "$work/timing-error"; then
-        # The log line can arrive just after the answer.
+        # The log line can arrive just after the answer. Without a new line, the time would be that of the request before.
         sleep 1
+        tries=0
+        while [ "$(grep -c "$log_line" "$work/server-$run.log" || true)" -le "$lines_before" ]; do
+            tries=$((tries + 1))
+            [ "$tries" -le 50 ] || { echo "the server logged no time for this request" >&2; return 1; }
+            sleep 0.2
+        done
         if [ "$program" = "omlx" ]; then
-            timing=$(grep "Chat completion: model=" "$work/server-$run.log" | tail -1 \
+            timing=$(grep "$log_line" "$work/server-$run.log" | tail -1 \
                 | sed -nE 's/.* ([0-9]+) tokens in .*prompt: ([0-9]+),.*stream_model_ttft=([0-9.]+)s.*/\2 \1 \3/p')
         else
-            timing=$(grep " request queue=" "$work/server-$run.log" | tail -1 \
+            timing=$(grep "$log_line" "$work/server-$run.log" | tail -1 \
                 | sed -nE 's/.* queue=([0-9.]+)s prompt=([0-9]+) .* prefill=([0-9.]+)s generated=([0-9]+) .* prepare=([0-9.]+)s.*/\2 \4 \1 \3 \5/p' \
                 | awk '{ print $1, $2, $3 + $4 + $5 }')
         fi
