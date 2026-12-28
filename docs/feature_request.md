@@ -9,12 +9,12 @@ These ideas are not prioritised. Each one keeps its open questions until it is p
 
 The daemon runs one request at a time. Batching runs several requests in one forward pass, which helps when uio runs several subagents at once.
 
-Deferred until upstream `mlx-swift-lm` adds native batching support. Checking `vendor/mlx-swift-lm` showed that batching is not a small change:
+Deferred until upstream `mlx-swift-lm` adds native batching support, because batching is not a small change:
 
 - `mlx-swift-lm` has no `BatchGenerator`, `BatchKVCache` or `BatchRotatingKVCache` (only `ArraysCache` implements `filter(batchIndices:)` and `extend(other:)`, and `RoPEApplication.swift` defines a `BatchPositionedKVCache` protocol). Building continuous batching today would require a multi-thousand-line patch to `mlx-swift-lm` plus major scheduler and turn-cache changes in `oiu`.
 - Qwen4's fused decode, sparse attention and PLE kernels (`Qwen4Exp.swift` and `Qwen4ExpKernels.swift`) assume batch size 1 (`B == 1`), and MTP wide-verify checkpoints (`MambaCache`, `common/mamba-speculative-checkpoints`, `qwen35/mtp-wide-verify`, `qwen4/mtp-wide-verify`) also run on batch size 1 only. Batching on Qwen4 would bypass those fast paths and disable MTP drafting unless they were rewritten too.
 
-One request at a time was fast enough for a uio task with two parallel subagents on Qwen4: a subagent waited at most 18 s ([performance](technical/performance.md#uio-with-qwen4-on-the-mac-mini-m6-32-gb)). Revisit this once `mlx-swift-lm` gains native batched KV caches and generation.
+One request at a time is fast enough for a uio task with two parallel subagents on Qwen4: a subagent waits at most 18 s ([performance](technical/performance.md#uio-with-qwen4-on-the-mac-mini-m6-32-gb)). Revisit this once `mlx-swift-lm` gains native batched KV caches and generation.
 
 ### INT8 prefill by default
 
@@ -30,7 +30,7 @@ oiu does not offer its patches to mlx-swift-lm or MLX for now. mlx-swift-lm's po
 
 ### A LaunchDaemon install
 
-`oiu install` writes a LaunchAgent, which runs only while the user is logged in. A LaunchDaemon in launchd's system domain also runs after a logout. A test on the Mac mini (M6, 32 GB) showed that such a daemon, running as the user, gets the GPU with nobody logged in ([performance](technical/performance.md#without-a-login-session)). The user guide recommends staying logged in with a locked screen for now. Three questions are open:
+`oiu install` writes a LaunchAgent, which runs only while the user is logged in. A LaunchDaemon in launchd's system domain also runs after a logout. Such a daemon, running as the user, gets the GPU with nobody logged in ([performance](technical/performance.md#without-a-login-session)). The user guide recommends staying logged in with a locked screen for now. Three questions are open:
 
 - **Is it worth it?** With FileVault on, neither kind of job starts after a restart until someone logs in. So a LaunchDaemon only helps after a logout, and it needs `sudo` to install and remove.
 - **Sleep.** The Mac sleeps at the login window, because sleep settings of the user's own programs stop at logout. Should `install` check `pmset` and warn, or leave sleep to the user?
