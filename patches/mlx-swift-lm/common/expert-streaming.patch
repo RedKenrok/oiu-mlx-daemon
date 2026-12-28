@@ -72,10 +72,10 @@ index 9c73c4e..171bcd8 100644
  
 diff --git a/Libraries/MLXLMCommon/ExpertStreaming.swift b/Libraries/MLXLMCommon/ExpertStreaming.swift
 new file mode 100644
-index 0000000..6cfe144
+index 0000000..092dbe0
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/ExpertStreaming.swift
-@@ -0,0 +1,386 @@
+@@ -0,0 +1,409 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -127,8 +127,15 @@ index 0000000..6cfe144
 +    /// must stop. Without a handler, the process ends.
 +    public var onReadFailure: (@Sendable (String) -> Void)?
 +
-+    /// Outputs that may still have to read the slots. Slots change only after these are done.
-+    private var pending = [MLXArray]()
++    /// An output that may still have to read `slots` of `layer`.
++    private struct Pending {
++        let output: MLXArray
++        let layer: ObjectIdentifier
++        let slots: Set<Int>
++    }
++
++    /// Slots change only after the outputs that read them are done.
++    private var pending = [Pending]()
 +
 +    fileprivate init(expertsPerLayer: Int, slotsPerLayer: Int, slotBytes: Int) {
 +        self.expertsPerLayer = expertsPerLayer
@@ -138,8 +145,19 @@ index 0000000..6cfe144
 +
 +    fileprivate func finishPending() {
 +        guard !pending.isEmpty else { return }
-+        eval(pending)
++        eval(pending.map(\.output))
 +        pending = []
++    }
++
++    /// Finish the outputs that read one of `slots` of `layer`. The GPU goes on with the others.
++    fileprivate func finishPending(_ slots: Set<Int>, of layer: ExpertSlots) {
++        let reads: (Pending) -> Bool = {
++            $0.layer == ObjectIdentifier(layer) && !$0.slots.isDisjoint(with: slots)
++        }
++        let readers = pending.filter(reads)
++        guard !readers.isEmpty else { return }
++        eval(readers.map(\.output))
++        pending.removeAll(where: reads)
 +    }
 +
 +    /// Forget the remembered outputs after an MLX error, without running what is left of them.
@@ -149,8 +167,8 @@ index 0000000..6cfe144
 +        pending = []
 +    }
 +
-+    fileprivate func addPending(_ output: MLXArray) {
-+        pending.append(output)
++    fileprivate func addPending(_ output: MLXArray, slots: Set<Int>, of layer: ExpertSlots) {
++        pending.append(Pending(output: output, layer: ObjectIdentifier(layer), slots: slots))
 +    }
 +
 +    fileprivate func fail(_ message: String) {
@@ -229,11 +247,12 @@ index 0000000..6cfe144
 +            }
 +        }
 +        guard !missing.isEmpty else { return }
-+        streaming.finishPending()
 +        let free = lastUse.indices.filter { lastUse[$0] < step }.sorted {
 +            lastUse[$0] < lastUse[$1]
 +        }
-+        read(Array(zip(missing.sorted(), free)))
++        let replacements = Array(zip(missing.sorted(), free))
++        streaming.finishPending(Set(replacements.map(\.1)), of: self)
++        read(replacements)
 +    }
 +
 +    /// The slot of each pick, all of which ``hold(_:)`` brought in.
@@ -241,10 +260,11 @@ index 0000000..6cfe144
 +        picks.map { UInt32(slotOfExpert[$0] ?? 0) }
 +    }
 +
-+    /// Tell that `output` reads the slots. With `submitting`, the GPU starts on it now.
++    /// Tell that `output` reads the slots of the last ``hold(_:)``. With `submitting`, the GPU starts on it now.
 +    func use(for output: MLXArray, submitting: Bool) -> MLXArray {
 +        if submitting { asyncEval(output) }
-+        streaming.addPending(output)
++        streaming.addPending(
++            output, slots: Set(lastUse.indices.filter { lastUse[$0] == step }), of: self)
 +        return output
 +    }
 +
@@ -265,13 +285,16 @@ index 0000000..6cfe144
 +        return runs + [start ..< picks.count / width]
 +    }
 +
-+    /// The different experts of `picks` in groups of at most `count`, first the ones in memory.
++    /// The different experts of `picks` in groups, first the ones in memory. A group takes half of
++    /// the slots, so the next one can be read into the other half while the GPU works.
 +    func expertGroups(_ picks: [Int]) -> [[Int]] {
 +        let used = Set(picks).sorted()
 +        let ordered =
 +            used.filter { slotOfExpert[$0] != nil } + used.filter { slotOfExpert[$0] == nil }
-+        return stride(from: 0, to: ordered.count, by: count).map {
-+            Array(ordered[$0 ..< Swift.min($0 + count, ordered.count)])
++        let isInMemory = ordered.allSatisfy { slotOfExpert[$0] != nil }
++        let size = isInMemory ? count : Swift.max(count / 2, 1)
++        return stride(from: 0, to: ordered.count, by: size).map {
++            Array(ordered[$0 ..< Swift.min($0 + size, ordered.count)])
 +        }
 +    }
 +

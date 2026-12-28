@@ -78,6 +78,8 @@ public struct Configuration: Sendable {
     }
     /// The prompt step for large dense models, which read prompts slower in longer steps. `ModelCatalog` applies it to models that `isLargeDenseModel` recognises.
     static let largeDensePrefillStepSize = 512
+    /// The longest prompt step that the daemon chooses itself with `expert_memory_gb`. Longer steps gain little more and need much more memory.
+    public static let largestStreamingPrefillStepSize = 8192
     /// Tokens between extra snapshots while a long prompt is read. Each snapshot
     /// costs a copy of the layers that cannot be cut back (about 48 MiB for
     /// Qwen3.5-4B). 0 turns the extra snapshots off.
@@ -621,7 +623,7 @@ public struct Configuration: Sendable {
         if old.temperature != new.temperature { record("temperature") }
         if old.queueSize != new.queueSize { record("queue_size") }
         if old.socket != new.socket { record("socket") }
-        // A set value also replaces the shorter default of large dense models, so setting the general default changes those models.
+        // A set value also replaces the shorter default of large dense models, and stops the daemon from choosing longer steps with streamed experts. So setting the general default changes something.
         let wasDefault = (old.sources["prefill_step_size"] ?? "default") == "default"
         let isDefault = (new.sources["prefill_step_size"] ?? "default") == "default"
         if old.prefillStepSize != new.prefillStepSize || wasDefault != isDefault { record("prefill_step_size") }

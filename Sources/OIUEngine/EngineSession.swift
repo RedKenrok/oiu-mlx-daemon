@@ -87,7 +87,6 @@ extension EngineActor {
         let started: ContinuousClock.Instant = .now
         let drafter = self.drafter
         let snapshotInterval = self.snapshotInterval
-        let prefillStepSize = self.prefillStepSize
         let mtpDrafts = self.mtpDrafts
         let copyDrafts = self.copyDrafts
         let kvBits = self.kvBits
@@ -125,6 +124,17 @@ extension EngineActor {
             prompt: prompt, key: request.promptCacheKey, answerTokens: answerReservation.reservedTokens,
             cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval,
             activeMemory: Memory.activeMemory)
+        let prefillStepSize =
+            family.promptStepMemory.map { memory in
+                governor.promptStep(
+                    base: self.prefillStepSize, largest: largestPrefillStepSize, memory: memory,
+                    activeMemory: Memory.activeMemory)
+            } ?? self.prefillStepSize
+        let parameters = {
+            var changed = parameters
+            changed.prefill = PrefillParameters(stepSize: prefillStepSize)
+            return changed
+        }()
 
         let turnBox = NonSendableClosureBox { (context: ModelContext) async throws -> GenerationSummary in
             #if !OIU_REQUIRED_PATCHES_ONLY

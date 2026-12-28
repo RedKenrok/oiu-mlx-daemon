@@ -62,6 +62,8 @@ actor EngineActor {
     let cache: PromptCache
     let memoryGovernor: EngineMemoryGovernor
     let prefillStepSize: Int
+    /// The longest prompt step that a request may take when there is memory for it.
+    let largestPrefillStepSize: Int
     let snapshotInterval: Int
     let mtpDrafts: Int
     let copyDrafts: Bool
@@ -84,6 +86,7 @@ actor EngineActor {
         cache: sending PromptCache,
         memoryGovernor: sending EngineMemoryGovernor,
         prefillStepSize: Int,
+        largestPrefillStepSize: Int? = nil,
         snapshotInterval: Int,
         mtpDrafts: Int = 1,
         copyDrafts: Bool = true,
@@ -96,6 +99,7 @@ actor EngineActor {
         self.cache = cache
         self.memoryGovernor = memoryGovernor
         self.prefillStepSize = prefillStepSize
+        self.largestPrefillStepSize = largestPrefillStepSize ?? prefillStepSize
         self.snapshotInterval = snapshotInterval
         self.mtpDrafts = mtpDrafts
         self.copyDrafts = copyDrafts
@@ -117,6 +121,7 @@ actor EngineActor {
         hasDrafter: Bool,
         effectiveKVBits: Int? = nil,
         int8Prefill: Set<Int8PrefillPath> = [],
+        streamsExperts: Bool = false,
         family: any ModelFamily = GenericFamily(),
         settings: MLXProcessSettings
     ) async throws -> EngineActor {
@@ -141,13 +146,17 @@ actor EngineActor {
             backedTableBytes: backedTableBytes,
             cacheBudgetBytes: cacheBudget,
             residentTokenLimit: residentTokenLimit,
-            memoryGuard: configuration.memoryGuard)
+            memoryGuard: configuration.memoryGuard,
+            streamsExperts: streamsExperts)
+        // A step that the user chose always wins.
+        let choosesStep = streamsExperts && (configuration.sources["prefill_step_size"] ?? "default") == "default"
         return EngineActor(
             container: container,
             drafter: extractedDrafter,
             cache: cache,
             memoryGovernor: governor,
             prefillStepSize: configuration.prefillStepSize,
+            largestPrefillStepSize: choosesStep ? Configuration.largestStreamingPrefillStepSize : nil,
             snapshotInterval: configuration.snapshotInterval,
             mtpDrafts: configuration.mtpDrafts,
             copyDrafts: configuration.copyDrafts,

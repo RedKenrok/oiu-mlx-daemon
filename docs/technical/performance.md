@@ -12,7 +12,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | Muse Glimmer INT8 prefill (opt-in) | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | Prompts 17 to 24% faster | [INT8 prefill](#int8-prefill-on-muse-glimmer) |
 | Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Long prompts 10 to 13% faster | [INT8 prefill](#int8-prefill-on-qwen4) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
-| Qwen4 with 25% of its experts in memory (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 9.5 instead of 22 GB, 24 to 63 tok/s | [Expert streaming](#expert-streaming-on-qwen4) |
+| Qwen4 with 25% of its experts in memory (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 9.5 instead of 22 GB, 25 to 65 tok/s | [Expert streaming](#expert-streaming-on-qwen4) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
 | Muse Glimmer decode | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.7 to 9.1 tok/s, level with oMLX. A long prompt took 16 to 24% less time than in oMLX on the same day, and oMLX varies by about as much between days | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
@@ -234,32 +234,44 @@ A client such as uio sends the whole context window as `max_tokens`. Two convers
 
 ### Expert streaming on Qwen4
 
-`expert_memory_gb` keeps a part of the experts in memory and reads the others from the SSD. Measured with `Qwen4-35B-A3B-oQ4e-mtp` on the Mac mini (M6, 32 GB) with `comparisons/readme-bench.sh`, without INT8 prefill (28 December 2026). Each number is the mean of two runs, each on a fresh server. All experts are 18.1 GB.
+`expert_memory_gb` keeps a part of the experts in memory and reads the others from the SSD. Measured with `Qwen4-35B-A3B-oQ4e-mtp` on the Mac mini (M6, 32 GB) with the requests of `comparisons/readme-bench.sh`, without INT8 prefill (28 December 2026). Each number is the mean of two runs, each on a fresh server. All experts are 18.1 GB. The peak is the largest footprint of a run.
 
 macOS keeps recently read parts of the checkpoint in free memory (the file cache), so many reads do not reach the SSD. In the rows without file cache, a trial build bypassed it. They show the speed when other programs use the rest of the memory.
 
-| MTP head | Experts in memory | File cache | Story / paragraph / edit (tok/s) | First token, second turn of the agent session | First token, 21,060 tokens | Footprint |
+| MTP head | Experts in memory | File cache | Story / paragraph / edit (tok/s) | First token, second turn of the agent session | First token, 21,060 tokens | Footprint, peak |
 |---|---|---|---|---|---|---|
-| off | all, no streaming | | 43.7 / 43.0 / 43.5 | 0.9 s | 13.5 s | 21 GB |
-| off | 50% (9.07 GB) | yes | 30.3 / 28.9 / 28.1 | 2.4 s | 29.6 s | 13 GB |
-| off | 50% (9.07 GB) | no | 28.5 / 27.1 / 23.2 | 2.7 s | 30.9 s | 13 GB |
-| off | 35% (6.38 GB) | yes | 29.9 / 27.9 / 27.3 | 2.6 s | 32.8 s | 10 GB |
-| off | 35% (6.38 GB) | no | 25.2 / 23.3 / 18.4 | 3.3 s | 36.8 s | 10 GB |
-| off | 25% (4.54 GB) | yes | 28.6 / 26.9 / 26.2 | 2.6 s | 33.6 s | 8.7 GB |
-| off | 25% (4.54 GB) | no | 20.5 / 19.1 / 15.1 | 3.6 s | 40.4 s | 8.7 GB |
-| on | all, no streaming | | 56.3 / 59.8 / 108.4 | 0.8 s | 13.3 s | 22 GB |
-| on | 50% (9.07 GB) | yes | 38.8 / 41.7 / 66.7 | 2.5 s | 30.1 s | 13 GB |
-| on | 50% (9.07 GB) | no | 36.5 / 36.8 / 49.2 | 2.7 s | 30.4 s | 13 GB |
-| on | 35% (6.38 GB) | yes | 39.0 / 39.4 / 64.7 | 2.7 s | 34.7 s | 11 GB |
-| on | 35% (6.38 GB) | no | 31.6 / 30.3 / 36.0 | 3.2 s | 35.9 s | 11 GB |
-| on | 25% (4.54 GB) | yes | 37.4 / 38.2 / 63.4 | 2.8 s | 36.9 s | 9.5 GB |
-| on | 25% (4.54 GB) | no | 24.9 / 23.9 / 26.9 | 3.6 s | 40.8 s | 9.3 GB |
+| off | all, no streaming |  | 43.8 / 42.6 / 43.3 | 0.8 s | 12.9 s | 21 GB, 23 GB |
+| off | 50% (9.07 GB) | yes | 30.4 / 28.5 / 28.3 | 2.1 s | 17.3 s | 13 GB, 18 GB |
+| off | 50% (9.07 GB) | no | 28.3 / 26.4 / 23.2 | 2.6 s | 18.5 s | 13 GB, 19 GB |
+| off | 35% (6.38 GB) | yes | 30.4 / 28.8 / 27.5 | 2.3 s | 18.1 s | 10 GB, 16 GB |
+| off | 35% (6.38 GB) | no | 24.9 / 23.8 / 18.2 | 3.1 s | 19.9 s | 10 GB, 16 GB |
+| off | 25% (4.54 GB) | yes | 28.6 / 28.1 / 26.5 | 2.4 s | 18.9 s | 8.7 GB, 14 GB |
+| off | 25% (4.54 GB) | no | 20.5 / 20.3 / 15.1 | 3.5 s | 20.9 s | 8.7 GB, 14 GB |
+| on | all, no streaming |  | 56.9 / 59.5 / 108.5 | 0.8 s | 13.5 s | 22 GB, 24 GB |
+| on | 50% (9.07 GB) | yes | 39.2 / 39.7 / 69.3 | 2.3 s | 18.1 s | 13 GB, 19 GB |
+| on | 50% (9.07 GB) | no | 36.5 / 35.0 / 49.7 | 2.6 s | 18.4 s | 13 GB, 19 GB |
+| on | 35% (6.38 GB) | yes | 39.1 / 38.8 / 67.0 | 2.5 s | 18.9 s | 11 GB, 17 GB |
+| on | 35% (6.38 GB) | no | 31.6 / 31.2 / 36.2 | 3.1 s | 20.5 s | 11 GB, 17 GB |
+| on | 25% (4.54 GB) | yes | 38.0 / 39.1 / 65.2 | 2.6 s | 19.5 s | 9.5 GB, 15 GB |
+| on | 25% (4.54 GB) | no | 24.9 / 25.2 / 27.2 | 3.6 s | 21.2 s | 9.3 GB, 15 GB |
 
 - **Streaming itself costs the most while memory is free.** With half of the experts in memory, 96% of the used experts of the story request are there already, and decode still loses 31 to 35% without the MTP head. Every layer waits for the router, and the layers no longer go to the GPU in groups.
 - **The share in memory matters when no memory is free.** In the story request, 87% of the used experts are in memory at a share of 25%, 93% at 35% and 96% at 50%.
-- **Long prompts take 2.2 to 3.1 times as long.** A prompt chunk uses almost every expert of a layer. At 25%, the prompt of 21,060 tokens reads 137 GB of experts.
-- **Against [oMLX](#expert-streaming-with-omlx)** with the same shares and the file cache in use, decode is 2 to 11% faster without the MTP head. With it, the story and the paragraph are 5 to 18% faster, and the edit is between 5% slower and 11% faster. Long prompts take 1.5 to 1.6 times as long as in oMLX.
-- **The output is the same bit for bit.** The logits of 128 answer tokens after a prompt of 6,000 tokens were equal with 128, 64 and 12 of the 256 experts per layer in memory. This holds for prompt chunks of 100, 512 and 2,048 tokens, for answer steps of 1, 2 and 16 tokens, for INT8 prefill and without the prompt kernels.
+- **Long prompts take 1.3 to 1.6 times as long.** A prompt step uses almost every expert of a layer, so a longer step reads less in total. oiu chooses the step from the free memory, which gave 8,192 tokens in these runs. At 25%, the long prompt then reads 43 GB of experts.
+- **Against [oMLX](#expert-streaming-with-omlx)** with the same shares and the file cache in use, the long prompt takes 10 to 12% less time. Decode is level to 12% faster without the MTP head. With it, the story and the paragraph are 6 to 17% faster, and the edit is between 2% slower and 15% faster.
+- **The number of experts in memory does not change a bit.** The logits of 128 answer tokens after a prompt of 6,000 tokens were equal with 128, 64 and 12 of the 256 experts per layer in memory. This holds for prompt steps of 100, 512 and 2,048 tokens, for answer steps of 1, 2 and 16 tokens, for INT8 prefill and without the prompt kernels. After 20,000 tokens in steps of 8,192, the logits were equal with 128 and 64 experts.
+- **Steps of 8,192 tokens stay within the noise.** Against steps of 2,048 tokens, over 256 answer tokens after 20,000 prompt tokens, the largest difference is 2.12 with a limit of 4.00, and no top token changes.
+
+The length of the prompt step and the pool of freed buffers decide the peak. The long prompt with 25% of the experts in memory, without the MTP head and the file cache (one run each):
+
+| Prompt step | First token | Read from the SSD | Peak, pool of 1 GB | Peak, pool up to the GPU working set |
+|---|---|---|---|---|
+| 2,048 | 37.4 s | 137 GB | 11 GB | 13 GB |
+| 4,096 | 27.0 s | 79 GB | 12 GB | 16 GB |
+| 8,192 | 20.8 s | 43 GB | 14 GB | 24 GB |
+| 16,384 | 19.0 s | 30 GB | 19 GB | 24 GB |
+
+The larger pool gains no speed, so oiu keeps it at 1 GB with streamed experts.
 
 ## Qwen3.8-27B on the Mac mini (M6, 32 GB)
 
@@ -573,11 +585,13 @@ The main agent did not compact its context in either run. The difference in time
 | Qwen4-35B-A3B-oQ4e-mtp | on | 16 | 122,880 | 155 s |
 | Qwen4-35B-A3B-oQ4e-mtp | on | 8 | 210,944 | 204 s |
 | Qwen4-35B-A3B-oQ4e-mtp | off | 16 | 169,984 | 188 s |
+| Qwen4-35B-A3B-oQ4e-mtp, 25% of the experts in memory | on | 16 | 560,128 | 2,262 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 16 | 59,392 | 354 s |
 | Qwen3.8-27B-OptiQ-4bit | off | 16 | 67,584 | 389 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 8 | 86,016 | 1,330 s |
 
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it found 128,000 tokens in 1,192 s, against 122,880 in 155 s.
+- **[Expert streaming](#expert-streaming-on-qwen4) makes the window 4.6 times as large,** with `expert_memory_gb = 4.54` and `memory_guard = "aggressive"`. The largest prompt that fit had 559,616 tokens and took 1,084 s with its answer. The first try, with 622,080 tokens, ran out of GPU memory.
 - **Two patches enlarge the windows on the MacBook Air (M1, 8 GB).** Without `common/mtp-prefill-memory-and-last-token-logits`, the window with MTP is 8,192 instead of 26,624 tokens. Without `common/tiled-quantized-prefill-attention`, the 8-bit window is 32,768 instead of 76,800.
 
 ## Comparison table for the README

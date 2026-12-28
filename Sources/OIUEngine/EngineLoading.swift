@@ -185,7 +185,8 @@ extension Engine {
                     directory: directory, embeddingStorage: configuration.embeddingStorage,
                     expertMemoryGB: configuration.expertMemoryGB))
         }
-        await Engine.prepareExpertStreaming(container, requested: configuration.expertMemoryGB > 0)
+        let streamsExperts = await Engine.prepareExpertStreaming(
+            container, requested: configuration.expertMemoryGB > 0)
         let weightsLoaded: ContinuousClock.Instant = .now
         let backedTableBytes = try await container.memory().backed
         await settings.applyBackedTablesLimit(backedTableBytes: backedTableBytes)
@@ -225,6 +226,7 @@ extension Engine {
             hasDrafter: hasDrafter,
             effectiveKVBits: effectiveKVBits,
             int8Prefill: int8Prefill,
+            streamsExperts: streamsExperts,
             family: renderer.family,
             settings: settings)
         let hasDiskCache = await runtime.hasDiskCache
@@ -420,14 +422,17 @@ extension Engine {
     }
 
     /// Logs how many experts stay in memory, and keeps a failed read outside a request from ending the
-    /// process. A request sets its own handler, so that it fails with an error answer.
-    static func prepareExpertStreaming(_ container: ModelContainer, requested: Bool) async {
-        #if !OIU_REQUIRED_PATCHES_ONLY
-            guard requested else { return }
-            await container.perform { context in
+    /// process. A request sets its own handler, so that it fails with an error answer. Returns whether some experts stay on the SSD.
+    @discardableResult
+    static func prepareExpertStreaming(_ container: ModelContainer, requested: Bool) async -> Bool {
+        #if OIU_REQUIRED_PATCHES_ONLY
+            return false
+        #else
+            guard requested else { return false }
+            return await container.perform { context in
                 guard let streaming = expertStreaming(of: context.model) else {
                     log("expert_memory_gb is not used: all experts of this model are in memory", category: .engine)
-                    return
+                    return false
                 }
                 streaming.onReadFailure = { log($0, category: .engine) }
                 log(
@@ -435,6 +440,7 @@ extension Engine {
                         format: "expert streaming: %d of %d experts per layer in memory, %.1f GB",
                         streaming.slotsPerLayer, streaming.expertsPerLayer, Double(streaming.slotBytes) / 1e9),
                     category: .engine)
+                return true
             }
         #endif
     }
