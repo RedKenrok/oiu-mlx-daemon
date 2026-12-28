@@ -18,6 +18,8 @@ struct EngineStopHooks: Sendable {
     let stopAPIError: @Sendable () -> APIError?
     let registerPrefillCancel: @Sendable (@escaping @Sendable () -> Void) -> Bool
     let clearPrefillCancel: @Sendable () -> Void
+    /// Returns whether macOS asked for memory, once for each time it asked.
+    let takeReliefRequest: @Sendable () -> Bool
 }
 
 /// Transfers an isolated closure capturing non-Sendable actor-owned MLX values across `ModelContainer.perform`,
@@ -194,19 +196,7 @@ actor EngineActor {
         let reserve = memoryGovernor.recordWarmUpPeak(
             peakMemory: Memory.peakMemory, activeMemory: Memory.activeMemory)
         log(String(format: "a model step needs up to %.1f GB above the cached prompts", Double(reserve) / 1e9))
-        await applyBufferCacheLimit()
-    }
-
-    /// Caps MLX's pool of freed buffers for the current size of the model.
-    func applyBufferCacheLimit() async {
-        if let limit = memoryGovernor.bufferCacheLimit(defaultLimit: settings.defaultBufferCacheLimit) {
-            await settings.applyBufferCacheLimit(limit)
-            log(
-                String(
-                    format: "MLX buffer cache limit %.1f GB (model %.1f GB, prompt cache %.1f GB, working set %.1f GB)",
-                    Double(limit) / 1e9, Double(memoryGovernor.residentModelBytes) / 1e9,
-                    Double(memoryGovernor.cacheBudgetBytes) / 1e9, Double(memoryGovernor.workingSetBytes ?? 0) / 1e9))
-        }
+        memoryGovernor.applyBufferCacheLimit(to: settings)
     }
 
     /// Writes prompt cache entries to the SSD, newest first, until `deadline` expires.
@@ -372,6 +362,8 @@ public final class Engine: Sendable {
     let expertGrowthTask = NIOLockedValueBox<Task<Void, Never>?>(nil)
     /// When the experts may grow again after a memory pressure warning.
     let expertGrowthPause = NIOLockedValueBox<ContinuousClock.Instant?>(nil)
+    /// Whether macOS asked for memory, and nothing has been freed for it yet.
+    let reliefRequested = NIOLockedValueBox(false)
     /// Tells the server about the memory of the experts.
     let expertMemoryHandler = NIOLockedValueBox<(@Sendable (ExpertMemoryStatus?) -> Void)?>(nil)
     /// Whether the deferred wide verify warm-up has already been scheduled.
@@ -610,7 +602,8 @@ public final class Engine: Sendable {
             },
             clearPrefillCancel: {
                 self.stopState.withLockedValue { $0.cancelPrefill = nil }
-            })
+            },
+            takeReliefRequest: { self.takeReliefRequest() })
 
         // The handler is task-local, so it covers the prompt and the token loop. Other MLX work
         // keeps the default, which ends the process, because an error there means the daemon is broken.
@@ -623,6 +616,7 @@ public final class Engine: Sendable {
                     prompt: prompt, request: request, maxTokens: maxTokens, parameters: parameters, tools: tools,
                     failure: failure, stopChecks: stopHooks,
                     onFactsUpdated: { facts in self.publish(facts) },
+                    onExpertsChanged: { facts in self.publishExperts(of: facts) },
                     onEvent: onEvent)
             }
             // The cache entry is evaluated after the last token, so an error can first show there.

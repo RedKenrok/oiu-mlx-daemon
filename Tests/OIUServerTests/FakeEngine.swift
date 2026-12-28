@@ -261,6 +261,14 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
     /// How often memory of the experts had to come free.
     let expertShrinks = NIOLockedValueBox(0)
 
+    /// How often the running request was asked to free memory.
+    let reliefRequests = NIOLockedValueBox(0)
+
+    /// Only counts the call.
+    func requestRelief() {
+        reliefRequests.withLockedValue { $0 += 1 }
+    }
+
     /// Only counts the call.
     func shrinkExperts() async {
         expertShrinks.withLockedValue { $0 += 1 }

@@ -590,8 +590,8 @@ public final class Server: Sendable {
                 return nil
             }
             group.addTask {
-                // A shed waits for the model lock, which the running request holds. So it runs
-                // beside this loop, and a critical event that comes meanwhile is handled at once.
+                // A running request frees memory itself, between two of its steps. The rest of a shed waits for the model lock, which that request holds.
+                // So the shed runs beside this loop, and a critical event that comes meanwhile is handled at once.
                 // The request stream keeps one pending shed, so warnings that come while a shed
                 // waits merge into one more shed.
                 let (shedRequests, requestShed) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -617,6 +617,7 @@ public final class Server: Sendable {
                         return .memoryPressure
                     case .shed:
                         log("memory pressure \(level.rawValue), moving cold prompt caches out of memory")
+                        await self.host.requestRelief()
                         requestShed.yield()
                     case .ignore:
                         log(

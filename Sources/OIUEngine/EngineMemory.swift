@@ -101,8 +101,8 @@ public actor MLXProcessSettings {
         }
     }
 
-    /// Sets `Memory.cacheLimit` to the governor's computed buffer-pool cap.
-    func applyBufferCacheLimit(_ limit: Int) {
+    /// Sets `Memory.cacheLimit` to the governor's computed buffer-pool cap. A running request calls it on its own thread, where it cannot wait for this actor. Its exclusive turn keeps other changes away.
+    nonisolated func applyBufferCacheLimit(_ limit: Int) {
         writeBufferCacheLimit(limit)
     }
 
@@ -275,6 +275,17 @@ public final class EngineMemoryGovernor {
         let limit = min(streamsExperts ? Self.minimumBufferCache : max(Self.minimumBufferCache, room), defaultLimit)
         bufferPoolLimitBytes = limit
         return limit
+    }
+
+    /// Caps MLX's pool of freed buffers for the current size of the model.
+    func applyBufferCacheLimit(to settings: MLXProcessSettings) {
+        guard let limit = bufferCacheLimit(defaultLimit: settings.defaultBufferCacheLimit) else { return }
+        settings.applyBufferCacheLimit(limit)
+        log(
+            String(
+                format: "MLX buffer cache limit %.1f GB (model %.1f GB, prompt cache %.1f GB, working set %.1f GB)",
+                Double(limit) / 1e9, Double(residentModelBytes) / 1e9, Double(cacheBudgetBytes) / 1e9,
+                Double(workingSetBytes ?? 0) / 1e9))
     }
 
     /// Records that each layer now has `count` experts in memory.
@@ -512,14 +523,27 @@ public final class EngineMemoryGovernor {
         if let limit = residentTokenLimit {
             moved += makeRoomInTokenLimit(limit, for: [], answerTokens: heldTokens + growingTokens, cache: cache)
         }
-        let bytesPerToken = (targetBytesPerToken ?? 0) + (hasDrafter ? drafterBytesPerToken ?? 0 : 0)
+        let growth = answerBytes(growingTokens: growingTokens, hasDrafter: hasDrafter)
         // A branch shares snapshots with the entry it came from, so that entry can free less than it holds. Memory is therefore measured again after each move.
         while true {
             let count = makeRoomInWorkingSet(
-                growth: growingTokens * bytesPerToken, continuing: [], cache: cache, activeMemory: activeMemory())
+                growth: growth, continuing: [], cache: cache, activeMemory: activeMemory())
             if count == 0 { return moved }
             moved += count
         }
+    }
+
+    /// The bytes that the experts must free for `growingTokens` more tokens of an answer, after `makeRoomForAnswer` moved the cached prompts that could go. Like that function, it only counts the GPU working set. When the system runs out of memory, macOS sends a warning.
+    func missingBytesForAnswer(growingTokens: Int, hasDrafter: Bool, activeMemory: Int) -> Int {
+        guard experts != nil,
+            let free = freeBytes(activeMemory: activeMemory, memoryGuard: .off, availableBytes: nil)
+        else { return 0 }
+        return max(0, answerBytes(growingTokens: growingTokens, hasDrafter: hasDrafter) + stepReserveBytes - free)
+    }
+
+    /// The bytes that `growingTokens` more tokens of an answer take in the caches.
+    private func answerBytes(growingTokens: Int, hasDrafter: Bool) -> Int {
+        growingTokens * ((targetBytesPerToken ?? 0) + (hasDrafter ? drafterBytesPerToken ?? 0 : 0))
     }
 
     /// Moves cached prompts out until the new tokens of `prompt` and `answerTokens` fit in the calibrated token limit.

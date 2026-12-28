@@ -287,7 +287,7 @@ The larger pool gains no speed, so oiu keeps it at 1 GB with streamed experts.
 | on | 0 | 56.6 / 61.4 / 109.5 | 13.7 s | 22 GB, 24 GB |
 | on | `"auto"` | 56.6 / 61.5 / 109.5 | 13.8 s | 22 GB, 24 GB |
 
-- **A change of the size** takes 0.3 to 1.1 s when experts leave, because the others are copied. Growing back to all experts takes 3 to 7 s, because the missing ones are read from the SSD.
+- **A change of the size** takes 0.3 to 1.1 s when experts leave, because the others are copied. During an answer, the pause is as long, and the answer keeps the same tokens with and without the MTP head. Growing back to all experts takes 3 to 7 s, because the missing ones are read from the SSD.
 - **A prompt that needs the room** makes the experts shrink before it starts. With `"auto"`, a prompt of 202,288 tokens fits. With all experts in memory, [calibration](#calibration) finds a context window of 122,880 tokens.
 
 When a prompt fills the memory, more room for experts means less room for a long prompt step. Two sizes with the MTP head, a cold prompt and then the answer after it, mean of two runs each:

@@ -67,9 +67,18 @@ struct ExpertPlan: Equatable, Sendable {
         let slots = max(expertsPerLayer / Self.changeShare, (missingBytes + bytesPerSlot - 1) / bytesPerSlot)
         return max(smallest, current - slots)
     }
+
+    /// Logs that each layer now has `count` experts in memory, after a change that took `seconds`.
+    func logChange(to count: Int, because reason: String, seconds: Double) {
+        log(
+            String(
+                format: "%d of %d experts per layer in memory, %.1f GB, %@ (%.1f s)", count, expertsPerLayer,
+                Double(count * bytesPerSlot) / 1e9, reason, seconds),
+            category: .engine)
+    }
 }
 
-/// Changing the experts in memory between requests.
+/// Changing the experts in memory between requests. `RunningRequestMemory` does it during a request.
 extension EngineActor {
     /// Takes as many experts into memory as fit, after the load or after a pause without requests. Returns whether the number changed.
     @discardableResult
@@ -100,10 +109,10 @@ extension EngineActor {
         await resizeExperts(to: plan.shrunk(by: missing), because: "to fit a request")
     }
 
-    /// Frees memory of the experts because macOS asks for memory, after the running request.
-    func shrinkExpertsForPressure() async -> MemoryFacts {
+    /// Frees memory of the experts because macOS asks for memory. A running request does this itself, between two of its steps.
+    func shrinkExpertsForPressure(unless isDone: @Sendable () -> Bool) async -> MemoryFacts {
         await withExclusiveTurn {
-            if let plan = memoryGovernor.experts {
+            if !isDone(), let plan = memoryGovernor.experts {
                 // macOS does not say how much it needs, so this frees the least that a change may free.
                 await resizeExperts(to: plan.shrunk(by: 1), because: "because of memory pressure")
             }
@@ -139,13 +148,8 @@ extension EngineActor {
             // During the load, the warm-up measures the model and sets the limit afterwards.
             let isMeasured = memoryGovernor.residentModelBytes > 0
             memoryGovernor.recordExperts(count)
-            if isMeasured { await applyBufferCacheLimit() }
-            log(
-                String(
-                    format: "%d of %d experts per layer in memory, %.1f GB, %@ (%.1f s)", count,
-                    plan.expertsPerLayer, Double(count * plan.bytesPerSlot) / 1e9, reason,
-                    started.duration(to: .now).secondsDouble),
-                category: .engine)
+            if isMeasured { memoryGovernor.applyBufferCacheLimit(to: settings) }
+            plan.logChange(to: count, because: reason, seconds: started.duration(to: .now).secondsDouble)
             return true
         #endif
     }
@@ -200,6 +204,16 @@ extension Engine {
         if changed { reportExpertMemory() }
     }
 
+    /// Keeps only what `facts` say about the experts. During a request its own conversation is not in the cache, so the other facts would mislead the check of the next request.
+    func publishExperts(of facts: MemoryFacts) {
+        memoryFacts.withLockedValue { current in
+            current.expertMemory = facts.expertMemory
+            current.releasableExpertBytes = facts.releasableExpertBytes
+            current.expertsCanGrow = facts.expertsCanGrow
+        }
+        reportExpertMemory()
+    }
+
     /// Calls `handler` with the memory of the experts, now and after each change.
     public func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void) {
         expertMemoryHandler.withLockedValue { $0 = handler }
@@ -212,11 +226,24 @@ extension Engine {
         expertMemoryHandler.withLockedValue { $0 }?(status)
     }
 
-    /// Frees memory of the experts because macOS asks for memory, after the running request.
+    /// Asks for memory without waiting. The running request frees it between two of its steps, or `shrinkExperts` when none runs.
+    public func requestRelief() {
+        expertGrowthPause.withLockedValue { $0 = .now.advanced(by: Engine.expertGrowthDelayAfterPressure) }
+        reliefRequested.withLockedValue { $0 = true }
+    }
+
+    /// Returns whether memory was asked for, and forgets it, so that each request for memory shrinks the experts once.
+    func takeReliefRequest() -> Bool {
+        reliefRequested.withLockedValue { requested in
+            defer { requested = false }
+            return requested
+        }
+    }
+
+    /// Frees memory of the experts after `requestRelief`, unless a running request did so already.
     public func shrinkExperts() async {
         cancelExpertGrowth()
-        publish(await runtime.shrinkExpertsForPressure())
-        expertGrowthPause.withLockedValue { $0 = .now.advanced(by: Engine.expertGrowthDelayAfterPressure) }
+        publish(await runtime.shrinkExpertsForPressure(unless: { !self.takeReliefRequest() }))
         scheduleExpertGrowth()
     }
 }
