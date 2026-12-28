@@ -8,12 +8,6 @@ Each item below is real, but its expected gain is low. The reviewers estimate ea
 
 **Solutions.** Reserve the known prompt length before the prompt starts, plus some room for the answer. The memory plan must then count the reserved size. Growing by a factor such as 1.25 is simpler, but wastes memory.
 
-## `tokenizer.json` is parsed twice at load
-
-**Problem.** `Sources/OIUPrompt/SegmentedEncoder.swift:53-61` parses the whole file again to read the added tokens. The files are 12.8 to 36.3 MB. A guess is 0.1 to 0.4 s per load. Qwen4 has no such file and is not affected.
-
-**Solutions.** Parse once and share the result, or read only the `added_tokens` part.
-
 ## The streaming decoder decodes the current line again for each token
 
 **Problem.** `vendor/mlx-swift-lm/Libraries/MLXLMCommon/Tokenizer.swift:147` decodes all tokens since the last newline for every new token. The cost grows with the square of the line length. It matters only for long lines, such as compact JSON or minified code. A line of 2,000 tokens costs about 0.8 s in total (guess).

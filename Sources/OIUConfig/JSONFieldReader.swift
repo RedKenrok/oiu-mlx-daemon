@@ -1,9 +1,9 @@
 import Foundation
 
 /// Reads one field of a large JSON file without parsing the rest, such as a tokenizer's settings without its vocabulary.
-enum JSONFieldReader {
+package enum JSONFieldReader {
     /// Returns the value of `key` in the outermost object of `file`, or nil when the file or the key is missing. The file is only read until that value is complete.
-    static func value(of key: String, in file: URL, firstReadBytes: Int = 64 * 1024) -> Any? {
+    package static func value(of key: String, in file: URL, firstReadBytes: Int = 64 * 1024) -> Any? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
         // Not a mapped file: when another program shortens the file during the search, a mapping would crash the daemon.

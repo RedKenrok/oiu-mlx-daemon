@@ -1,5 +1,6 @@
 import Foundation
 import Hub
+import OIUConfig
 import OIUProtocol
 import Tokenizers
 import os
@@ -50,12 +51,11 @@ final class SegmentedEncoder: Sendable {
     /// and standard special tokens reported by `tokenizer`.
     static func collectAddedTokenIds(in modelDirectory: URL, tokenizer: any PromptTokenizer) -> Set<Int> {
         var ids: Set<Int> = []
-        // The whole vocabulary is in this file, and `JSONSerialization` takes much longer to read it.
-        if let root = try? HubApi.shared.configuration(fileURL: modelDirectory.appending(path: "tokenizer.json")),
-            let addedTokens = root.dictionary()?["added_tokens"]?.array()
-        {
+        // The tokenizer has parsed this file already, so only this part is read again.
+        let tokenizerFile = modelDirectory.appending(path: "tokenizer.json")
+        if let addedTokens = JSONFieldReader.value(of: "added_tokens", in: tokenizerFile) as? [[String: Any]] {
             for entry in addedTokens {
-                if let id = entry.dictionary()?["id"]?.integer() {
+                if let id = entry["id"] as? Int {
                     ids.insert(id)
                 }
             }
