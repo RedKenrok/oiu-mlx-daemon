@@ -114,12 +114,12 @@ struct CommandBugTests {
         let emptyModels = directory.appendingPathComponent("empty-models")
         try FileManager.default.createDirectory(at: emptyModels, withIntermediateDirectories: true)
 
-        // 1. Single-model mode refuses invalid per-model `mtp_drafts = 8`, leaving file intact.
+        // 1. Single-model mode refuses invalid per-model `mtp_drafts = 16`, leaving file intact.
         let singleConfig = directory.appendingPathComponent("single.toml")
         let initialSingle = "model = \"/tmp/fake\"\nidle_seconds = 600\n"
         try Data(initialSingle.utf8).write(to: singleConfig)
         #expect(throws: ConfigurationError.self) {
-            try Settings.edit(file: singleConfig, arguments: ["models.Example.mtp_drafts", "8"], unset: false)
+            try Settings.edit(file: singleConfig, arguments: ["models.Example.mtp_drafts", "16"], unset: false)
         }
         #expect(try String(contentsOf: singleConfig, encoding: .utf8) == initialSingle)
 

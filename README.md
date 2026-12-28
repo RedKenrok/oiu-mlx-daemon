@@ -33,15 +33,15 @@ Each cell holds two runs on the Mac mini (M6, 32 GB) at temperature 0. Higher is
 
 | Model | Program | Decode: story (tok/s) | Decode: paragraph (tok/s) | Decode: edit (tok/s) | Prefill, about 21,000 tokens (tok/s) | Agent turn (s) | Memory |
 |---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B-oQ4e-mtp | oiu | 54.5 / 56.5 | 57.9 / 61.3 | 129.3 / 131.4 | 1,586 / 1,581 | 1.09 / 1.05 | 22 GB |
-| | oiu without speed patches | 56.0 / 55.8 | 52.1 / 53.6 | 62.5 / 62.6 | 1,155 / 1,162 | 1.37 / 1.36 | 22 GB |
-| | oMLX | 57.4 / 57.1 | 57.9 / 58.0 | 62.2 / 62.0 | 1,640 / 1,625 | 1.01 / 0.97 | 23 GB |
-| Qwen3.8-27B-OptiQ-4bit | oiu | 12.5 / 12.5 | 14.0 / 14.0 | 15.6 / 15.7 | 263 / 261 | 4.44 / 4.53 | 21 GB |
-| | oiu without speed patches | 11.8 / 11.8 | 12.0 / 12.0 | 12.7 / 12.9 | 259 / 262 | 4.63 / 4.53 | 21 GB |
-| | oMLX | 8.0 / 8.0 | 7.8 / 7.9 | 7.9 / 7.9 | 277 / 275 | 4.17 / 4.18 | 22 GB |
+| Qwen4-35B-A3B-oQ4e-mtp | oiu | 54.5 / 56.5 | 57.9 / 61.3 | 109.7 / 109.5 | 1,586 / 1,581 | 0.76 / 0.88 | 22 GB |
+| | oiu without speed patches | 56.0 / 55.8 | 52.1 / 53.6 | 62.3 / 62.1 | 1,155 / 1,162 | 1.10 / 1.07 | 22 GB |
+| | oMLX | 57.4 / 57.1 | 57.9 / 58.0 | 100.2 / 103.2 | 1,640 / 1,625 | 0.99 / 1.00 | 23 GB |
+| Qwen3.8-27B-OptiQ-4bit | oiu | 12.3 / 12.1 | 13.9 / 13.7 | 43.5 / 44.3 | 256 / 260 | 4.64 / 4.55 | 21 GB |
+| | oiu without speed patches | 11.6 / 11.6 | 11.7 / 12.0 | 13.2 / 13.5 | 250 / 254 | 4.76 / 4.77 | 21 GB |
+| | oMLX | 8.1 / 8.1 | 8.0 / 8.0 | 8.0 / 7.9 | 283 / 278 | 4.20 / 4.22 | 22 GB |
 
-- **Where oiu is ahead.** File edits on Qwen4 are twice as fast as in oMLX, and Qwen3.8 decodes 1.6 to 2 times as fast. oMLX does not load the draft head of this Qwen3.8 checkpoint.
-- **Where oMLX is ahead.** It reads long prompts and agent turns faster on both models.
+- **Where oiu is ahead.** Qwen3.8 decodes 1.5 to 5.5 times as fast. On Qwen4, file edits are 6 to 10% faster and agent turns 11 to 24% shorter. oMLX does not load the draft head of this Qwen3.8 checkpoint.
+- **Where oMLX is ahead.** It reads long prompts faster on both models, and agent turns on Qwen3.8.
 - **Settings.** Both programs use their default model settings, except that INT8 prefill is off in oMLX.
 [Performance](docs/technical/performance.md#comparison-table-for-the-readme) has the setup and more measurements.
 

@@ -110,6 +110,12 @@ oiu settings set 'models.Qwen3.8-27B-OptiQ-4bit.draft_model' ~/Models/Qwen3.8-27
 oiu settings get 'models.Qwen3.8-27B-OptiQ-4bit.draft_model'
 ```
 
+The Muse Glimmer 1.5 checkpoints have no head of their own. Meta publishes a separate draft model for them, `Muse-Glimmer-1.5-30B-assistant` (a 5.5 GB download, about 3 GB in memory). It proposes up to 15 tokens at once, and the large model checks them in one step. That makes prose [1.4 to 2.4 times as fast and file edits 6 times as fast](technical/performance.md#muse-glimmer-with-a-draft-model). Download it and set its folder:
+
+```sh
+oiu settings set 'models.Muse-Glimmer-1.5-30B-oQ4e.draft_model' ~/Models/Muse-Glimmer-1.5-30B-assistant
+```
+
 ### Serve an embedding model alongside chat
 
 Place an MLX embedding checkpoint (such as a BERT-style or Qwen3-Embedding model supported by `MLXEmbedders`) in your `models_directory`. `/v1/models` advertises it with `"embeddings": true` under `capabilities`, and `POST /v1/embeddings` serves vectors while keeping the chat model loaded whenever memory allows:

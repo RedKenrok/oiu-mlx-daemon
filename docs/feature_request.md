@@ -16,12 +16,6 @@ Deferred until upstream `mlx-swift-lm` adds native batching support. Checking `v
 
 One request at a time was fast enough for a uio task with two parallel subagents on Qwen4: a subagent waited at most 18 s ([performance](technical/performance.md#uio-with-qwen4-on-the-mac-mini-m6-32-gb)). Revisit this once `mlx-swift-lm` gains native batched KV caches and generation.
 
-### Drafts for Muse Glimmer 1.5
-
-The model decodes at 6.5 to 9.6 tokens per second, and drafts are the only way to make it clearly faster, because memory bandwidth limits single tokens. Meta publishes a drafter (`Muse-Glimmer-1.5-30B-assistant`, 2.8B parameters, DFlash-2), and oMLX supports it.
-
-Deferred until upstream `mlx-swift-lm` has a DFlash-2 drafter to use or build on. Open question: rejected drafts must be taken back from sliding-window layers of 2,048 tokens.
-
 ### INT8 prefill by default
 
 `int8_prefill` reads long prompts faster on M5 and newer ([INT8 prefill](reference/configuration.md#int8-prefill-int8_prefill--true)). It is off by default, because it rounds the activations and so changes the numbers of the model a little. The drift checks compare numbers and not the quality of real work. Qwen3.5-9B also misses one drift limit, for unlikely alternatives ([performance](technical/performance.md#int8-prefill-with-mlxs-dense-products)). Before the default can change, uio's evaluation tasks should run with the setting off and on for each model family, several rounds each, because one attempt per task says little.

@@ -167,6 +167,7 @@ public struct Settings {
             case "file": return file.path
             case "profile": return profile
             case "checkpoint": return "checkpoint limit in config.json"
+            case "draft_model": return "config.json of the draft model"
             case "generation_config.json": return "generation_config.json"
             case "large dense model": return "default for large dense models"
             default: return "default"

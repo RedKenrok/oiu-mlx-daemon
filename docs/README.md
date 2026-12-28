@@ -22,7 +22,7 @@ oiu selects a checkpoint's model family once from `config.json` (`model_type` an
 | --- | --- | --- | --- | --- | --- | --- |
 | `qwen35` | Qwen3.5, Qwen3.8 and earlier Qwen chat checkpoints | Yes (`qwen3_5` XML / Hermes JSON) | Yes (`<think>`, `enable_thinking`) | Yes (`Qwen3VLProcessor`) | Yes (embedded, `draft_model` or `optiq/mtp.safetensors`) | Yes (attention blocks + recurrent state points) |
 | `qwen4` | Qwen4 | Yes (`qwen3_5` XML / Hermes JSON) | Yes (`<think>`, four-level `reasoning_effort`) | Yes (`Qwen3VLProcessor`) | Yes (embedded, `draft_model` or `optiq/mtp.safetensors`) | Yes (attention blocks + recurrent state points) |
-| `muse_glimmer` | Muse Glimmer | Yes (`atem` frames) | Yes (`to=self` frames, four-level `reasoning_effort`, cannot be turned off) | Yes (`MuseGlimmerProcessor`) | No (the checkpoints have no MTP head) | Yes (sliding-window layers stored as snapshots) |
+| `muse_glimmer` | Muse Glimmer | Yes (`atem` frames) | Yes (`to=self` frames, four-level `reasoning_effort`, cannot be turned off) | Yes (`MuseGlimmerProcessor`) | With Meta's draft model (`draft_model`) | Yes (sliding-window layers stored as snapshots) |
 | `gemma` / `gemma4` | Gemma 3 and Gemma 4 | Yes (`gemma` / `gemma4`) | Gemma 4 (`<\|channel>` / `<channel\|>`, `enable_thinking`); Gemma 3 via template | Yes (Gemma 3 fixed tokens; Gemma 4 aspect-preserving soft tokens) | Gemma 4 assistant drafter when present | Yes (sliding-window layers stored as snapshots) |
 | `generic` | Other MLX LLM / VLM checkpoints (Llama, Mistral, Pixtral, SmolVLM2, DeepSeek) | Yes (`json` or template format) | When template declares `enable_thinking` / `<think>` | Via MLXVLM processor registry with uio's `claude-high` arrival rule | When drafter is configured | Yes |
 
