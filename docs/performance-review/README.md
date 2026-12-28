@@ -16,9 +16,7 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [The whole conversation is tokenised again on every turn](conversation-is-tokenised-every-turn.md) | Low, at most 0.2 s for 207,000 tokens on an M6 | Medium |
 | [The chat template is rendered four to five times per request](chat-template-is-rendered-repeatedly.md) | Low on an M6, not measured on an M1 | Medium |
-| [Every image is decoded and scaled again on every turn](images-are-decoded-every-turn.md) | Medium with many screenshots, none otherwise | Medium |
 
 ### Prompt caches and memory
 

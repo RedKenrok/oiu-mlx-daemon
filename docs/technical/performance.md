@@ -637,7 +637,8 @@ A uio conversation of 12 steps, up to 4,725 tokens, takes 96 s of prefill with t
 - **A new user message costs more on Qwen3.5.** Its template renders earlier turns differently after one, so the cache goes back to the end of the previous user message. Such a step takes 12 to 35 s in this conversation. Qwen4's template does not do this.
 - **A snapshot costs memory, not time.** One is about 48 MiB for Qwen3.5-4B.
 - **A cancelled prompt keeps its work** up to its last snapshot.
-- **Request preparation is quick.** With the Qwen4 tokenizer and template on the Mac mini (M6, 32 GB), a conversation of 207,555 tokens with 121 messages and 12 tools takes 0.18 to 0.20 s. One message of 135,922 tokens with 12,000 lines takes 0.08 to 0.09 s. Both are whole `count_tokens` requests, without a loaded model.
+- **Request preparation is quick.** With the Qwen4 tokenizer and template on the Mac mini (M6, 32 GB), a conversation of 185,600 tokens in about 200 messages takes 0.15 s when all its text is new. One message of 135,922 tokens with 12,000 lines takes 0.08 to 0.09 s. Both are whole `count_tokens` requests, without a loaded model.
+- **The next turn only prepares what is new.** The same conversation then takes 0.03 s, also with Qwen3.5-4B, which needs 0.24 s when all text is new. Decoding and scaling a screenshot of 2560 by 1440 pixels takes about 0.035 s, and happens once. A request with ten images takes 0.03 s to prepare when they are known.
 
 ## SSD cache
 

@@ -54,6 +54,8 @@ public struct InlineImage: Sendable, Equatable {
     private let rawData: Data?
     private let decodedImage: CGImage?
     private let hashSeed: UInt64
+    /// The rule to scale with when the pixels are read, for an image whose scaled size is already known.
+    private var ruleWhenRead: (any ImageSizeRule)?
 
     /// Compares two inline images by their original content identity and prepared dimensions.
     public static func == (lhs: InlineImage, rhs: InlineImage) -> Bool {
@@ -261,11 +263,32 @@ public struct InlineImage: Sendable, Equatable {
             hashSeed: hashSeed)
     }
 
+    /// Returns this image with the scaled size that `prepareScaled` gave the same bytes before, without decoding them.
+    ///
+    /// `ciImage` scales the image when the model needs its pixels. An image that is already scaled stays as it is.
+    public func scaledWhenRead(toWidth width: Int, height: Int, using rule: any ImageSizeRule) -> InlineImage {
+        guard decodedImage == nil else { return self }
+        return InlineImage(
+            mediaType: mediaType,
+            sha256: sha256,
+            originalWidth: originalWidth,
+            originalHeight: originalHeight,
+            width: width,
+            height: height,
+            rawData: rawData,
+            decodedImage: nil,
+            hashSeed: hashSeed,
+            ruleWhenRead: rule)
+    }
+
     /// Returns a `CIImage` backed by the already-decoded bitmap (zero re-decoding when `prepareScaled`
     /// has run) or decodes raw bytes on demand.
     public func ciImage() throws -> CIImage {
         if let decodedImage {
             return CIImage(cgImage: decodedImage)
+        }
+        if let ruleWhenRead {
+            return try prepareScaled(using: ruleWhenRead).ciImage()
         }
         guard let data = rawData,
             var image = CIImage(data: data, options: [.applyOrientationProperty: true]),

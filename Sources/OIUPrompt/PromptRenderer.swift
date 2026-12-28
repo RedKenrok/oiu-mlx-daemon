@@ -73,6 +73,8 @@ public struct PromptRenderer: Sendable {
     public let imageGeometry: ImagePlaceholderGeometry?
     /// Image size rule supplied by the model family (or uio's `claude-high` fallback).
     public let imageSizeRule: any ImageSizeRule
+    /// The scaled sizes of images seen before.
+    private let scaledImageSizes = ScaledImageSizes()
     /// Tracks whether a segmentation fallback has already been logged for this model.
     private let loggedSegmentationFallback = OSAllocatedUnfairLock(initialState: false)
     /// Tracks template feature warnings already logged for this model so each warning logs once.
@@ -348,7 +350,7 @@ public struct PromptRenderer: Sendable {
         return (resumeLength, lastQueryEnd, stable)
     }
 
-    /// Decodes each image once on arrival, scales it down to `imageSizeRule` (dropping raw bytes),
+    /// Decodes each new image on arrival, scales it down to `imageSizeRule` (dropping raw bytes),
     /// expands image placeholders from scaled dimensions without building MLX arrays, and maps
     /// snapshot points into expanded indices.
     private func renderWithImages(
@@ -358,9 +360,9 @@ public struct PromptRenderer: Sendable {
         guard let imageGeometry else {
             throw APIError.invalidRequest("This model does not support image input.")
         }
-        // Decode once and scale down to the family's arrival size so corrupt images fail before
-        // admission and raw encoded bytes are dropped while the request waits in the queue.
-        let scaledImages = try adapted.images.map { try $0.prepareScaled(using: imageSizeRule) }
+        // A new image is decoded here, so a corrupt one fails before admission. An image from an earlier turn
+        // only needs its size, because the model mostly has it in its cache already.
+        let scaledImages = try adapted.images.map { try scaledImageSizes.prepare($0, using: imageSizeRule) }
         let dimensions = scaledImages.map { (width: $0.width, height: $0.height) }
         let expanded = try imageGeometry.expand(dimensions: dimensions, in: baseTokens)
         let tokens = expanded.tokens

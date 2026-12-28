@@ -198,6 +198,21 @@ struct ImageCostTests {
         #expect(maxDifference < 0.06)
     }
 
+    /// An image that is scaled when the model reads it has the size and the pixels of one that is scaled on arrival.
+    @Test func imageScaledWhenReadHasTheSamePixels() throws {
+        let original = try InlineImage.fromBytes(
+            try Self.makeGradientPNG(width: 1_280, height: 960), mediaType: "image/png")
+        let rule = QwenVLImageSizeRule(
+            patchSize: 16, mergeSize: 2, minPixels: 4 * 32 * 32, maxPixels: 64 * 32 * 32)
+        let scaled = try original.prepareScaled(using: rule)
+        let deferred = original.scaledWhenRead(toWidth: scaled.width, height: scaled.height, using: rule)
+        #expect(deferred.hasRawBytes)
+        #expect(deferred == scaled)
+        let expected = try #require(try scaled.ciImage().cgImage?.dataProvider?.data as Data?)
+        let found = try #require(try deferred.ciImage().cgImage?.dataProvider?.data as Data?)
+        #expect(found == expected)
+    }
+
     /// In a ten-image conversation where the first nine images are already inside `lease.reused`,
     /// `PromptImagePayload.materialize` passes ONLY the one unread image to `ImagePromptPreparing`.
     @Test func preparesOnlyUnreadImageInTenImageConversation() throws {
@@ -232,8 +247,14 @@ struct ImageCostTests {
         let request = try ChatRequest.parse(body)
         let prompt = try renderer.render(request)
         #expect(prompt.imageRanges.count == 10)
-        // Every image in pendingImages has already been scaled and had its raw bytes dropped.
-        #expect(prompt.pendingImages?.images.allSatisfy { !$0.hasRawBytes } == true)
+        // The first image is scaled at once. The others have the same bytes, so only their size is needed.
+        #expect(prompt.pendingImages?.images.map(\.hasRawBytes) == [false] + Array(repeating: true, count: 9))
+        // The next turn decodes nothing, and gives the same prompt.
+        let nextTurn = try renderer.render(request)
+        #expect(nextTurn.pendingImages?.images.allSatisfy(\.hasRawBytes) == true)
+        #expect(nextTurn.tokens == prompt.tokens)
+        #expect(nextTurn.cacheKeys == prompt.cacheKeys)
+        #expect(nextTurn.imageRanges == prompt.imageRanges)
 
         // Reuse covers the first 9 images completely; only the 10th image starts at/after reusedPosition.
         let reusedPosition = prompt.imageRanges[8].upperBound
