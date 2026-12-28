@@ -567,6 +567,87 @@ struct PromptCacheCorrectnessTests {
         }
     }
 
+    /// Experts that leave between two parts of a prompt or two tokens of an answer change no token, with and without the MTP head.
+    @Test(.enabled(if: TestCheckpoint.hasStreamedExperts, "Needs a model with experts."), arguments: [false, true])
+    func expertsShrinkDuringARequest(mtp: Bool) async throws {
+        let directory = try #require(TestCheckpoint.directory)
+        var configuration = Configuration()
+        configuration.model = directory.path
+        configuration.chatTemplate = Self.testChatTemplate
+        configuration.expertMemory = .automatic
+        configuration.memoryGuard = .off
+        configuration.sources["prefill_step_size"] = "test"
+        configuration.mtp = mtp
+        configuration.keepWarmSeconds = 0
+        configuration.ssdCacheGB = 0
+        // Several parts of the prompt give the experts a moment to leave before the answer.
+        configuration.snapshotInterval = 16
+        configuration.cacheDirectory =
+            FileManager.default.temporaryDirectory
+            .appendingPathComponent("oiu-shrink-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+        let engine = try await Engine.load(configuration)
+        let plan = try #require(await engine.runtime.expertPlan)
+        try #require(plan.current > plan.smallest)
+
+        var request = try Self.request(Self.question)
+        request.temperature = 0
+        let answerTokens = 48
+        request.maxTokens = answerTokens
+        let prompt = try engine.renderer.render(request)
+
+        /// Answers with all experts at first. Memory is asked for at the given checks, which come between the parts of the prompt and before each token.
+        func answer(shrinkingAt checks: Set<Int>) async throws -> (text: String, checks: Int, shrinks: [Int]) {
+            await engine.runtime.resizeExperts(to: plan.current, because: "for a test")
+            await engine.releaseCaches()
+            let failure = MLXFailure()
+            let text = OSAllocatedUnfairLock(initialState: "")
+            let count = OSAllocatedUnfairLock(initialState: 0)
+            let shrinks = OSAllocatedUnfairLock(initialState: [Int]())
+            let hooks = EngineStopHooks(
+                isStopRequested: { false }, stopAPIError: { nil }, registerPrefillCancel: { _ in false },
+                clearPrefillCancel: {},
+                takeReliefRequest: {
+                    count.withLock { count in
+                        defer { count += 1 }
+                        return checks.contains(count)
+                    }
+                })
+            _ = try await engine.runtime.generate(
+                prompt: prompt, request: request, maxTokens: answerTokens,
+                parameters: engine.sampling.parameters(
+                    for: request, maxTokens: answerTokens, prefillStepSize: engine.prefillStepSize,
+                    kvBits: engine.kvBits),
+                tools: nil, failure: failure, stopChecks: hooks, onFactsUpdated: { _ in },
+                onExpertsChanged: { facts in
+                    shrinks.withLock { $0.append(facts.expertMemory?.expertsInMemory ?? -1) }
+                },
+                onEvent: { event in
+                    switch event {
+                    case .content(let piece), .reasoning(let piece): text.withLock { $0 += piece }
+                    default: break
+                    }
+                })
+            #expect(failure.message == nil)
+            return (text.withLock { $0 }, count.withLock { $0 }, shrinks.withLock { $0 })
+        }
+
+        let expected = try await answer(shrinkingAt: [])
+        #expect(expected.shrinks.isEmpty)
+        let last = expected.checks - 1
+        try #require(last > 4)
+        for checks in [[0], [last / 2], [last], [1, 2, last / 2], Array(0...last)] {
+            let shrunk = try await answer(shrinkingAt: Set(checks))
+            #expect(shrunk.text == expected.text, "asked at \(checks)")
+            #expect(shrunk.checks == expected.checks)
+            #expect(!shrunk.shrinks.isEmpty)
+            #expect(shrunk.shrinks == shrunk.shrinks.sorted(by: >))
+            #expect(await engine.runtime.expertPlan?.current == shrunk.shrinks.last)
+        }
+        // The last round asked at every check, which leaves the smallest number.
+        #expect(await engine.runtime.expertPlan?.current == plan.smallest)
+    }
+
     /// Experts grow after a pause, a cancelled growth changes nothing, and memory pressure makes them shrink.
     @Test(.enabled(if: TestCheckpoint.hasStreamedExperts && TestCheckpoint.isTiny, "Needs a small model with experts."))
     func expertsGrowAfterAPause() async throws {
@@ -587,6 +668,10 @@ struct PromptCacheCorrectnessTests {
         let reported = OSAllocatedUnfairLock(initialState: [Int]())
         engine.observeExpertMemory { status in reported.withLock { $0.append(status?.expertsInMemory ?? -1) } }
 
+        // Nobody asked for memory yet.
+        await engine.shrinkExperts()
+        #expect(await engine.runtime.expertPlan?.current == plan.expertsPerLayer)
+        engine.requestRelief()
         await engine.shrinkExperts()
         let shrunk = try #require(await engine.runtime.expertPlan?.current)
         #expect(shrunk < plan.expertsPerLayer)

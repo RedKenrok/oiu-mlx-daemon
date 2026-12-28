@@ -34,6 +34,9 @@ struct LazyModelTests {
                 readMemoryLimit: { 1 << 34 }, writeMemoryLimit: { _ in }, clearMLXCache: {},
                 releaseWiredBuffers: {}, engineLoader: { _, _, _ in engine })
             _ = try await host.loadHosted(for: configuration)
+            // Asking does not wait for the model, so it reaches a running request.
+            await host.requestRelief()
+            #expect(engine.reliefRequests.withLockedValue { $0 } == 1)
             let relief = Task { await host.relievePressure() }
             while engine.shedCalls.withLockedValue({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(5)) }
             if isUnloaded { await host.unload() }

@@ -89,6 +89,12 @@ struct MemoryPressureTests {
         #expect(missing(model: 10, available: 10, prompt: 65_536, current: 96) == 3 << 30)
         #expect(missing(model: 10, available: 10, prompt: 65_535, current: 96) == 0)
 
+        // An answer counts the same working set, but not the free memory of the system. Nothing has measured a token yet, so only what is over the limit counts.
+        let answering = governor(current: 128)
+        #expect(answering.missingBytesForAnswer(growingTokens: 8192, hasDrafter: false, activeMemory: 22 << 30) == 0)
+        #expect(
+            answering.missingBytesForAnswer(growingTokens: 8192, hasDrafter: false, activeMemory: 24 << 30) == 1 << 30)
+
         // The model takes 2 GiB without its experts.
         #expect(governor(current: 32).expertsToGrowTo(activeMemory: 10 << 30, availableBytes: 30 << 30) == 120)
         // With 3.5 GiB free, 12 more experts would fit, which is less than an eighth.

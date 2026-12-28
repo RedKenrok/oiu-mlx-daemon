@@ -3,6 +3,7 @@ import Darwin
 import Foundation
 import MLX
 import MLXLMCommon
+import NIOConcurrencyHelpers
 import OIUConfig
 import OIUProtocol
 
@@ -111,12 +112,15 @@ public final class DiskCache {
     /// Whether the log already names a state of this model that cannot be stored.
     private var reportedUnstorableState = false
     /// Unreported SSD bytes read and written since the last `takeIOStats()` drain.
-    private var pendingStats = DiskIOStats()
+    private let pendingStats = NIOLockedValueBox(DiskIOStats())
 
     /// Returns and resets accumulated SSD read/write byte counts split by kind.
     func takeIOStats() -> DiskIOStats {
-        let stats = pendingStats
-        pendingStats = DiskIOStats()
+        // The server reads the counts while the next request may already move caches to the SSD.
+        let stats = pendingStats.withLockedValue { stats in
+            defer { stats = DiskIOStats() }
+            return stats
+        }
         return stats
     }
 
@@ -380,7 +384,7 @@ public final class DiskCache {
             let threshold = best?.length ?? minLength
             guard upperBound > threshold else { continue }
             guard let entryTokens = try? index.conversationTokens(named: summary.name) else { continue }
-            pendingStats.indexBytesRead += entryTokens.count * MemoryLayout<Int64>.size
+            pendingStats.withLockedValue { $0.indexBytesRead += entryTokens.count * MemoryLayout<Int64>.size }
             let restorable: [Int]?
             if !summary.points.isEmpty {
                 restorable = summary.resumableLengths
@@ -631,9 +635,11 @@ public final class DiskCache {
 
         let indexSizeAfter = index.databaseFilesByteSize()
         let indexBytesWritten = max(0, indexSizeAfter - indexSizeBefore)
-        pendingStats.segmentBytesWritten += blockBytesWritten
-        pendingStats.pointBytesWritten += pointBytesWritten
-        pendingStats.indexBytesWritten += indexBytesWritten
+        pendingStats.withLockedValue { stats in
+            stats.segmentBytesWritten += blockBytesWritten
+            stats.pointBytesWritten += pointBytesWritten
+            stats.indexBytesWritten += indexBytesWritten
+        }
         log(
             "ssd write: blocks=\(blockBytesWritten)B points=\(pointBytesWritten)B index=\(indexBytesWritten)B",
             category: .cache)
@@ -763,7 +769,7 @@ public final class DiskCache {
             let fileURL = blockURL(block)
             do {
                 parts.append(try loadArraysAndMetadata(url: fileURL))
-                pendingStats.segmentBytesRead += Self.fileSize(at: fileURL)
+                pendingStats.withLockedValue { $0.segmentBytesRead += Self.fileSize(at: fileURL) }
             } catch {
                 throw DiskCacheError(
                     message: "could not load block \(fileURL.lastPathComponent): \(error)",
@@ -776,7 +782,7 @@ public final class DiskCache {
             let fileURL = pointURL(pointRef)
             do {
                 pointData = try loadArraysAndMetadata(url: fileURL)
-                pendingStats.pointBytesRead += Self.fileSize(at: fileURL)
+                pendingStats.withLockedValue { $0.pointBytesRead += Self.fileSize(at: fileURL) }
             } catch {
                 throw DiskCacheError(
                     message: "could not load point \(fileURL.lastPathComponent): \(error)",

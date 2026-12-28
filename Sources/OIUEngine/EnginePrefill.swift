@@ -24,12 +24,13 @@ extension Engine {
     /// With an MTP head, the head's cache follows: it reads each part with the model's streams.
     /// When that fails, the entry drops the head's cache and the request generates without drafts.
     /// After each part it throws the MLX error in `failure`, if there is one.
+    /// `betweenParts` runs before each part, when no step of the model runs, and may free memory.
     static func readToSnapshots(
         _ prompt: RenderedPrompt, from lease: PromptCache.Lease, model: any LanguageModel, stepSize: Int,
         snapshotInterval: Int, maxOptionalSnapshotBytes: Int = Int.max,
         imagePayload: PromptImagePayload? = nil,
         drafter: (any ResumableMTPDrafterModel)? = nil, failure: MLXFailure? = nil,
-        stopCheck: (@Sendable () -> Bool)? = nil
+        stopCheck: (@Sendable () -> Bool)? = nil, betweenParts: () -> Void = {}
     ) throws -> Int {
         let entry = lease.entry
         entry.resumeLength = prompt.resumeLength ?? prompt.tokens.count
@@ -45,6 +46,7 @@ extension Engine {
         for point in snapshotPoints(prompt, after: position, interval: snapshotInterval) {
             try Task.checkCancellation()
             if stopCheck?() == true { throw APIError.memoryPressure }
+            betweenParts()
             if let drafter, let track = entry.drafter {
                 var chunkStart = position
                 // Groups take as many chunks as the budget allows. Until a prefill has measured
@@ -55,6 +57,7 @@ extension Engine {
                 while chunkStart < point {
                     try Task.checkCancellation()
                     if stopCheck?() == true { throw APIError.memoryPressure }
+                    betweenParts()
                     let chunkEnd = prefillChunkEnd(
                         from: chunkStart, upTo: point, stepSize: groupTokens, imageRanges: prompt.imageRanges)
                     let chunkRange = chunkStart..<chunkEnd

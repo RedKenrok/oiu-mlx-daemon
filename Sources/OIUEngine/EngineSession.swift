@@ -62,13 +62,14 @@ extension EngineActor {
         failure: MLXFailure,
         stopChecks: EngineStopHooks,
         onFactsUpdated: @escaping @Sendable (MemoryFacts) -> Void,
+        onExpertsChanged: @escaping @Sendable (MemoryFacts) -> Void,
         onEvent: @escaping @Sendable (EngineEvent) async -> Void
     ) async throws -> GenerationSummary {
         try await withExclusiveTurn {
             try await self.generateLocked(
                 prompt: prompt, request: request, maxTokens: maxTokens, parameters: parameters,
                 tools: tools, failure: failure, stopChecks: stopChecks,
-                onFactsUpdated: onFactsUpdated, onEvent: onEvent)
+                onFactsUpdated: onFactsUpdated, onExpertsChanged: onExpertsChanged, onEvent: onEvent)
         }
     }
 
@@ -82,6 +83,7 @@ extension EngineActor {
         failure: MLXFailure,
         stopChecks: EngineStopHooks,
         onFactsUpdated: @escaping @Sendable (MemoryFacts) -> Void,
+        onExpertsChanged: @escaping @Sendable (MemoryFacts) -> Void,
         onEvent: @escaping @Sendable (EngineEvent) async -> Void
     ) async throws -> GenerationSummary {
         let started: ContinuousClock.Instant = .now
@@ -92,6 +94,7 @@ extension EngineActor {
         let kvBits = self.kvBits
         let cache = self.cache
         let governor = self.memoryGovernor
+        let settings = self.settings
         let family = self.family
         let needsVocabularyTable: Bool = {
             if request.structuredOutput != .none { return true }
@@ -152,6 +155,20 @@ extension EngineActor {
                     }
                 }
             #endif
+            let resizeExperts: ((Int) -> Int)?
+            #if OIU_REQUIRED_PATCHES_ONLY
+                resizeExperts = nil
+            #else
+                resizeExperts = streaming.map { streaming in
+                    { slots in
+                        streaming.resize(slotsPerLayer: slots)
+                        return streaming.slotsPerLayer
+                    }
+                }
+            #endif
+            let requestMemory = RunningRequestMemory(
+                cache: cache, governor: governor, settings: settings, failure: failure, stopChecks: stopChecks,
+                resizeExperts: resizeExperts, onExpertsChanged: onExpertsChanged)
             let lease = try cache.lease(
                 tokens: prompt.cacheKeys, key: request.promptCacheKey,
                 makeDrafterLayers: drafter.map { drafter in
@@ -196,6 +213,7 @@ extension EngineActor {
             let leaseBox = PrefillWorkBox(lease)
             let drafterBox = PrefillWorkBox(drafter)
             let imagePayloadBox = PrefillWorkBox(imagePayload)
+            let requestMemoryBox = PrefillWorkBox(requestMemory)
             let cacheBudget = cache.budget
             let prefillTask = Task { () throws -> PrefillWorkBox<PrefillOutcome> in
                 let localContext = contextBox.value
@@ -207,7 +225,8 @@ extension EngineActor {
                     prompt, from: localLease, model: localContext.model, stepSize: prefillStepSize,
                     snapshotInterval: snapshotInterval, maxOptionalSnapshotBytes: cacheBudget / 2,
                     imagePayload: localImagePayload,
-                    drafter: localDrafter, failure: failure, stopCheck: stopChecks.isStopRequested)
+                    drafter: localDrafter, failure: failure, stopCheck: stopChecks.isStopRequested,
+                    betweenParts: { requestMemoryBox.value.relievePressure() })
                 if let error = stopChecks.stopAPIError() { throw error }
                 let snapshotPrefillSeconds = started.duration(to: .now).secondsDouble
 
@@ -363,12 +382,11 @@ extension EngineActor {
                 outcome: loopAndStopOutcome,
                 reservation: answerReservation,
                 makeRoom: { generatedTokens, growingTokens in
-                    // After an MLX error, the other entries may be damaged and must not reach the SSD.
-                    guard failure.message == nil else { return }
-                    governor.makeRoomForAnswer(
+                    requestMemory.makeRoom(
                         heldTokens: prompt.cacheKeys.count + generatedTokens, growingTokens: growingTokens,
-                        cache: cache, hasDrafter: drafter != nil, activeMemory: { Memory.activeMemory })
-                })
+                        hasDrafter: drafter != nil)
+                },
+                betweenTokens: { requestMemory.relievePressure() })
             let iteratorTracksReasoning = prefillOutcome.iterator.reasoningTokenCount != nil
             let tokenizer = context.tokenizer
             let includeLogprobs = request.logprobs
@@ -1137,6 +1155,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
     private let outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>
     private var reservation: AnswerReservation?
     private let makeRoom: (_ generatedTokens: Int, _ growingTokens: Int) -> Void
+    private let betweenTokens: () -> Void
     private var stoppedByFilter = false
     private var stoppedByLoop = false
     /// Whether the model ended the response itself, so that a call without its closing tag is complete.
@@ -1149,7 +1168,8 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
         textHoldsToolCalls: Bool,
         outcome: OSAllocatedUnfairLock<LoopAndStopOutcome>,
         reservation: AnswerReservation? = nil,
-        makeRoom: @escaping (_ generatedTokens: Int, _ growingTokens: Int) -> Void = { _, _ in }
+        makeRoom: @escaping (_ generatedTokens: Int, _ growingTokens: Int) -> Void = { _, _ in },
+        betweenTokens: @escaping () -> Void = {}
     ) {
         self.base = base
         self.stopFilter = AnswerStopFilter(
@@ -1157,6 +1177,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
         self.outcome = outcome
         self.reservation = reservation
         self.makeRoom = makeRoom
+        self.betweenTokens = betweenTokens
     }
 
     var additionalStopTokenIDs: Set<Int> { base.additionalStopTokenIDs }
@@ -1175,6 +1196,7 @@ struct LoopAndStopTokenLoopHandler: TokenLoopHandler {
             outcome.withLock { $0.loopDetected = true }
             return .stop
         }
+        betweenTokens()
         if let growingTokens = reservation?.addToken() {
             makeRoom(reservation?.generatedTokens ?? 0, growingTokens)
         }

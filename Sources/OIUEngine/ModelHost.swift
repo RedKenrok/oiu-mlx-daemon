@@ -24,7 +24,9 @@ public protocol HostedEngine: AnyObject, Sendable {
     func stopKeepingWarm()
     func persist(until deadline: ContinuousClock.Instant?) async
     func shed(includingLatest: Bool, reason: String?) async -> Int
-    /// Frees memory of the experts because macOS asks for memory.
+    /// Asks for memory without waiting. The running request frees it between two of its steps.
+    func requestRelief()
+    /// Frees memory of the experts after `requestRelief`, unless a running request did so already.
     func shrinkExperts() async
     func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void)
     func writePendingToDisk() async
@@ -32,6 +34,8 @@ public protocol HostedEngine: AnyObject, Sendable {
 }
 
 extension HostedEngine {
+    /// Default for engines that free no memory during a request.
+    public func requestRelief() {}
     /// Default for engines whose experts never leave memory.
     public func shrinkExperts() async {}
     /// Default for engines whose experts never leave memory.
@@ -380,7 +384,10 @@ public actor ModelHost {
         await current?.shed(includingLatest: includingLatest, reason: reason) ?? 0
     }
 
-    /// Under a memory pressure warning, moves the cold prompt caches out of memory and then frees memory of the experts.
+    /// Under a memory pressure warning, asks the running request to free memory. It does not wait, so a second warning during a long answer frees more. Call `relievePressure` after it.
+    public func requestRelief() { current?.requestRelief() }
+
+    /// Finishes `requestRelief` once no request runs: moves the cold prompt caches out of memory and then frees memory of the experts.
     public func relievePressure() async {
         let engine = current
         _ = await shed()
