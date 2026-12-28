@@ -643,7 +643,7 @@ The main agent did not compact its context in either run. The difference in time
 The [README](../../README.md#performance) compares oiu, oiu with only the required patches (`PATCH_SET=required`) and oMLX on two models. `comparisons/readme-bench.sh` measured every row with two server starts:
 
 - **Programs.** oiu from commit `4f09433` for Qwen4 and from `b1a71d6` for Qwen3.8, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0. The edits and the agent turns use oiu from commit `b1a71d6`.
-- **Dates.** The edits and the agent turns are from 28 December 2026. The other Qwen4 numbers of the two oiu rows are from 25 December 2026, and everything else is from 27 December 2026.
+- **Dates.** The edits and the agent turns are from 28 December 2026. The same goes for all numbers of the two oiu rows of Qwen3.8. The other Qwen4 numbers of the two oiu rows are from 25 December 2026, and the other oMLX numbers are from 27 December 2026.
 - **Prompt steps.** All oiu rows of Qwen3.8 use [steps of 512 tokens](#prompt-steps-of-large-dense-models), also the baseline, so the difference shows only the patches. Both named commits have a default of 2,048, so a repeat with them needs `prefill_step_size = 512`.
 - **Prompts.** The long prompt has 20,075 to 25,716 tokens, depending on the model and the run. The agent turn is the time to the first token of the second turn of the agent session. Memory is the footprint after the long prompt. When an answer stops inside a tool call, no text shows when the first token was ready. The time then comes from the log of the server.
 
@@ -652,7 +652,7 @@ What the speed patches add:
 | Model | Edit | Long prompt | Agent turn |
 |---|---|---|---|
 | Qwen4 | 62 to 110 tok/s | 17.7 to 13.0 s | 1.09 to 0.82 s |
-| Qwen3.8 | 13.6 to 44 tok/s | about level | about level |
+| Qwen3.8 | 13.4 to 44 tok/s | about level | about level |
 
 With INT8 prefill on, oMLX reads the two long Qwen4 prompts in 11.5 and 11.0 s, against 12.8 and 12.4 s without it.
 
