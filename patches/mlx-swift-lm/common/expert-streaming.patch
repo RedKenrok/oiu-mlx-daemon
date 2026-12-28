@@ -72,10 +72,10 @@ index 9c73c4e..171bcd8 100644
  
 diff --git a/Libraries/MLXLMCommon/ExpertStreaming.swift b/Libraries/MLXLMCommon/ExpertStreaming.swift
 new file mode 100644
-index 0000000..2965cc7
+index 0000000..6cfe144
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/ExpertStreaming.swift
-@@ -0,0 +1,379 @@
+@@ -0,0 +1,386 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -142,6 +142,13 @@ index 0000000..2965cc7
 +        pending = []
 +    }
 +
++    /// Forget the remembered outputs after an MLX error, without running what is left of them.
++    /// Call it when nothing uses the outputs of the failed step any more.
++    public func discardPending() {
++        Stream.gpu.synchronize()
++        pending = []
++    }
++
 +    fileprivate func addPending(_ output: MLXArray) {
 +        pending.append(output)
 +    }
@@ -203,6 +210,7 @@ index 0000000..2965cc7
 +        guard picks.count == indices.size, picks.allSatisfy({ $0 < slotOfExpert.count }) else {
 +            return Array(repeating: 0, count: indices.size)
 +        }
++        streaming.statistics.used += Set(picks).count
 +        return picks
 +    }
 +
@@ -214,7 +222,6 @@ index 0000000..2965cc7
 +        precondition(experts.count <= count, "a step needs more experts than there are slots")
 +        var missing = [Int]()
 +        for expert in experts {
-+            streaming.statistics.used += 1
 +            if let slot = slotOfExpert[expert] {
 +                lastUse[slot] = step
 +            } else {

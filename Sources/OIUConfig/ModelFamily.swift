@@ -104,6 +104,8 @@ public protocol ModelFamily: Sendable {
     var int8PrefillPaths: Set<Int8PrefillPath> { get }
     /// Whether `kv_bits = 8` needs the speed patches, because only their kernels read 8-bit rows for this family.
     var eightBitCacheNeedsSpeedPatches: Bool { get }
+    /// Whether `expert_memory_gb` works for this family.
+    var streamsExperts: Bool { get }
     /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
     var hasSlidingWindowLayers: Bool { get }
 
@@ -173,6 +175,9 @@ extension ModelFamily {
 
     /// Most families read an 8-bit cache with MLX's own attention.
     public var eightBitCacheNeedsSpeedPatches: Bool { false }
+
+    /// Most families keep all of their weights in memory.
+    public var streamsExperts: Bool { false }
 
     /// Default families do not require sliding-window snapshot handling beyond standard `KVCache.isTrimmable`.
     public var hasSlidingWindowLayers: Bool { false }

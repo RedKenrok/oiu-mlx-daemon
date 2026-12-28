@@ -496,10 +496,10 @@ index 7fcebf7..10701d5 100644
      }
 diff --git a/Tests/MLXLMTests/ExpertStreamingTests.swift b/Tests/MLXLMTests/ExpertStreamingTests.swift
 new file mode 100644
-index 0000000..3b0afe3
+index 0000000..d303ed7
 --- /dev/null
 +++ b/Tests/MLXLMTests/ExpertStreamingTests.swift
-@@ -0,0 +1,200 @@
+@@ -0,0 +1,222 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -662,6 +662,28 @@ index 0000000..3b0afe3
 +        }
 +        assertSame(
 +            try run(load(slots: Self.expertsPerToken)), try run(load(slots: nil)), "queued")
++    }
++
++    /// After an error, the next step does not depend on the outputs that were left behind.
++    func testDiscardedOutputsDoNotChangeTheNextStep() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let model = try load(slots: Self.expertsPerToken)
++        let abandoned = try model.newCache(parameters: nil)
++        _ = model(MLXArray(0 ..< Int32(64)).reshaped(1, 64), cache: abandoned)
++        try XCTUnwrap(expertStreaming(of: model)).discardPending()
++        assertSame(try logits(model), try logits(load(slots: nil)), "after discarding")
++    }
++
++    /// An expert counts once per layer and step, also when the step runs in several parts.
++    func testStatisticsCountEachExpertOnce() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let model = try load(slots: Self.expertsPerToken)
++        let cache = try model.newCache(parameters: nil)
++        eval(model(MLXArray(0 ..< Int32(16)).reshaped(1, 16), cache: cache))
++        let statistics = try XCTUnwrap(expertStreaming(of: model)).statistics
++        XCTAssertGreaterThan(statistics.used, 0)
++        XCTAssertLessThanOrEqual(
++            statistics.used, model.expertStreamingLayers.count * Self.experts)
 +    }
 +
 +    /// Only the slots are in memory, and memory for every expert turns streaming off.

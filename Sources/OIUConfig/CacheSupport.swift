@@ -285,7 +285,9 @@ public enum CalibrationMetadata {
                 reasons.append("kv_bits is \(model.kvBits ?? 16) (calibrated with \(recordedKVBits))")
             }
             // A record from before this setting was made with all experts in memory.
-            if (expertMemoryGB ?? 0) != model.expertMemoryGB {
+            if (expertMemoryGB ?? 0) != model.expertMemoryGB,
+                ModelFamilyRegistry.detect(in: URL(fileURLWithPath: model.model)).streamsExperts
+            {
                 reasons.append(
                     "expert_memory_gb is \(model.expertMemoryGB) (calibrated with \(expertMemoryGB ?? 0))")
             }

@@ -132,7 +132,14 @@ extension EngineActor {
                 let expertsBefore = streaming?.statistics ?? .init()
                 let handlerBefore = streaming?.onReadFailure
                 streaming?.onReadFailure = { failure.record($0) }
-                defer { streaming?.onReadFailure = handlerBefore }
+                defer {
+                    streaming?.onReadFailure = handlerBefore
+                    // The next request would otherwise finish the work of this one, which can fail again and keeps its memory.
+                    if let streaming, failure.message != nil {
+                        streaming.discardPending()
+                        Memory.clearCache()
+                    }
+                }
             #endif
             let lease = try cache.lease(
                 tokens: prompt.cacheKeys, key: request.promptCacheKey,

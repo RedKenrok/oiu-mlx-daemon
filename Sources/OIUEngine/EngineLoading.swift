@@ -413,7 +413,7 @@ extension Engine {
                     "expert_memory_gb needs the speed patches; this build keeps all experts in memory",
                     category: .engine)
             #else
-                configuration.expertMemoryBytes = Int(expertMemoryGB * 1e9)
+                configuration.expertMemoryBytes = Int(exactly: (expertMemoryGB * 1e9).rounded()) ?? .max
             #endif
         }
         return configuration

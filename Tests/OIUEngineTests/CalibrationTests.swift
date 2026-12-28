@@ -173,4 +173,31 @@ struct CalibrationTests {
         let reasons = record.mismatches(for: model, workingSetBytes: 20_000_000_000, currentFingerprint: "deadbeef")
         #expect(reasons.count == 4)
     }
+
+    /// `expert_memory_gb` makes a calibration out of date only for a model that can stream its experts.
+    @Test func expertMemoryOnlyMattersForModelsThatStream() throws {
+        let record = Calibration.Record(
+            contextWindow: 65_536, largestPrompt: 70_000, workingSetBytes: 24_000_000_000)
+        for (type, count) in [("qwen4_moe", 1), ("qwen3_5", 0)] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-\(UUID().uuidString)")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            try Data(#"{"model_type":"\#(type)"}"#.utf8).write(to: directory.appendingPathComponent("config.json"))
+            var model = Configuration()
+            model.model = directory.path
+            model.expertMemoryGB = 6
+            #expect(
+                record.mismatches(for: model, workingSetBytes: nil, currentFingerprint: nil).count == count,
+                "\(type)")
+        }
+    }
+
+    /// A size in bytes instead of GB asks for more than any model needs, and must not end the process.
+    @Test func hugeExpertMemoryDoesNotOverflow() {
+        let directory = FileManager.default.temporaryDirectory
+        let configuration = Engine.modelConfiguration(directory: directory, expertMemoryGB: 1e300)
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            #expect(configuration.expertMemoryBytes == .max)
+        #endif
+    }
 }
