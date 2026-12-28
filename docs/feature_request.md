@@ -36,10 +36,6 @@ oiu does not offer its patches to mlx-swift-lm or MLX for now. mlx-swift-lm's po
 - **Sleep.** The Mac sleeps at the login window, because sleep settings of the user's own programs stop at logout. Should `install` check `pmset` and warn, or leave sleep to the user?
 - **Commands.** `status`, `unload`, `logs` and `uninstall` look in the user's `gui/UID` domain. A system job needs them to look in `system` too, and `install` would write to `/Library/LaunchDaemons`, which belongs to root.
 
-### Loading the tokenizer and the model at the same time
-
-The first Qwen4 request loads the tokenizer for about 0.7 s, and then the model for about 5 s ([performance](technical/performance.md#loading-and-unloading-qwen4)). Side by side, the tokenizer would add no time. Open questions: a request that is refused after rendering, for example because its prompt is too long, would then load the model for nothing, and the tokenizer could instead stay in memory after an idle unload.
-
 ### Bonjour TXT records
 
 Clients on the network could read the version, the APIs and whether TLS is on from the Bonjour advertisement. launchd advertises the socket (`tls.bonjour`) while no daemon runs, but its `Bonjour` key only takes service names, not TXT records. A daemon that registers its own record is only visible while it runs, which hides oiu exactly when it is idle. So this waits for a way to attach TXT records to launchd's advertisement, or for a reason to accept the gap.

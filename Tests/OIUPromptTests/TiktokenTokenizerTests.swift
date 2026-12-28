@@ -156,6 +156,27 @@ struct TiktokenTokenizerTests {
         #expect(first.encode(text: text, addSpecialTokens: false) == second.encode(text: text, addSpecialTokens: false))
     }
 
+    /// Derives the tokenizer again when its stored file is cut off or holds something other than an object.
+    @Test(arguments: ["{\"model\": {\"vocab\"", "[1, 2]", ""])
+    func rebuildsDamagedCacheFile(damage: String) throws {
+        let root = try Self.makeTiktokenCheckpoint()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("TestTiktoken")
+        let cacheDirectory = root.appendingPathComponent("cache")
+        let text = "<|im_start|>hello world<|im_end|>"
+        let expected = try TiktokenTokenizer.deriveTokenizer(from: folder, cacheDirectory: cacheDirectory)
+            .encode(text: text, addSpecialTokens: false)
+        let tokenizers = cacheDirectory.appendingPathComponent("tokenizers")
+        let name = try #require(try FileManager.default.contentsOfDirectory(atPath: tokenizers.path).first)
+        let cacheFile = tokenizers.appendingPathComponent(name)
+        let stored = try Data(contentsOf: cacheFile)
+        try Data(damage.utf8).write(to: cacheFile)
+
+        let rebuilt = try TiktokenTokenizer.deriveTokenizer(from: folder, cacheDirectory: cacheDirectory)
+        #expect(rebuilt.encode(text: text, addSpecialTokens: false) == expected)
+        #expect(try Data(contentsOf: cacheFile).count == stored.count)
+    }
+
     /// Parses scalar, quoted, inline-list, and block-list `base_model` fields and picks only `.jinja` templates.
     @Test func parsesBaseModelAndSelectsOnlyJinjaTemplate() {
         let scalar = "---\nbase_model: Qwen/Qwen4-35B-A3B\n---\nBody"

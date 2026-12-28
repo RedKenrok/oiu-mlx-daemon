@@ -370,9 +370,9 @@ public struct ModelCatalog: Sendable {
     /// need that token, because its state becomes the vector. Chat tokenizers do not add one, because
     /// it would end the text that the model must continue.
     private static func tokenizerAppendsToken(_ folder: URL) -> Bool {
-        guard let data = try? Data(contentsOf: folder.appendingPathComponent("tokenizer.json")),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let postProcessor = root["post_processor"] as? [String: Any]
+        // Every daemon start checks this, so it must not parse the whole vocabulary.
+        let file = folder.appendingPathComponent("tokenizer.json")
+        guard let postProcessor = JSONFieldReader.value(of: "post_processor", in: file) as? [String: Any]
         else { return false }
         let steps = (postProcessor["processors"] as? [[String: Any]]) ?? [postProcessor]
         return steps.contains { step in

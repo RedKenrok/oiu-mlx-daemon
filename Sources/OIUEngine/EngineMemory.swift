@@ -4,6 +4,7 @@ import MLXLMCommon
 import OIUConfig
 import OIUPrompt
 import OIUProtocol
+import os
 
 /// Single process-wide serial dispatch queue used as the custom Swift concurrency executor for
 /// `EngineActor` and `MLXProcessSettings` so all MLX operations and process-wide MLX limits
@@ -24,10 +25,19 @@ public actor MLXProcessSettings {
         MLXSerialExecutor.queue.asUnownedSerialExecutor()
     }
 
-    /// MLX's initial memory limit read once at startup so model switches never compound raises.
-    let baselineMemoryLimit: Int
-    /// MLX's initial buffer pool limit read once at startup so model switches start clean.
-    let defaultBufferCacheLimit: Int
+    /// MLX's own limits, before oiu changes one of them.
+    private struct InitialLimits {
+        let memory: Int
+        let bufferCache: Int
+    }
+
+    /// Filled by the first use, which comes before the first change. Reading a limit starts Metal and loads MLX's kernels, about 50 MB that a daemon without a model does not need.
+    private let initialLimits = OSAllocatedUnfairLock<InitialLimits?>(initialState: nil)
+    private let readInitialLimits: @Sendable () -> InitialLimits
+    /// MLX's initial memory limit, so that model switches never compound raises.
+    nonisolated var baselineMemoryLimit: Int { loadInitialLimits().memory }
+    /// MLX's initial buffer pool limit, so that model switches start clean.
+    nonisolated var defaultBufferCacheLimit: Int { loadInitialLimits().bufferCache }
     private var wiredTicket: WiredMemoryTicket?
     private let writeMemoryLimit: @Sendable (Int) -> Void
     private let writeBufferCacheLimit: @Sendable (Int) -> Void
@@ -37,21 +47,30 @@ public actor MLXProcessSettings {
 
     /// Creates a process-wide MLX settings controller, allowing tests to inject fake hooks.
     init(
-        readMemoryLimit: @Sendable () -> Int = { Memory.memoryLimit },
-        readBufferCacheLimit: @Sendable () -> Int = { Memory.cacheLimit },
+        readMemoryLimit: @escaping @Sendable () -> Int = { Memory.memoryLimit },
+        readBufferCacheLimit: @escaping @Sendable () -> Int = { Memory.cacheLimit },
         writeMemoryLimit: @escaping @Sendable (Int) -> Void = { Memory.memoryLimit = $0 },
         writeBufferCacheLimit: @escaping @Sendable (Int) -> Void = { Memory.cacheLimit = $0 },
         clearCache: @escaping @Sendable () -> Void = { Memory.clearCache() },
         startWired: (@Sendable (Int) async -> Int)? = nil,
         releaseWired: (@Sendable () async -> Void)? = nil
     ) {
-        self.baselineMemoryLimit = readMemoryLimit()
-        self.defaultBufferCacheLimit = readBufferCacheLimit()
+        self.readInitialLimits = { InitialLimits(memory: readMemoryLimit(), bufferCache: readBufferCacheLimit()) }
         self.writeMemoryLimit = writeMemoryLimit
         self.writeBufferCacheLimit = writeBufferCacheLimit
         self.clearCacheAction = clearCache
         self.startWiredAction = startWired
         self.releaseWiredAction = releaseWired
+    }
+
+    /// Reads both limits together on the first call, and returns the same values afterwards.
+    private nonisolated func loadInitialLimits() -> InitialLimits {
+        initialLimits.withLock { limits in
+            if let limits { return limits }
+            let read = readInitialLimits()
+            limits = read
+            return read
+        }
     }
 
     /// Starts or releases the process's wired memory ticket according to `enabled`.

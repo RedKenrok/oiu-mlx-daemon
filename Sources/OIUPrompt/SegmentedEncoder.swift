@@ -50,12 +50,12 @@ final class SegmentedEncoder: Sendable {
     /// and standard special tokens reported by `tokenizer`.
     static func collectAddedTokenIds(in modelDirectory: URL, tokenizer: any PromptTokenizer) -> Set<Int> {
         var ids: Set<Int> = []
-        if let data = try? Data(contentsOf: modelDirectory.appending(path: "tokenizer.json")),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let addedTokens = root["added_tokens"] as? [[String: Any]]
+        // The whole vocabulary is in this file, and `JSONSerialization` takes much longer to read it.
+        if let root = try? HubApi.shared.configuration(fileURL: modelDirectory.appending(path: "tokenizer.json")),
+            let addedTokens = root.dictionary()?["added_tokens"]?.array()
         {
             for entry in addedTokens {
-                if let id = entry["id"] as? Int {
+                if let id = entry.dictionary()?["id"]?.integer() {
                     ids.insert(id)
                 }
             }
