@@ -10,7 +10,7 @@ abs_output=$(cd "$output_dir" && pwd)
 # The scheme and the optimisation level match `make test`. Other settings would make Xcode compile
 # all of MLX again each time the two commands take turns.
 TEST_RUNNER_OIU_WRITE_TINY_CHECKPOINTS="$abs_output" \
-    xcodebuild -scheme oiu-Package -destination platform=macOS -derivedDataPath .build/xcode \
+    xcodebuild -scheme oiu-Package -destination platform=macOS -derivedDataPath .build/xcode-tests \
     -skipPackagePluginValidation -skipMacroValidation GCC_OPTIMIZATION_LEVEL=2 \
     -only-testing:OIUEngineTests/TinyCheckpointExportTests test
 

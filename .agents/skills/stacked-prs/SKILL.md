@@ -1,6 +1,6 @@
 ---
 name: stacked-prs
-description: Open, update and repair pull requests that build on each other. Use when work needs a branch that is not merged yet, when a pull request below another one was merged, or when a pull request has a merge conflict.
+description: Use when work needs a branch that is not merged yet, when you open a pull request on top of another one, when a pull request below another one was merged, or when a pull request has a merge conflict.
 ---
 
 # Stacked pull requests

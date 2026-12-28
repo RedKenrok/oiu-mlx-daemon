@@ -1,6 +1,6 @@
 ---
 name: release
-description: Publish or retry an oiu release from this Mac with `make publish`. Use only when the user explicitly asks to release or retry a release; never tag or publish on your own initiative.
+description: Use only when the user explicitly asks to publish or retry an oiu release. Never use it to tag or publish on your own initiative.
 ---
 
 # Releasing oiu
