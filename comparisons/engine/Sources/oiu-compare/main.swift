@@ -4,6 +4,7 @@ import MLX
 import MLXLLM
 import MLXLMCommon
 import MLXVLM
+import Metal
 import OrderedCollections
 import Tokenizers
 
@@ -453,6 +454,107 @@ func gpuWait(_ arguments: Arguments) {
     }
 }
 
+/// How the CPU gets a result of every step, in `eventWait`.
+enum StepWait: String, CaseIterable {
+    /// Never. All steps are in one command buffer.
+    case together
+    /// Each step has a command buffer, and the CPU waits for it to end before it sends the next one.
+    case buffers
+    /// All steps are sent at once. After each step the GPU signals a shared event, and waits until the CPU has answered.
+    case event
+    /// The same, but the CPU checks the event in a loop and does not sleep.
+    case spinning
+}
+
+/// Runs chains of 28 and 40 GPU steps in plain Metal, in each way of `StepWait`, and prints the extra time per step. It shows what a wait costs when the command buffers do not have to end. "work" sets the length of a step.
+func eventWait(_ arguments: Arguments) throws {
+    let source = """
+        #include <metal_stdlib>
+        using namespace metal;
+        kernel void step(device float* values [[buffer(0)]], constant uint& work [[buffer(1)]], uint index [[thread_position_in_grid]]) {
+            float value = values[index];
+            for (uint round = 0; round < work; round++) { value = fma(value, 0.999f, 0.001f); }
+            values[index] = value;
+        }
+        """
+    let device = MTLCreateSystemDefaultDevice()!
+    let queue = device.makeCommandQueue()!
+    let pipeline = try device.makeComputePipelineState(
+        function: device.makeLibrary(source: source, options: nil).makeFunction(name: "step")!)
+    let count = 1 << 16
+    let values = device.makeBuffer(length: count * 4, options: .storageModeShared)!
+    var work = UInt32(arguments.int("work", default: 4000))
+    /// Adds one step to a command buffer.
+    func encode(_ buffer: MTLCommandBuffer) {
+        let encoder = buffer.makeComputeCommandEncoder()!
+        encoder.setComputePipelineState(pipeline)
+        encoder.setBuffer(values, offset: 0, index: 0)
+        encoder.setBytes(&work, length: 4, index: 1)
+        encoder.dispatchThreads(
+            MTLSize(width: count, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: 256, height: 1, depth: 1))
+        encoder.endEncoding()
+    }
+    var sum: Float = 0
+    /// Reads one value of the last step, as the picks of a router would be read.
+    func read() { sum += values.contents().load(as: Float.self) }
+    for steps in [28, 40] {
+        /// The median time of one chain.
+        func time(_ wait: StepWait) -> Double {
+            var times: [Double] = []
+            for round in 0 ..< 60 {
+                let before = ContinuousClock.now
+                var buffer = queue.makeCommandBuffer()!
+                switch wait {
+                case .together:
+                    for _ in 0 ..< steps { encode(buffer) }
+                    buffer.commit()
+                case .buffers:
+                    for step in 0 ..< steps {
+                        encode(buffer)
+                        buffer.commit()
+                        guard step < steps - 1 else { break }
+                        buffer.waitUntilCompleted()
+                        read()
+                        buffer = queue.makeCommandBuffer()!
+                    }
+                case .event, .spinning:
+                    let event = device.makeSharedEvent()!
+                    for step in 0 ..< steps {
+                        encode(buffer)
+                        guard step < steps - 1 else { break }
+                        buffer.encodeSignalEvent(event, value: UInt64(2 * step + 1))
+                        buffer.encodeWaitForEvent(event, value: UInt64(2 * step + 2))
+                    }
+                    buffer.commit()
+                    for step in 0 ..< steps - 1 {
+                        let value = UInt64(2 * step + 1)
+                        if wait == .spinning {
+                            while event.signaledValue < value {}
+                        } else {
+                            guard event.wait(untilSignaledValue: value, timeoutMS: 10_000) else { fatalError("the GPU did not answer") }
+                        }
+                        read()
+                        event.signaledValue = value + 1
+                    }
+                }
+                buffer.waitUntilCompleted()
+                guard buffer.status == .completed else { fatalError("the GPU failed: \(String(describing: buffer.error))") }
+                if round >= 10 { times.append(milliseconds(before.duration(to: .now))) }
+            }
+            return times.sorted()[times.count / 2]
+        }
+        let together = time(.together)
+        for wait in StepWait.allCases {
+            let total = time(wait)
+            print(
+                String(
+                    format: "{\"steps\":%d,\"wait\":\"%@\",\"total_ms\":%.3f,\"extra_ms_per_step\":%.4f}", steps, wait.rawValue,
+                    total, (total - together) / Double(steps)))
+        }
+    }
+    guard sum.isFinite else { fatalError("the steps gave no number") }
+}
+
 /// Times every dense product of the layers in "layers" (such as "0,3") on random prompt rows, for each
 /// row count in "rows", and prints one JSON line per product. It reads only those tensors, so it
 /// needs little memory. Run it with `MLX_ENABLE_INT8_QMM=1` to time MLX's 8-bit products, on an MLX
@@ -545,6 +647,7 @@ case "sequence": try await sequence(arguments)
 case "products": try products(arguments)
 case "ssd-read": try ssdRead(arguments)
 case "gpu-wait": gpuWait(arguments)
+case "event-wait": try eventWait(arguments)
 case "sampler": sampler(arguments)
-default: print("usage: oiu-compare render|logits|sequence|products|ssd-read|gpu-wait|sampler --name value ...")
+default: print("usage: oiu-compare render|logits|sequence|products|ssd-read|gpu-wait|event-wait|sampler --name value ...")
 }
