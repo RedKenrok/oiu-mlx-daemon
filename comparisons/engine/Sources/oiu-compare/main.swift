@@ -529,7 +529,12 @@ func eventWait(_ arguments: Arguments) throws {
                     for step in 0 ..< steps - 1 {
                         let value = UInt64(2 * step + 1)
                         if wait == .spinning {
-                            while event.signaledValue < value {}
+                            var checks = 0
+                            while event.signaledValue < value {
+                                checks += 1
+                                // A failed command buffer never signals. Its status is slower to read than the event, so it is read rarely.
+                                if checks % 1_000_000 == 0, buffer.status == .error { fatalError("the GPU failed: \(String(describing: buffer.error))") }
+                            }
                         } else {
                             guard event.wait(untilSignaledValue: value, timeoutMS: 10_000) else { fatalError("the GPU did not answer") }
                         }

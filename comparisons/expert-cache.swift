@@ -63,10 +63,12 @@ enum Rule: String, CaseIterable {
 struct ExpertMemory {
     let capacity: Int
     let rule: Rule
+    /// How many calls of `use` make one step of the model: one for the memory of a single layer, and one per layer for a shared pool.
+    var callsPerStep = 1
     /// Experts in memory with their score. The lowest score leaves first.
     var resident: [Int: Double] = [:]
     var counts: [Int: Double] = [:]
-    var steps = 0
+    var calls = 0
 
     /// Uses the experts of one step and returns how many were missing. `nextUse` gives the next step that needs an expert.
     mutating func use(_ needed: [Int: Int], step: Int, nextUse: (Int) -> Int) -> Int {
@@ -76,8 +78,8 @@ struct ExpertMemory {
             if resident[expert] == nil { missing += 1 }
             resident[expert] = 0
         }
-        steps += 1
-        if rule == .fadingCount, steps % 4 == 0 { counts = counts.mapValues { $0 * 0.7 } }
+        calls += 1
+        if rule == .fadingCount, calls % (4 * callsPerStep) == 0 { counts = counts.mapValues { $0 * 0.7 } }
         for expert in needed.keys {
             switch rule {
             case .leastRecent: resident[expert] = Double(step)
@@ -113,7 +115,7 @@ func replay(_ recording: Recording, share: Double, rule: Rule, width: Int, share
         position = end
     }
     let slots = Int(Double(expertCount) * share)
-    var memories = Array(repeating: ExpertMemory(capacity: shared ? slots * layerCount : slots, rule: rule), count: shared ? 1 : layerCount)
+    var memories = Array(repeating: ExpertMemory(capacity: shared ? slots * layerCount : slots, rule: rule, callsPerStep: shared ? layerCount : 1), count: shared ? 1 : layerCount)
     var uses: [[Int]] = []
     if rule == .perfect {
         uses = Array(repeating: [], count: layerCount * expertCount)
