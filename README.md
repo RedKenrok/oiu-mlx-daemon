@@ -34,11 +34,11 @@ Each cell holds two runs on the Mac mini (M6, 32 GB) at temperature 0. Higher is
 | Model | Program | Decode: story (tok/s) | Decode: paragraph (tok/s) | Decode: edit (tok/s) | Prefill, about 21,000 tokens (tok/s) | Agent turn (s) | Memory |
 |---|---|---|---|---|---|---|---|
 | Qwen4-35B-A3B-oQ4e-mtp | oiu | 54.5 / 56.5 | 57.9 / 61.3 | 109.7 / 109.5 | 1,586 / 1,581 | 0.76 / 0.88 | 22 GB |
-| | oiu without speed patches | 56.0 / 55.8 | 52.1 / 53.6 | 62.3 / 62.3 | 1,155 / 1,162 | 1.10 / 1.07 | 22 GB |
+| | oiu without speed patches | 56.0 / 55.8 | 52.1 / 53.6 | 62.3 / 62.1 | 1,155 / 1,162 | 1.10 / 1.07 | 22 GB |
 | | oMLX | 57.4 / 57.1 | 57.9 / 58.0 | 100.2 / 103.2 | 1,640 / 1,625 | 0.99 / 1.00 | 23 GB |
-| Qwen3.8-27B-OptiQ-4bit | oiu | 12.7 / 12.7 | 13.9 / 14.1 | 44.0 / 44.1 | 248 / 249 | 4.58 / 4.38 | 21 GB |
-| | oiu without speed patches | 12.0 / 12.0 | 12.2 / 12.2 | 13.6 / 13.6 | 245 / 246 | 4.64 / 4.61 | 21 to 22 GB |
-| | oMLX | 8.1 / 8.1 | 8.0 / 8.0 | 8.0 / 7.9 | 283 / 278 | 4.15 / 4.15 | 22 GB |
+| Qwen3.8-27B-OptiQ-4bit | oiu | 12.7 / 12.7 | 13.9 / 14.1 | 44.0 / 44.1 | 248 / 249 | 4.74 / 4.80 | 21 GB |
+| | oiu without speed patches | 12.0 / 12.0 | 12.2 / 12.2 | 13.6 / 13.6 | 245 / 246 | 4.98 / 4.95 | 21 to 22 GB |
+| | oMLX | 8.1 / 8.1 | 8.0 / 8.0 | 8.0 / 7.9 | 283 / 278 | 4.20 / 4.22 | 22 GB |
 
 - **Where oiu is ahead.** Qwen3.8 decodes 1.6 to 5.5 times as fast. On Qwen4, file edits are 6 to 10% faster and agent turns 11 to 24% shorter. oMLX does not load the draft head of this Qwen3.8 checkpoint.
 - **Where oMLX is ahead.** It reads long prompts faster on both models, and agent turns on Qwen3.8.

@@ -30,18 +30,20 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | mlx-lm | 0.32.2 with MLX 0.32.5 (Homebrew) on the MacBook Air (M1, 8 GB), 0.32.3.dev8 (from oMLX) on the Mac mini (M6, 32 GB) |
 | oMLX | 0.8.6rc1 for speed, 0.8.8 for image and embedding answers, 0.8.9 for expert streaming |
 
-Most runs use these requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, an **edit** that makes four changes in a 154-line Swift file without reasoning and writes the whole file, and a **copy** that returns a 160-line file without any change. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
+Most runs use these requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, an **edit** that makes four changes in a 154-line Swift file without reasoning and writes the whole file, and a **copy**, which asks to rename a variable that the shown 160-line file does not contain, so the model repeats the file until the limit of 1,200 tokens. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
 
 ## Qwen4 on the Mac mini (M6, 32 GB)
 
-Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. The oMLX numbers use the same requests and the same Mac, on another day.
+Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. The oMLX numbers use the same requests and the same Mac, on another day and with version 0.8.6rc1. The edit row is from 28 December 2026 for both programs, with oMLX 0.8.9:
 
 | Request | oiu (tok/s) | oMLX (tok/s) |
 |---|---|---|
 | Story | 55.3 | 53.5 to 57.1 |
 | Paragraph | 61.0 | 45.1 to 52.5 |
-| Edit (28 December 2026) | 109.5 to 109.7 | 100.2 to 103.2 |
+| Edit | 109.5 to 109.7 | 100.2 to 103.2 |
 | Copy | 129.8 | 118.8 to 119.0 |
+
+oMLX 0.8.9 ends the copy after 291 tokens, at 60.2 to 61.1 tok/s.
 
 - **It fits.** The model loads in 5.0 to 5.5 s, after about 0.7 s for the tokenizer ([details](#loading-and-unloading-qwen4)), and takes 20 GB. The peak is 23 to 24 GB with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file. Without the file-backed table, the footprint reaches 31 GB within 5 seconds.
 - **Agent turns are level with oMLX on most turns.** With the same prompts, the session decoded at 48 to 99 tokens per second in oiu and at 57 to 105 in oMLX. oMLX is 13% faster on the change turn and 2 to 5% on the rewrite.
@@ -517,8 +519,8 @@ The main agent did not compact its context in either run. The difference in time
 
 The [README](../../README.md#performance) compares oiu, oiu with only the required patches (`PATCH_SET=required`) and oMLX on two models. `comparisons/readme-bench.sh` measured every row with two server starts:
 
-- **Programs.** oiu from commit `4f09433`, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0. The edits and the Qwen4 agent turns use oiu from commit `b1a71d6`.
-- **Dates.** The edits and the Qwen4 agent turns are from 28 December 2026. The other Qwen4 numbers of the two oiu rows are from 25 December 2026, and everything else is from 27 December 2026.
+- **Programs.** oiu from commit `4f09433`, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0. The edits and the agent turns use oiu from commit `b1a71d6`.
+- **Dates.** The edits and the agent turns are from 28 December 2026. The other Qwen4 numbers of the two oiu rows are from 25 December 2026, and everything else is from 27 December 2026.
 - **Prompts.** The long prompt has 20,075 to 25,716 tokens, depending on the model and the run. The agent turn is the time to the first token of the second turn of the agent session. Memory is the footprint after the long prompt. When an answer stops inside a tool call, no text shows when the first token was ready. The time then comes from the log of the server.
 
 What the speed patches add:
