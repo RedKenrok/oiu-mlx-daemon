@@ -92,6 +92,11 @@ extension Server {
         // Only a generation with the MTP head drafts, so the field is left out otherwise.
         if summary.draftedTokens > 0 { line += " drafts=\(summary.acceptedDraftTokens)/\(summary.draftedTokens)" }
         if summary.copiedTokens > 0 { line += " copies=\(summary.acceptedCopiedTokens)/\(summary.copiedTokens)" }
+        if summary.usedExperts > 0 {
+            line += String(
+                format: " expert_reads=%d/%d expert_read_gb=%.2f", summary.readExperts, summary.usedExperts,
+                Double(summary.expertBytesRead) / 1e9)
+        }
         if let note { line += " (\(note))" }
         log(line)
     }

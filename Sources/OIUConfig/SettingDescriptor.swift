@@ -366,6 +366,14 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .restartDaemon,
             purpose: "Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto."),
         SettingDescriptor(
+            key: "expert_memory_gb", flag: "expert-memory-gb", valueType: .double(min: 0, max: nil),
+            defaultDisplay: "0",
+            defaultValue: { Configuration().expertMemoryGB }, scopes: [.global, .profile], group: .tuning,
+            reloadBehavior: .restartDaemon,
+            purpose:
+                "Memory in GB for the routed experts of a Qwen4 model; the others are read from the SSD when needed, which is slower. Zero keeps all in memory."
+        ),
+        SettingDescriptor(
             key: "wire_memory", flag: "wire-memory", valueType: .bool, defaultDisplay: "true",
             defaultValue: { Configuration().wireMemory }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,

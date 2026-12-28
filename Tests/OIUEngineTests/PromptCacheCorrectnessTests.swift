@@ -126,6 +126,10 @@ struct PromptCacheCorrectnessTests {
     /// render. `oiu models template` saves the published template, and its path goes here.
     static let testChatTemplate = ProcessInfo.processInfo.environment["OIU_TEST_CHAT_TEMPLATE"]
 
+    /// The `expert_memory_gb` that OIU_TEST_EXPERT_MEMORY_GB sets, to run every test with streamed experts.
+    static let testExpertMemoryGB =
+        ProcessInfo.processInfo.environment["OIU_TEST_EXPERT_MEMORY_GB"].flatMap(Double.init) ?? 0
+
     /// Loads the model that OIU_TEST_MODEL names, with a renderer for its chat template.
     ///
     /// It loads as the daemon does. Qwen4 keeps its lookup tables in the checkpoint file
@@ -135,8 +139,8 @@ struct PromptCacheCorrectnessTests {
         let directory = URL(fileURLWithPath: path)
         let container = try await loadModelContainer(
             from: LocalFilesOnly(), using: TransformersTokenizerLoader(),
-            configuration: ModelConfiguration(
-                directory: directory, embeddingStorage: Engine.embeddingStorage(for: directory)))
+            configuration: Engine.modelConfiguration(directory: directory, expertMemoryGB: testExpertMemoryGB))
+        await Engine.prepareExpertStreaming(container, requested: testExpertMemoryGB > 0)
         let backed = try await container.memory().backed
         await MLXProcessSettings.shared.applyBackedTablesLimit(backedTableBytes: backed)
         let rawTokenizer = await container.tokenizer
@@ -274,6 +278,7 @@ struct PromptCacheCorrectnessTests {
         var configuration = Configuration()
         configuration.model = modelPath
         configuration.chatTemplate = Self.testChatTemplate
+        configuration.expertMemoryGB = Self.testExpertMemoryGB
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-mtp-correct-\(UUID().uuidString)").path
@@ -365,6 +370,7 @@ struct PromptCacheCorrectnessTests {
         var configA = Configuration()
         configA.model = modelPath
         configA.chatTemplate = Self.testChatTemplate
+        configA.expertMemoryGB = Self.testExpertMemoryGB
         configA.cacheDirectory = tempRoot.appendingPathComponent("cache").path
         configA.ssdCacheGB = 0
         configA.keepWarmSeconds = 0
@@ -473,6 +479,7 @@ struct PromptCacheCorrectnessTests {
         var configuration = Configuration()
         configuration.model = modelPath
         configuration.chatTemplate = Self.testChatTemplate
+        configuration.expertMemoryGB = Self.testExpertMemoryGB
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-seed-\(UUID().uuidString)").path
@@ -510,8 +517,11 @@ struct PromptCacheCorrectnessTests {
         raw.messages = []
         raw.rawPrompt = try renderer.renderText(chat)
         let chatPrompt = try renderer.render(chat)
-        let rawPrompt = try renderer.render(raw)
+        var rawPrompt = try renderer.render(raw)
         #expect(rawPrompt.tokens == chatPrompt.tokens)
+        // The two store the cache at other places, which splits the prompt into other chunks. On a real model, the rounding of those can change the answer.
+        rawPrompt.snapshotPoints = chatPrompt.snapshotPoints
+        rawPrompt.resumeLength = chatPrompt.resumeLength
         let chatAnswer = try await Self.generate(chat, prompt: chatPrompt, on: engine)
         await engine.releaseCaches()
         let rawAnswer = try await Self.generate(raw, prompt: rawPrompt, on: engine)
@@ -536,6 +546,7 @@ struct PromptCacheCorrectnessTests {
         var configuration = Configuration()
         configuration.model = modelPath
         configuration.chatTemplate = Self.testChatTemplate
+        configuration.expertMemoryGB = Self.testExpertMemoryGB
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-budget-\(UUID().uuidString)").path

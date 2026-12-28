@@ -38,6 +38,7 @@ The daemon mostly connects parts that mlx-swift-lm already has, and fills the ga
 | Socket activation, idle exit | Built in the daemon | [Architecture](architecture.md#start-and-exit) |
 | Cache across conversations and on SSD | Internal to the package | The daemon has its own [turn cache](architecture.md#turn-cache) and [SSD cache](architecture.md#ssd-cache) on public interfaces: `state`, `metaState`, `restore` and `MLX.save`. |
 | N-gram offload for Qwen4 | Patched here (`qwen4/ngram-shards-file-backed`); it costs about 1.4 ms per decode step and 1.5% of a prefill with a cold file cache. Its markdown file, [ngram-shards-file-backed.md](../../patches/mlx-swift-lm/qwen4/ngram-shards-file-backed.md), can be offered upstream; nothing has been posted | [Patches](#patches), [performance](performance.md#a-cold-file-cache) |
+| Some experts in memory, the others on the SSD | Patched here (`common/expert-streaming`, `qwen4/expert-streaming`), for `expert_memory_gb` | [Patches](#patches), [performance](performance.md#expert-streaming-on-qwen4) |
 
 ## Patches
 
@@ -63,6 +64,7 @@ The daemon keeps its changes to mlx-swift-lm as patch files in `patches/mlx-swif
 - On macOS, reading an untouched page of an anonymous mapping costs a page of memory, even when the mapping is read-only: reading 1 GB of one raised the resident size and `phys_footprint` by 1 GB on an M1. The zeros of `mlx/zeros-for-arrays-without-a-buffer` therefore cost what a caller reads of them.
 - SwiftPM does not define `NDEBUG` for a Release build, so MLX's C++ code ran its debug checks, such as `CommandEncoder::verify_graph`, on every operation. `make build` sets it.
 - `swift build` does not compile MLX's Metal shaders, and the program then fails at run time because the `.metallib` file is missing. `xcodebuild` compiles them. The `Makefile` uses it.
+- Streamed experts live in MLX arrays that the CPU overwrites (`ExpertSlots`). MLX does not know about these writes. So every output that reads the slots is remembered, and the CPU waits for all of them before it replaces an expert. Code that uses the routed experts outside `ExpertSlots.use` can read an expert that was just replaced.
 - `loadModel` loads weights lazily. The weights are read during the first forward pass.
 - MLX copies the weights into its own buffers. It does not map the weight files into memory.
 - The daemon passes its own tokenizer loader (`TransformersTokenizerLoader` in `Engine.swift`). It is the same adapter the `MLXHuggingFace` macro generates, written out so the daemon needs neither the macro target nor the Hugging Face downloader.

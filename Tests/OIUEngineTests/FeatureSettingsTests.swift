@@ -31,6 +31,7 @@ struct FeatureSettingsTests {
 
         let defaults = Configuration()
         #expect(defaults.embeddingStorage == .auto)
+        #expect(defaults.expertMemoryGB == 0)
         #expect(defaults.wireMemory == true)
         #expect(defaults.keepWarmSeconds == 300)
         #expect(defaults.ssdCacheGB == 5)
@@ -41,6 +42,7 @@ struct FeatureSettingsTests {
         let toml = """
             models_directory = "\(root.path)"
             embedding_storage = "backed"
+            expert_memory_gb = 6
             wire_memory = false
             keep_warm_seconds = 120
             ssd_cache_gb = 0
@@ -50,6 +52,7 @@ struct FeatureSettingsTests {
 
             [models."SmallModel"]
             embedding_storage = "resident"
+            expert_memory_gb = 2.5
             wire_memory = true
             keep_warm_seconds = 0
             ssd_cache_gb = 4
@@ -67,6 +70,7 @@ struct FeatureSettingsTests {
 
         // LargeModel inherits global TOML settings.
         #expect(large.embeddingStorage == .backed)
+        #expect(large.expertMemoryGB == 6)
         #expect(large.wireMemory == false)
         #expect(large.keepWarmSeconds == 120)
         #expect(large.ssdCacheGB == 0)
@@ -76,6 +80,7 @@ struct FeatureSettingsTests {
 
         // SmallModel overrides every feature setting from its [models."SmallModel"] table.
         #expect(small.embeddingStorage == .resident)
+        #expect(small.expertMemoryGB == 2.5)
         #expect(small.wireMemory == true)
         #expect(small.keepWarmSeconds == 0)
         #expect(small.ssdCacheGB == 4)
@@ -112,6 +117,8 @@ struct FeatureSettingsTests {
 
         for bad in [
             ["embedding_storage": "disk"],
+            ["expert_memory_gb": "-1"],
+            ["expert_memory_gb": "all"],
             ["wire_memory": "yes"],
             ["keep_warm_seconds": "-5"],
             ["ssd_cache_gb": "-1"],
@@ -123,6 +130,7 @@ struct FeatureSettingsTests {
 
         for (key, value) in [
             ("embedding_storage", "invalid"),
+            ("expert_memory_gb", "-1"),
             ("wire_memory", "1"),
             ("keep_warm_seconds", "-1"),
             ("ssd_cache_gb", "-2"),

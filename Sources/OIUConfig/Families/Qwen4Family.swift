@@ -31,6 +31,8 @@ public struct Qwen4Family: ModelFamily, Equatable, Sendable {
     public var int8PrefillPaths: Set<Int8PrefillPath> { [.dense, .experts] }
     /// The sparse attention reads single rows of the cache, which MLX's own attention does not do.
     public var eightBitCacheNeedsSpeedPatches: Bool { true }
+    /// Only this family has its expert layers split at the router (`qwen4/expert-streaming`).
+    public var streamsExperts: Bool { true }
 
     /// Maps `developer` at index 0 to `system`, later `system`/`developer` to `user`, and tool-call
     /// argument JSON strings to ordered objects.

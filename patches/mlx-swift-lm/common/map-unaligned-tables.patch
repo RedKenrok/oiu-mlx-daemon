@@ -207,7 +207,7 @@ diff --git a/Tests/MLXLMTests/Qwen4DecodeHotPathTests.swift b/Tests/MLXLMTests/Q
 index 95a5377..8433458 100644
 --- a/Tests/MLXLMTests/Qwen4DecodeHotPathTests.swift
 +++ b/Tests/MLXLMTests/Qwen4DecodeHotPathTests.swift
-@@ -111,4 +111,94 @@ extension Qwen4MoETests {
+@@ -111,4 +111,97 @@ extension Qwen4MoETests {
              assertBitIdentical(try steps(backed), try steps(resident), "\(bits)-bit shards")
          }
      }
@@ -281,8 +281,11 @@ index 95a5377..8433458 100644
 +                }
 +                XCTAssertEqual(shards.count, backed.model.ngramTables.count)
 +                XCTAssertTrue(shards.allSatisfy(\.readsRowsDirectly))
-+                // A copy would start at a page.
-+                XCTAssertTrue(shards.contains { misalignment($0.weight) != 0 })
++                // A copy would start at a page. The order of the tensors in the file varies, and a
++                // table can be aligned by chance when the offset is even.
++                if offset % 2 == 1 {
++                    XCTAssertTrue(shards.allSatisfy { misalignment($0.weight) != 0 })
++                }
 +                let rows = MLXArray([0, 2, 1, -1])
 +                for (shard, table) in zip(shards, resident.model.ngramTables) {
 +                    assertBitIdentical([shard(rows)], [table(rows)], "offset \(offset)")

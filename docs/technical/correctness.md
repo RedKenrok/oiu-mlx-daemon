@@ -65,4 +65,8 @@ The test also runs the first conversation's entry through the SSD cache into an 
 
 To run the same check on a real conversation, also set `TEST_RUNNER_OIU_TEST_REQUEST` to a request body that a daemon recorded with `record_requests`. The test then reads the conversation up to its last assistant turn into the cache, and compares the cached and fresh reads of the whole request. A long recording takes a few minutes with the 4B model.
 
+### Expert streaming
+
+`expert_memory_gb` must not change a single bit, so its checks compare for equality. `ExpertStreamingTests` in mlx-swift-lm (part of `make test-vendor`) compares the logits of a small Qwen4 checkpoint with some and all experts in memory. For the full model, write the same `logits` run twice, once with `--expert-memory-mb 4540`, and compare the two files with `cmp`. `TEST_RUNNER_OIU_TEST_EXPERT_MEMORY_GB` runs `PromptCacheCorrectnessTests` with streamed experts.
+
 [Performance](performance.md#correctness) has the results. Run `comparisons/compare-logits.swift DIR conv03 conv08` (pointing `DIR` at your local teacher-forcing output folder, for example under the git-ignored `comparisons/out/`) to check a saved run. The script exits with status 1 if any comparison fails.

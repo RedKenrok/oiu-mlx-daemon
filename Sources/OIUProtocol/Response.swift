@@ -98,6 +98,11 @@ public struct GenerationSummary: Sendable {
     /// The part of the drafts that the context copy made, and how many of them the model accepted.
     public var copiedTokens = 0
     public var acceptedCopiedTokens = 0
+    /// With `expert_memory_gb`: the experts that the steps used, counted once per layer and step, how many
+    /// of them came from the SSD, and their size.
+    public var usedExperts = 0
+    public var readExperts = 0
+    public var expertBytesRead = 0
     public var cacheDecision = CacheDecision.miss
     /// What the cache did, for the log line: miss, hit, branch, or disk.
     public var cache: String { cacheDecision.rawValue }

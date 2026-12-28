@@ -208,12 +208,14 @@ public enum CalibrationMetadata {
         public var prefillStepSize: Int? = nil
         public var wireMemory: Bool? = nil
         public var kvBits: Int? = nil
+        public var expertMemoryGB: Double? = nil
 
         /// Creates a calibration record.
         public init(
             contextWindow: Int, largestPrompt: Int, workingSetBytes: Int, date: Date = Date(),
             fingerprint: String? = nil, mtp: Bool? = nil, mtpDrafts: Int? = nil,
-            prefillStepSize: Int? = nil, wireMemory: Bool? = nil, kvBits: Int? = nil
+            prefillStepSize: Int? = nil, wireMemory: Bool? = nil, kvBits: Int? = nil,
+            expertMemoryGB: Double? = nil
         ) {
             self.contextWindow = contextWindow
             self.largestPrompt = largestPrompt
@@ -225,6 +227,7 @@ public enum CalibrationMetadata {
             self.prefillStepSize = prefillStepSize
             self.wireMemory = wireMemory
             self.kvBits = kvBits
+            self.expertMemoryGB = expertMemoryGB
         }
 
         /// The file with the records of all models, keyed by folder name.
@@ -280,6 +283,13 @@ public enum CalibrationMetadata {
             }
             if let recordedKVBits = kvBits, recordedKVBits != (model.kvBits ?? 16) {
                 reasons.append("kv_bits is \(model.kvBits ?? 16) (calibrated with \(recordedKVBits))")
+            }
+            // A record from before this setting was made with all experts in memory.
+            if (expertMemoryGB ?? 0) != model.expertMemoryGB,
+                ModelFamilyRegistry.detect(in: URL(fileURLWithPath: model.model)).streamsExperts
+            {
+                reasons.append(
+                    "expert_memory_gb is \(model.expertMemoryGB) (calibrated with \(expertMemoryGB ?? 0))")
             }
             return reasons
         }

@@ -122,6 +122,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer; faster, with small measured drift). |
 | `prompt_kernels` | `--prompt-kernels` | all that beat MLX on this GPU | live | Enabled Qwen4 prompt-step Metal kernels, comma-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). |
 | `embedding_storage` | `--embedding-storage` | `auto` | restart | Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto. |
+| `expert_memory_gb` | `--expert-memory-gb` | 0 | restart | Memory in GB for the routed experts of a Qwen4 model; the others are read from the SSD when needed, which is slower. Zero keeps all in memory. |
 | `wire_memory` | `--wire-memory` | true | restart | Keep MLX weight and cache buffers wired up to the GPU working set between requests. |
 | `keep_warm_seconds` | `--keep-warm-seconds` | 300 | live | Seconds to keep the GPU awake after the last request; zero disables keep-warm ticks. |
 | `keep_warm_on_battery` | `--keep-warm-on-battery` | true | live | Run keep-warm GPU ticks while the Mac is on battery power. |
@@ -190,6 +191,19 @@ Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance
 | Top tokens with a clear lead that changed, over 128 answer tokens | | 0 |
 | `tools/eval` pass rate | not measured | not measured |
 
+## Expert streaming (`expert_memory_gb`)
+
+A mixture-of-experts model splits part of each layer into many small networks, called experts, and uses only a few of them per token. `expert_memory_gb` keeps at most that many GB of experts in memory. oiu reads the others from the checkpoint file on the SSD when a step needs them. 0 is the default and keeps all experts in memory. A daemon restart applies a change.
+
+Use it to leave memory for other programs or for a longer context. It does not change the answers: a missing expert is always read, and never skipped.
+
+- **It makes the model slower.** [Performance](../technical/performance.md#expert-streaming-on-qwen4) has the speeds. Free memory helps, because macOS keeps recently read experts there. Long prompts lose the most, because one prompt step uses almost every expert.
+- **It covers only the experts.** The rest of the model, the MTP head, the prompt caches and the peak of a step need memory too. All experts of `Qwen4-35B-A3B-oQ4e-mtp` are 18.1 GB.
+- **Every layer keeps the same number of experts,** and the one that was used the longest ago leaves first. A token must find all of its experts in memory, so there is a lower limit: 8 per layer for Qwen4, or 0.6 GB.
+- **Keep the checkpoint on a fast SSD.** Do not change or move its files to another disk while the model is loaded.
+
+It works for Qwen4. For other models, and in a build with `PATCH_SET=required`, the daemon log says that all experts are in memory. When it works, the log says `expert streaming: 64 of 256 experts per layer in memory, 4.5 GB`, and the [log line](#log) of each request has `expert_reads` and `expert_read_gb`. Run `oiu calibrate` again after a change, because the memory that is left for the context changes too.
+
 ## Memory guard
 
 `memory_guard` sets the memory that stays free for macOS and other programs, and what the daemon does on the system's memory pressure events. When a request gets its turn, the daemon counts the free memory: free, inactive, purgeable and speculative pages, plus the tier's share of other programs' active memory (excluding the daemon's own unwired footprint so its weights and prompt caches are not counted as compressible), plus MLX's buffer cache, minus the tier's reserve. macOS compresses memory two to three times, so half of other programs' active memory can go to the compressor without swapping. A prompt whose new tokens do not fit gets 503 `insufficient_memory`. A prompt that cannot fit even with every cached prompt out of memory gets it before it takes a place in the queue.
@@ -221,7 +235,7 @@ It takes 3 to 7 minutes for a large model, and up to 25 minutes when the first e
 
 The daemon scans visible immediate children at startup. A candidate contains `config.json`, at least one `.safetensors` file, and either `tokenizer.json` or `tiktoken.model` with `tokenizer_config.json`. Discovery checks filenames. Loading the selected model checks whether MLX supports it. Names must be unique after applying IDs. A named profile must match a folder. A command-line model selection replaces the file selection.
 
-Each `[models."FOLDER"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `cache_memory_mb`, `ssd_cache_gb`, `mtp`, `mtp_drafts`, `copy_drafts`, `kv_bits`, `int8_prefill`, `prompt_kernels`, `embedding_storage`, `wire_memory`, `keep_warm_seconds`, `keep_warm_on_battery`, `preload` and `model_idle_seconds`. `chat_template` points to a Jinja file for checkpoints whose authors ship Python chat-rendering code instead of a Jinja template. `draft_model` points to a separate MTP drafter folder (such as `Qwen3.8-27B-MTP-4bit`); when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.FOLDER.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table of its folder name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.FOLDER.KEY`. See [the directory example](../getting-started.md#serve-several-models).
+Each `[models."FOLDER"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `cache_memory_mb`, `ssd_cache_gb`, `mtp`, `mtp_drafts`, `copy_drafts`, `kv_bits`, `int8_prefill`, `prompt_kernels`, `embedding_storage`, `expert_memory_gb`, `wire_memory`, `keep_warm_seconds`, `keep_warm_on_battery`, `preload` and `model_idle_seconds`. `chat_template` points to a Jinja file for checkpoints whose authors ship Python chat-rendering code instead of a Jinja template. `draft_model` points to a separate MTP drafter folder (such as `Qwen3.8-27B-MTP-4bit`); when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.FOLDER.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table of its folder name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.FOLDER.KEY`. See [the directory example](../getting-started.md#serve-several-models).
 
 Each value goes through these layers. A later layer wins.
 
@@ -295,6 +309,8 @@ req=req_4f2a8c19e0b1 request queue=0.00s prompt=20510 reused=19870 prefill=6.10s
 | `finish` | `stop`, `length`, `loop` (the response repeated one block of tokens back to back, and the loop detector stopped it; sent to clients as `length` / `max_tokens` with `oiu_stop_detail`) or `tool_calls`. When the client left during generation, the line ends with `(client left)`. |
 | `drafts` | Only with the MTP head: the guessed tokens the model accepted, and all guessed tokens, copies included. |
 | `copies` | Only when a step checked a copy: the copied tokens the model accepted, and the copied tokens. |
+| `expert_reads` | Only with `expert_memory_gb`: the experts that were read from the SSD, and all experts that the steps used, counted once per layer and step. |
+| `expert_read_gb` | Only with `expert_memory_gb`: the GB of experts that were read. |
 | `cache` | `miss` when nothing was reused. `hit` when the request continues a cache entry. `branch` when the request reuses the start of an entry that another conversation, or an earlier form of this one, still needs, so the request works on a copy. `disk` when the request continues an entry read from the SSD cache. |
 
 When the client leaves during generation, the counts and times cover the work up to that point.

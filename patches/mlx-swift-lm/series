@@ -44,3 +44,5 @@ speed common/eight-bit-list-caches.patch
 speed qwen4/8-bit-key-value-cache.patch
 speed common/map-unaligned-tables.patch
 speed common/top-k-from-best-blocks.patch
+speed common/expert-streaming.patch
+speed qwen4/expert-streaming.patch

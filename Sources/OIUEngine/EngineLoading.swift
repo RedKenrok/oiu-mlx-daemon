@@ -181,10 +181,11 @@ extension Engine {
             try await loadModelContainer(
                 from: LocalFilesOnly(),
                 using: TransformersTokenizerLoader(prepared: preparedMLXTokenizer, cacheDirectory: cacheDirectory),
-                configuration: ModelConfiguration(
-                    directory: directory,
-                    embeddingStorage: Engine.embeddingStorage(for: directory, mode: configuration.embeddingStorage)))
+                configuration: Engine.modelConfiguration(
+                    directory: directory, embeddingStorage: configuration.embeddingStorage,
+                    expertMemoryGB: configuration.expertMemoryGB))
         }
+        await Engine.prepareExpertStreaming(container, requested: configuration.expertMemoryGB > 0)
         let weightsLoaded: ContinuousClock.Instant = .now
         let backedTableBytes = try await container.memory().backed
         await settings.applyBackedTablesLimit(backedTableBytes: backedTableBytes)
@@ -397,6 +398,45 @@ extension Engine {
                 Double(workingSetBytes ?? 0) / 1e9,
                 policy == .backed ? "stay in the checkpoint file" : "load into memory", note))
         return policy
+    }
+
+    /// What mlx-swift-lm needs to load `directory`: where its lookup tables stay, and how much memory its
+    /// routed experts may take (`expertMemoryGB`, 0 for all of them).
+    static func modelConfiguration(
+        directory: URL, embeddingStorage mode: EmbeddingStorageMode = .auto, expertMemoryGB: Double = 0
+    ) -> ModelConfiguration {
+        var configuration = ModelConfiguration(
+            directory: directory, embeddingStorage: embeddingStorage(for: directory, mode: mode))
+        if expertMemoryGB > 0 {
+            #if OIU_REQUIRED_PATCHES_ONLY
+                log(
+                    "expert_memory_gb needs the speed patches; this build keeps all experts in memory",
+                    category: .engine)
+            #else
+                configuration.expertMemoryBytes = Int(exactly: (expertMemoryGB * 1e9).rounded()) ?? .max
+            #endif
+        }
+        return configuration
+    }
+
+    /// Logs how many experts stay in memory, and keeps a failed read outside a request from ending the
+    /// process. A request sets its own handler, so that it fails with an error answer.
+    static func prepareExpertStreaming(_ container: ModelContainer, requested: Bool) async {
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            guard requested else { return }
+            await container.perform { context in
+                guard let streaming = expertStreaming(of: context.model) else {
+                    log("expert_memory_gb is not used: all experts of this model are in memory", category: .engine)
+                    return
+                }
+                streaming.onReadFailure = { log($0, category: .engine) }
+                log(
+                    String(
+                        format: "expert streaming: %d of %d experts per layer in memory, %.1f GB",
+                        streaming.slotsPerLayer, streaming.expertsPerLayer, Double(streaming.slotBytes) / 1e9),
+                    category: .engine)
+            }
+        #endif
     }
 
     /// Configures the Qwen4 prompt-step Metal kernel switches from `names` and logs the active set.
