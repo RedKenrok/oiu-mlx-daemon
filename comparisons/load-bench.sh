@@ -1,6 +1,6 @@
 #!/bin/sh
 # Measures how long a request waits when its model is not in memory: the first request after a start, one with the model loaded, and the first one after an unload.
-# Each run starts a fresh server and writes JSON lines with the time, the footprint and the server's own log line about the load to comparisons/out/load-bench/. The answers are not kept.
+# Each run starts a fresh server and writes JSON lines with the time, the footprint and the steps of the last load from the server's log to comparisons/out/load-bench/. The answers are not kept.
 #
 # Usage: comparisons/load-bench.sh MODEL [RUNS]
 #   MODEL   folder name inside MODELS_DIR (default $HOME/Code/_models)
@@ -65,7 +65,7 @@ printf '[models."%s"]\n%s\n' "$model" "${OIU_MODEL_SETTINGS:-}" >> "$work/config
 # Prints one JSON line for a moment, with the seconds of its request (or null) and the footprint after it.
 record() {
     footprint_text=$(footprint -p "$server_pid" | awk '/phys_footprint:/ {print $2 " " $3}')
-    load_text=$(grep -i "loaded" "$work/server.log" | tail -1 | cut -c1-400 || true)
+    load_text=$(grep "model load steps" "$work/server.log" | tail -1 | sed 's/.*model load steps: //' || true)
     jq -cn --arg model "$model" --arg binary "$binary" --argjson run "$run" --arg moment "$1" --argjson seconds "$2" \
         --arg footprint "$footprint_text" --arg load "$load_text" \
         '{$model, $binary, $run, $moment, $seconds, $footprint, $load}' | tee -a "$out_file"
@@ -74,8 +74,9 @@ record() {
 # Sends a prompt that starts at the given offset in the source code, and prints the seconds until the whole answer is there.
 request() {
     comparisons/source-prompt.sh "$1" "$prompt_chars" 4 | jq --arg model "$model" '.model = $model | .stream = false' > "$work/body.json"
-    curl -sf -o "$work/answer.json" -w '%{time_total}' --unix-socket "$work/s" \
-        http://localhost/v1/chat/completions -H 'content-type: application/json' -d "@$work/body.json"
+    curl -sS --fail-with-body -o "$work/answer.json" -w '%{time_total}' --unix-socket "$work/s" \
+        http://localhost/v1/chat/completions -H 'content-type: application/json' -d "@$work/body.json" \
+        || { cat "$work/server.log" >&2; return 1; }
 }
 
 run=1

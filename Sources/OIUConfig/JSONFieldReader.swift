@@ -2,14 +2,18 @@ import Foundation
 
 /// Reads one field of a large JSON file without parsing the rest, such as a tokenizer's settings without its vocabulary.
 enum JSONFieldReader {
-    /// Returns the value of `key` in the outermost object of `file`, or nil when the file or the key is missing. The file is only read up to the end of that value.
-    static func value(of key: String, in file: URL) -> Any? {
-        guard let data = try? Data(contentsOf: file, options: .alwaysMapped),
-            let range = data.withUnsafeBytes({ valueRange(of: Array(key.utf8), in: $0) })
-        else { return nil }
-        let start = data.startIndex
-        return try? JSONSerialization.jsonObject(
-            with: data.subdata(in: start + range.lowerBound..<start + range.upperBound), options: .fragmentsAllowed)
+    /// Returns the value of `key` in the outermost object of `file`, or nil when the file or the key is missing. The file is only read until that value is complete.
+    static func value(of key: String, in file: URL, firstReadBytes: Int = 64 * 1024) -> Any? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        // Not a mapped file: when another program shortens the file during the search, a mapping would crash the daemon.
+        var data = Data()
+        while let next = try? handle.read(upToCount: max(firstReadBytes, data.count)), !next.isEmpty {
+            data.append(next)
+            guard let range = data.withUnsafeBytes({ valueRange(of: Array(key.utf8), in: $0) }) else { continue }
+            return try? JSONSerialization.jsonObject(with: data.subdata(in: range), options: .fragmentsAllowed)
+        }
+        return nil
     }
 
     /// Finds the bytes of the value that belongs to `key`, by following quotes and brackets only.

@@ -1,0 +1,21 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 305a288..6393d72 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -3221,6 +3221,7 @@ extension Qwen4ExpModelInner {
+         } else if name.hasPrefix("language_model.") {
+             name.removeFirst("language_model.".count)
+         }
++        guard name.contains(".ngram_embedding.shard_") else { return name }
+         // Rename the n-gram shards to `shards.{i}`, as mlx-vlm saves them.
+         return name.replacing(/\.ngram_embedding\.shard_(\d+)\./) {
+             ".ngram_embedding.shards.\($0.1)."
+@@ -3417,7 +3418,7 @@ private func qwen4ExpSwitchExperts(_ weights: [String: MLXArray], expertCount: I
+             let base = key.dropLast("experts.down_proj".count)
+             weights[key] = nil
+             weights["\(base)switch_mlp.down_proj.weight"] = value
+-        } else if let match = key.wholeMatch(
++        } else if key.contains(".mlp.experts."), let match = key.wholeMatch(
+             of: /(.*\.mlp)\.experts\.(\d+)\.(gate_proj|up_proj|down_proj)\.weight/)
+         {
+             weights[key] = nil

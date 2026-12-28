@@ -590,15 +590,15 @@ With a prompt of 1,027 tokens and an answer of 4 tokens on the Mac mini (M6, 32 
 | Moment | Time to the answer | Footprint |
 |---|---|---|
 | Before the first request | | 15 MB |
-| First request after a start | 5.8 to 6.2 s | 20 GB |
+| First request after a start | 5.6 to 6.0 s | 20 GB |
 | Straight after, with the prompt cached | 0.13 s | 20 GB |
 | After an unload | | 65 to 250 MB |
-| First request after an unload | 6.1 to 6.3 s | 20 GB |
+| First request after an unload | 6.0 to 6.2 s | 20 GB |
 
 | Part of a first request | Time |
 |---|---|
 | Preparing the prompt, almost all of it for the tokenizer | 0.2 s |
-| Loading the model: weights 4.3 to 4.8 s, draft head 0.3 s, warm-up 0.4 s | 4.8 to 5.3 s |
+| Loading the model: weights 3.8 to 4.4 s, draft head 0.3 s, warm-up 0.4 s | 4.5 to 5.1 s |
 | Reading the prompt | 0.8 to 1.0 s |
 
 The load reads 21.0 GB from the SSD: all weights except the n-gram table, which is used where it is in the checkpoint file (`common/map-unaligned-tables`). Reading the same bytes without any other work takes 3.1 s. The default `model_idle_seconds` of 300 avoids this wait between two questions. After an unload, only about 21 MB is still in use. The rest is freed memory that macOS keeps ready for the process, until the daemon exits. `comparisons/load-bench.sh` measures the first table.
