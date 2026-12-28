@@ -195,9 +195,10 @@ Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance
 
 A mixture-of-experts model splits part of each layer into many small networks, called experts, and uses only a few of them per token. `expert_memory_gb` keeps at most that many GB of experts in memory. oiu reads the others from the checkpoint file on the SSD when a step needs them. 0 is the default and keeps all experts in memory. A daemon restart applies a change.
 
-Use it to leave memory for other programs or for a longer context. It does not change the answers: a missing expert is always read, and never skipped.
+Use it to leave memory for other programs or for a longer context. For the same reason, MLX then keeps at most 1 GB of freed buffers for reuse. It does not change the answers: a missing expert is always read, and never skipped.
 
 - **It makes the model slower.** [Performance](../technical/performance.md#expert-streaming-on-qwen4) has the speeds. Free memory helps, because macOS keeps recently read experts there. Long prompts lose the most, because one prompt step uses almost every expert.
+- **Prompt steps grow with the free memory.** A longer step reads the experts fewer times. So oiu reads a prompt in steps of up to 8,192 tokens as long as the memory allows it, and never moves another conversation out of memory for it. A step of 8,192 tokens needs about 4 GB more than one of 2,048 while the prompt is read. Set `prefill_step_size` to choose a fixed step. The length of a step changes the rounding, so an answer at temperature 0 can differ when less memory is free.
 - **It covers only the experts.** The rest of the model, the MTP head, the prompt caches and the peak of a step need memory too. All experts of `Qwen4-35B-A3B-oQ4e-mtp` are 18.1 GB.
 - **Every layer keeps the same number of experts,** and the one that was used the longest ago leaves first. A token must find all of its experts in memory, so there is a lower limit: 8 per layer for Qwen4, or 0.6 GB.
 - **Keep the checkpoint on a fast SSD.** Do not change or move its files to another disk while the model is loaded.

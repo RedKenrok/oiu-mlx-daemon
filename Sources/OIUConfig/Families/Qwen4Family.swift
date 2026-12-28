@@ -33,6 +33,8 @@ public struct Qwen4Family: ModelFamily, Equatable, Sendable {
     public var eightBitCacheNeedsSpeedPatches: Bool { true }
     /// Only this family has its expert layers split at the router (`qwen4/expert-streaming`).
     public var streamsExperts: Bool { true }
+    /// Steps of 2,048 to 16,384 tokens took 0.71 to 0.86 MB per token.
+    public var promptStepBytesPerToken: Int? { 900_000 }
 
     /// Maps `developer` at index 0 to `system`, later `system`/`developer` to `user`, and tool-call
     /// argument JSON strings to ordered objects.

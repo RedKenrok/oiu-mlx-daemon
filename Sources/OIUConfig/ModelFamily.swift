@@ -106,6 +106,8 @@ public protocol ModelFamily: Sendable {
     var eightBitCacheNeedsSpeedPatches: Bool { get }
     /// Whether `expert_memory_gb` works for this family.
     var streamsExperts: Bool { get }
+    /// The temporary memory that a prompt step needs per token, for families that stream experts.
+    var promptStepBytesPerToken: Int? { get }
     /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
     var hasSlidingWindowLayers: Bool { get }
 
@@ -178,6 +180,9 @@ extension ModelFamily {
 
     /// Most families keep all of their weights in memory.
     public var streamsExperts: Bool { false }
+
+    /// Only measured for families that stream experts.
+    public var promptStepBytesPerToken: Int? { nil }
 
     /// Default families do not require sliding-window snapshot handling beyond standard `KVCache.isTrimmable`.
     public var hasSlidingWindowLayers: Bool { false }

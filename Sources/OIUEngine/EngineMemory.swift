@@ -201,6 +201,8 @@ public final class EngineMemoryGovernor {
     let workingSetBytes: Int?
     /// Temporary peak memory a model step needs above what it leaves behind, measured at warm-up.
     private(set) var stepReserveBytes: Int = 0
+    /// Whether some experts of the model stay on the SSD, to leave memory for other programs.
+    let streamsExperts: Bool
     /// Current MLX buffer-pool limit computed after warm-up.
     private(set) var bufferPoolLimitBytes: Int = 0
     /// Last valid measurement of target-model KV growth per token, retained after eviction.
@@ -219,6 +221,7 @@ public final class EngineMemoryGovernor {
         cacheBudgetBytes: Int,
         residentTokenLimit: Int?,
         memoryGuard: MemoryGuard,
+        streamsExperts: Bool = false,
         workingSetBytes: Int? = GPU.maxRecommendedWorkingSetBytes()
     ) {
         self.backedTableBytes = max(0, backedTableBytes)
@@ -226,6 +229,7 @@ public final class EngineMemoryGovernor {
         self.cacheBudgetBytes = max(0, cacheBudgetBytes)
         self.residentTokenLimit = residentTokenLimit
         self.memoryGuard = memoryGuard
+        self.streamsExperts = streamsExperts
         self.workingSetBytes = workingSetBytes
     }
 
@@ -243,14 +247,14 @@ public final class EngineMemoryGovernor {
         return stepReserveBytes
     }
 
-    /// Computes MLX's buffer-pool limit (`Memory.cacheLimit`), keeping 15% of the working set free.
+    /// Computes MLX's buffer-pool limit (`Memory.cacheLimit`), keeping 15% of the working set free. With streamed experts, the pool stays at its smallest size, because it would otherwise fill the memory that streaming frees.
     func computeBufferCacheLimit(activeMemory: Int, defaultLimit: Int) -> Int? {
         guard let workingSetBytes else { return nil }
         let resident = max(0, activeMemory - backedTableBytes)
         residentModelBytes = resident
         let room =
             Int(Double(workingSetBytes) * Self.bufferCacheShare) - resident - embeddingModelBytes - cacheBudgetBytes
-        let limit = min(max(Self.minimumBufferCache, room), defaultLimit)
+        let limit = min(streamsExperts ? Self.minimumBufferCache : max(Self.minimumBufferCache, room), defaultLimit)
         bufferPoolLimitBytes = limit
         return limit
     }
@@ -389,6 +393,31 @@ public final class EngineMemoryGovernor {
                 growth: growth, continuing: prompt.cacheKeys, cache: cache, activeMemory: activeMemory)
         }
         return moved
+    }
+
+    /// The prompt tokens per step for one request. A longer step reads the streamed experts fewer times, but needs more memory while it runs.
+    ///
+    /// Doubles `base` up to `largest` as long as the step fits next to the model, the cached prompts and the request, in the GPU working set and in the free memory of the system. Nothing leaves memory for a longer step.
+    /// - Parameters:
+    ///   - bytesPerStepToken: The temporary memory of a prompt step, per token.
+    ///   - requestTokens: The tokens of the prompt and the room for its answer.
+    func promptStep(
+        base: Int, largest: Int, bytesPerStepToken: Int, requestTokens: Int, activeMemory: Int,
+        availableBytes: Int? = nil
+    ) -> Int {
+        let growth = requestTokens * (combinedBytesPerToken ?? 0)
+        var room = Int.max
+        if let workingSetBytes {
+            let resident = max(0, activeMemory - backedTableBytes)
+            room =
+                Int(Double(workingSetBytes) * Self.workingSetShareForRequests) - resident - embeddingModelBytes - growth
+        }
+        if let available = availableBytes ?? MemoryBudget.availableBytes(memoryGuard: memoryGuard) {
+            room = min(room, available - growth)
+        }
+        var step = base
+        while step * 2 <= largest, step * 2 * bytesPerStepToken <= room { step *= 2 }
+        return step
     }
 
     /// Makes room for the next part of an answer that outgrows its reservation, and returns how many cached prompts left memory.

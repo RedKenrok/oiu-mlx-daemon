@@ -22,6 +22,35 @@ struct MemoryPressureTests {
         return entry
     }
 
+    /// With streamed experts, a prompt step grows only as far as the GPU working set and the free memory allow, and the pool of freed buffers stays small.
+    @Test func streamedPromptStepsFollowTheFreeMemory() {
+        func governor(streamsExperts: Bool) -> EngineMemoryGovernor {
+            EngineMemoryGovernor(
+                backedTableBytes: 4 << 30, cacheBudgetBytes: 1 << 30, residentTokenLimit: nil,
+                memoryGuard: .balanced, streamsExperts: streamsExperts, workingSetBytes: 20 << 30)
+        }
+        /// The step for a model of 8 GiB with 4 GiB of tables in the checkpoint file.
+        func step(active: Int = 12 << 30, available: Int, largest: Int = 8192) -> Int {
+            governor(streamsExperts: true).promptStep(
+                base: 2048, largest: largest, bytesPerStepToken: 1 << 20, requestTokens: 20_000,
+                activeMemory: active, availableBytes: available)
+        }
+        #expect(step(available: 16 << 30) == 8192)
+        #expect(step(available: 5 << 30) == 4096)
+        // Too little memory never makes the step shorter than the setting.
+        #expect(step(available: 1 << 30) == 2048)
+        // 19 GiB of the working set may fill, and 13 GiB are taken.
+        #expect(step(active: 17 << 30, available: 16 << 30) == 4096)
+        // A step that the user set is also the largest.
+        #expect(step(available: 16 << 30, largest: 2048) == 2048)
+
+        let pool = { (governor: EngineMemoryGovernor) in
+            governor.computeBufferCacheLimit(activeMemory: 12 << 30, defaultLimit: 30 << 30)
+        }
+        #expect(pool(governor(streamsExperts: true)) == 1 << 30)
+        #expect((pool(governor(streamsExperts: false)) ?? 0) > 6 << 30)
+    }
+
     /// A warning keeps only the most recent entry in memory, and the system counters can be read.
     @Test func shedsAllButTheLatestEntry() {
         let cache = PromptCache(budget: Int.max)
