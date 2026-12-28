@@ -30,7 +30,7 @@ This page holds the current speed, memory and correctness results of `oiu`, comp
 | mlx-lm | 0.32.2 with MLX 0.32.5 (Homebrew) on the MacBook Air (M1, 8 GB), 0.32.3.dev8 (from oMLX) on the Mac mini (M6, 32 GB) |
 | oMLX | 0.8.6rc1 for speed, 0.8.8 for image and embedding answers, 0.8.9 for expert streaming |
 
-Most Qwen4 and Qwen3.8 runs use three requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, and an **edit** that renames a variable in a 160-line file and writes the whole file. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
+Most runs use these requests at temperature 0 (`comparisons/requests/`): a 400-token **story**, a **paragraph** answer to a prompt of about 4,000 tokens with repeated text, an **edit** that makes four changes in a 154-line Swift file without reasoning and writes the whole file, and a **copy** that returns a 160-line file without any change. The **agent session** is six turns of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`). Only one program held a model at a time. Unless a section says otherwise, the numbers are from December 2026.
 
 ## Qwen4 on the Mac mini (M6, 32 GB)
 
@@ -40,13 +40,14 @@ Qwen4-35B-A3B-oQ4e-mtp, 22 December 2026, default settings with `mtp_drafts` 1. 
 |---|---|---|
 | Story | 55.3 | 53.5 to 57.1 |
 | Paragraph | 61.0 | 45.1 to 52.5 |
-| Edit | 129.8 | 118.8 to 119.0 |
+| Edit (28 December 2026) | 109.5 to 109.7 | 100.2 to 103.2 |
+| Copy | 129.8 | 118.8 to 119.0 |
 
 - **It fits.** The model loads in 5.0 to 5.5 s, after about 0.7 s for the tokenizer ([details](#loading-and-unloading-qwen4)), and takes 20 GB. The peak is 23 to 24 GB with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file. Without the file-backed table, the footprint reaches 31 GB within 5 seconds.
 - **Agent turns are level with oMLX on most turns.** With the same prompts, the session decoded at 48 to 99 tokens per second in oiu and at 57 to 105 in oMLX. oMLX is 13% faster on the change turn and 2 to 5% on the rewrite.
 - **Memory bandwidth limits decode.** A step of one token reads about 2.9 GB of weights at about 113 GB/s, and a step of 8 tokens reads about 6.9 GB at the same rate. So a step gets cheaper only when it reads fewer bytes, which needs another checkpoint. A round with one draft takes about 31 ms, of which about 28.5 ms is the verify step. The GPU is busy for 92% of the time.
 - **The MTP head drafts as well as oMLX's head.** On the same 384 positions, oiu's first draft was right 331 times and oMLX's 329 times.
-- **Copies carry the edits.** A step can check up to 15 tokens copied from the conversation. The model accepted 985 of 991 copied tokens in the edit. A copy runs only when the head's guess is its first token, which removes most rejected copies.
+- **Copies carry the edits.** A step can check up to 15 tokens copied from the conversation. The model accepted 985 of 991 copied tokens in the copy request. A copy runs only when the head's guess is its first token, which removes most rejected copies.
 
 These parts give the most speed:
 
@@ -54,7 +55,7 @@ These parts give the most speed:
 |---|---|
 | Leaving the file-backed table out of MLX's memory limit | Decode at 43 instead of 24 tok/s, because the GPU does not wait for memory that is never used |
 | The MTP head with one draft | Decode about a third faster |
-| Copies from the conversation | Edits twice as fast |
+| Copies from the conversation | Repeating a file twice as fast |
 | Building MLX with `NDEBUG`, and keeping its pool of freed buffers | 8 to 11% faster decode |
 | Sending decode layers to the GPU in groups of 8 (`qwen4/decode-layer-groups`) | 2 to 5% faster decode |
 
@@ -66,12 +67,12 @@ These parts give the most speed:
 |---|---|---|---|
 | on | Story | 53.2 to 55.3 | 54.9 to 55.7 |
 | on | Paragraph | 59.3 to 60.1 | 56.2 to 60.5 |
-| on | Edit | 126.8 to 127.2 | 128.9 to 130.2 |
+| on | Copy | 126.8 to 127.2 | 128.9 to 130.2 |
 | on | After 33,891 tokens | 55.4 to 55.8 | 55.9 to 56.1 |
 | off | Story | 43.1 to 43.2 | 43.0 to 43.1 |
 | off | After 33,891 tokens | 40.6 to 40.7 | 40.6 to 40.8 |
 
-Edits gain about 2.5%, because a wide copy step reads 256 rows. The rest moves within the noise. The predictions are the same bit for bit.
+Repeating a file gains about 2.5%, because a wide copy step reads 256 rows. The rest moves within the noise. The predictions are the same bit for bit.
 
 ### Tensor-unit attention based on oMLX
 
@@ -228,7 +229,7 @@ Four conversations of 32,000 to 38,000 tokens with `cache_memory_mb` 8192 also p
 
 Tokens per second, with the accepted share of the drafts (22 December 2026). "Chosen per step" uses upstream's `MTPBlockSizer`, which compares the measured time of each step width with the share of drafts that passed:
 
-| `mtp_drafts` | Story | Paragraph | Edit | Story, temperature 0.7 |
+| `mtp_drafts` | Story | Paragraph | Copy | Story, temperature 0.7 |
 |---|---|---|---|---|
 | off | about 7.9 | about 7.9 | about 7.9 | about 7.9 |
 | 1 | 12.3 (68%) | 13.9 (73%) | 18.0 (83%) | 12.9 (75%) |
@@ -262,7 +263,7 @@ oiu against oMLX 0.8.9 on Muse-Glimmer-1.5-30B-oQ4e, two alternating server star
 |---|---|---|
 | Story | 9.1 to 9.2 tok/s | 9.2 tok/s |
 | Paragraph | 9.0 tok/s | 9.0 tok/s |
-| Edit | 8.9 tok/s | 8.9 tok/s |
+| Copy | 8.9 tok/s | 8.9 tok/s |
 | Time to the first token, prompt of 4,169 tokens | 19.0 to 19.2 s | 17.1 s |
 | Time to the first token, prompt of 19,101 tokens | 84.9 to 87.3 s | 71.5 to 72.2 s |
 | Time to the first token, second turn of the agent session | 5.3 s | 4.3 s |
@@ -312,7 +313,7 @@ Expert streaming keeps a share of a model's experts in memory and reads the othe
 
 Qwen4-35B-A3B-oQ4e-mtp, with the n-gram table on the SSD in every run:
 
-| MTP head | Experts in memory | Story / paragraph / edit (tok/s) | First token, 21,004 tokens | Hit rate | Footprint |
+| MTP head | Experts in memory | Story / paragraph / copy (tok/s) | First token, 21,004 tokens | Hit rate | Footprint |
 |---|---|---|---|---|---|
 | off | all, no streaming | 45.8 / 43.3 / 43.5 | 12.4 s | | 22 GB |
 | off | 100% | 31.1 / 30.9 / 31.4 | 18.5 s | 99.2% | 22 GB |
@@ -326,7 +327,7 @@ Qwen4-35B-A3B-oQ4e-mtp, with the n-gram table on the SSD in every run:
 
 Mistral 5 Nano (NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp), without its MTP head and image encoder, and with at most 400 answer tokens:
 
-| Experts in memory | Story / paragraph / edit (tok/s) | First token, 19,365 tokens | Read from the SSD for that prompt | First token, second turn of the agent session | Hit rate | Footprint |
+| Experts in memory | Story / paragraph / copy (tok/s) | First token, 19,365 tokens | Read from the SSD for that prompt | First token, second turn of the agent session | Hit rate | Footprint |
 |---|---|---|---|---|---|---|
 | 12% | 14.2 / 14.1 / 14.5 | 64.8 s | 330 GB | 5.7 s | 69.2% | 11 GB |
 | 20% | 14.6 / 13.9 / 14.8 | 60.2 s | 293 GB | 5.3 s | 79.6% | 16 GB |
@@ -390,9 +391,9 @@ On the MacBook Air (M1, 8 GB), the 4B model reads 16,000 tokens at 135.6 to 139.
 |---|---|---|
 | Story | 60.0 to 65.8 | 64.2 to 65.9 |
 | Paragraph | 69.0 to 70.1 | 67.5 to 70.3 |
-| Edit | 154.8 to 160.9 | 165.3 to 165.7 |
+| Copy | 154.8 to 160.9 | 165.3 to 165.7 |
 
-The answers are the same. The edit gains 3 to 7%, because its steps hold many copied tokens. At the default sampling, each answer differs, and the difference in speed is smaller than the spread between answers.
+The answers are the same. The copy gains 3 to 7%, because its steps hold many copied tokens. At the default sampling, each answer differs, and the difference in speed is smaller than the spread between answers.
 
 ### Drafts with forced tool calls and JSON output
 
@@ -414,11 +415,11 @@ Requests that sample with `top_k` sort only a few blocks of the vocabulary (`com
 | Model | Request | Tokens/s, full sort | Tokens/s, blocks | Median step, full sort | Median step, blocks |
 |---|---|---|---|---|---|
 | Qwen4-35B-A3B | Story | 47.2 to 51.4 | 49.1 to 53.1 | 31.8 ms | 29.3 ms |
-| Qwen4-35B-A3B | Edit | 110.5 to 118.7 | 124.9 to 136.7 | 126.3 ms | 113.0 ms |
+| Qwen4-35B-A3B | Copy | 110.5 to 118.7 | 124.9 to 136.7 | 126.3 ms | 113.0 ms |
 | Qwen3.5-4B | Story | 54.1 to 56.7 | 57.0 to 60.2 | 29.8 ms | 28.3 ms |
-| Qwen3.5-4B | Edit | 228.8 to 245.4 | 175.8 to 339.2 | 49.5 ms | 38.2 ms |
+| Qwen3.5-4B | Copy | 228.8 to 245.4 | 175.8 to 339.2 | 49.5 ms | 38.2 ms |
 
-Edits gain most, because their steps hold many copied tokens. The lowest value of the Qwen3.5-4B edits comes from an answer with fewer accepted copies.
+Copies gain most, because their steps hold many copied tokens. The lowest value of the Qwen3.5-4B copies comes from an answer with fewer accepted copies.
 
 ### Fused projections in the Qwen3.5 drafter
 
@@ -428,14 +429,14 @@ Fusing the projections of the Qwen3.5 and Qwen3.8 drafters, as `qwen35/fused-pro
 
 A build with only the required patches (`make PATCH_SET=required build`) against the normal build, on the Mac mini (M6, 32 GB) (22 December 2026, one run each). The long prompts are 22,358 tokens on Qwen4 and 8,450 on Qwen3.8:
 
-| Model | Build | Story | Paragraph | Edit | Story, temperature 0.7 | Long prompt |
+| Model | Build | Story | Paragraph | Copy | Story, temperature 0.7 | Long prompt |
 |---|---|---|---|---|---|---|
 | Qwen4-35B-A3B | required only | 55.5 | 53.7 | 62.6 | 50.8 | 1,186 tok/s |
 | Qwen4-35B-A3B | all patches | 55.3 | 61.0 | 129.8 | 50.8 | 1,589 tok/s |
 | Qwen3.8-27B | required only | 12.1 | 12.2 | 12.9 | 11.8 | 250 tok/s |
 | Qwen3.8-27B | all patches | 14.7 | 17.0 | 15.3 | 18.0 | 249 tok/s |
 
-On Qwen4, long prompts are 34% faster and an edit decodes twice as fast. On Qwen3.8, decoding is 18 to 53% faster, mostly because more drafts per step work, and prompts do not change.
+On Qwen4, long prompts are 34% faster and a copy decodes twice as fast. On Qwen3.8, decoding is 18 to 53% faster, mostly because more drafts per step work, and prompts do not change.
 
 ## Long contexts with 16-bit and 8-bit caches
 
@@ -516,16 +517,16 @@ The main agent did not compact its context in either run. The difference in time
 
 The [README](../../README.md#performance) compares oiu, oiu with only the required patches (`PATCH_SET=required`) and oMLX on two models. `comparisons/readme-bench.sh` measured every row with two server starts:
 
-- **Programs.** oiu from commit `4f09433`, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0.
-- **Dates.** The two oiu rows of Qwen4 are from 25 December 2026. All other rows are from 27 December 2026.
-- **Prompts.** The long prompt has 20,075 to 25,716 tokens, depending on the model and the run. The agent turn is the time to the first token of the second turn of the agent session. Memory is the footprint after the long prompt.
+- **Programs.** oiu from commit `4f09433`, the baseline from `1faffb7`, and oMLX 0.8.9 with INT8 prefill off, on the Mac mini (M6, 32 GB) with `iogpu.wired_limit_mb` at 0. The edits and the Qwen4 agent turns use oiu from commit `b1a71d6`.
+- **Dates.** The edits and the Qwen4 agent turns are from 28 December 2026. The other Qwen4 numbers of the two oiu rows are from 25 December 2026, and everything else is from 27 December 2026.
+- **Prompts.** The long prompt has 20,075 to 25,716 tokens, depending on the model and the run. The agent turn is the time to the first token of the second turn of the agent session. Memory is the footprint after the long prompt. When an answer stops inside a tool call, no text shows when the first token was ready. The time then comes from the log of the server.
 
 What the speed patches add:
 
 | Model | Edit | Long prompt | Agent turn |
 |---|---|---|---|
-| Qwen4 | 62.6 to 130 tok/s | 17.7 to 13.0 s | 1.37 to 1.07 s |
-| Qwen3.8 | 12.9 to 18.3 tok/s | about level | about level |
+| Qwen4 | 62 to 110 tok/s | 17.7 to 13.0 s | 1.09 to 0.82 s |
+| Qwen3.8 | 13.6 to 44 tok/s | about level | about level |
 
 With INT8 prefill on, oMLX reads the two long Qwen4 prompts in 11.5 and 11.0 s, against 12.8 and 12.4 s without it.
 
