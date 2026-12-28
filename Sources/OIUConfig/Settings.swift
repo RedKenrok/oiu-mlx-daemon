@@ -96,8 +96,10 @@ public struct Settings {
             + globalDescriptors.filter { $0.group == .tuning }.map(\.key)
         let effective = ["model_id", "context_window", "temperature", "draft_model"]
         for folder in Set(profiles.keys).union(catalog.map(\.folderName)).sorted() {
-            let fields = Set(profiles[folder]?.keys.map { $0 } ?? []).union(
-                catalog.contains { $0.folderName == folder } ? effective : [])
+            let model = catalog.first { $0.folderName == folder }
+            var fields = Set(profiles[folder]?.keys.map { $0 } ?? []).union(model == nil ? [] : effective)
+            // The global row shows the default of the Mac, so a model with another default needs its own row.
+            if model?.sources["prefill_step_size"] == "large dense model" { fields.insert("prefill_step_size") }
             keys += fields.sorted().map { "models.\(folder).\($0)" }
         }
         if let requested, !keys.contains(requested), Self.profileKey(requested) == nil {
@@ -166,6 +168,7 @@ public struct Settings {
             case "profile": return profile
             case "checkpoint": return "checkpoint limit in config.json"
             case "generation_config.json": return "generation_config.json"
+            case "large dense model": return "default for large dense models"
             default: return "default"
             }
         }

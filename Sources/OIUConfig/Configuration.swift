@@ -39,8 +39,8 @@ public struct Configuration: Sendable {
     /// Requests that may wait while another one runs.
     public var queueSize = 32
     public var socket = "~/run/oiu.sock"
-    /// Tokens per forward pass while reading a prompt. Larger is faster but needs more memory.
-    /// The default depends on the Mac's memory (see `memoryDefaults`).
+    /// Tokens per forward pass while reading a prompt.
+    /// The default depends on the Mac's memory (see `memoryDefaults`) and is at most `largeDensePrefillStepSize` for a large dense model.
     public var prefillStepSize = Configuration.memoryDefaults(totalRAM: ProcessInfo.processInfo.physicalMemory)
         .prefillStepSize
     /// Seconds without any connection before a daemon that launchd started exits,
@@ -76,6 +76,8 @@ public struct Configuration: Sendable {
         }
         return (32_768, 512, 512)
     }
+    /// The prompt step for large dense models, which read prompts slower in longer steps. `ModelCatalog` applies it to models that `isLargeDenseModel` recognises.
+    static let largeDensePrefillStepSize = 512
     /// Tokens between extra snapshots while a long prompt is read. Each snapshot
     /// costs a copy of the layers that cannot be cut back (about 48 MiB for
     /// Qwen3.5-4B). 0 turns the extra snapshots off.
@@ -610,7 +612,10 @@ public struct Configuration: Sendable {
         if old.temperature != new.temperature { record("temperature") }
         if old.queueSize != new.queueSize { record("queue_size") }
         if old.socket != new.socket { record("socket") }
-        if old.prefillStepSize != new.prefillStepSize { record("prefill_step_size") }
+        // A set value also replaces the shorter default of large dense models, so setting the general default changes those models.
+        let wasDefault = (old.sources["prefill_step_size"] ?? "default") == "default"
+        let isDefault = (new.sources["prefill_step_size"] ?? "default") == "default"
+        if old.prefillStepSize != new.prefillStepSize || wasDefault != isDefault { record("prefill_step_size") }
         if old.idleSeconds != new.idleSeconds { record("idle_seconds") }
         if old.modelIdleSeconds != new.modelIdleSeconds { record("model_idle_seconds") }
         if old.preload != new.preload { record("preload") }

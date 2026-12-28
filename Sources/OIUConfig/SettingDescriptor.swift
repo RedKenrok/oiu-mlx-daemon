@@ -302,7 +302,7 @@ public struct SettingDescriptor: Sendable {
             purpose: "Waiting requests allowed besides the active request."),
         SettingDescriptor(
             key: "prefill_step_size", flag: "prefill-step-size", valueType: .int(min: 1, max: nil),
-            defaultDisplay: "512, or 2048 on a Mac with 32 GB or more",
+            defaultDisplay: "512, or 2048 on a Mac with 32 GB or more (512 for large dense models)",
             defaultValue: { Configuration().prefillStepSize }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .immediate,
             purpose: "Prompt tokens processed per forward pass during prefill."),
