@@ -1,6 +1,6 @@
 #!/bin/sh
 # Regenerates THIRD_PARTY_NOTICES from the checked-out Swift packages and vendored submodules.
-# Run after `make build` or `make test` so .build/xcode/SourcePackages/checkouts is populated.
+# Run after `make build` so .build/xcode/SourcePackages/checkouts is populated.
 
 set -eu
 
@@ -8,7 +8,7 @@ output="THIRD_PARTY_NOTICES"
 checkouts=".build/xcode/SourcePackages/checkouts"
 
 if [ ! -d "$checkouts" ]; then
-    echo "notices: $checkouts not found; run make build or make test first" >&2
+    echo "notices: $checkouts not found; run make build first" >&2
     exit 1
 fi
 

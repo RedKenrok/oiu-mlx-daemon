@@ -1,6 +1,6 @@
 ---
 name: benchmark
-description: Measure the speed or memory of oiu, or compare it with oMLX or another build. Use before any run that loads a real model for a measurement.
+description: Use before any run that measures the speed or memory of oiu, or compares it with oMLX or another build, and before you write a speed or memory number in the docs or a pull request.
 ---
 
 # Measuring oiu

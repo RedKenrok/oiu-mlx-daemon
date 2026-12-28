@@ -37,7 +37,9 @@ Since Xcode 26 the Metal compiler is a separate download. Install it once with `
 | A release | Nothing by hand: `make publish` runs `make check` |
 
 - **The tests build MLX's C++ code with optimisation.** They are Debug builds, so MLX checks its memory bookkeeping on every operation (`CommandEncoder::verify_graph`). Without optimisation, those checks took most of the time. `GCC_OPTIMIZATION_LEVEL=2` keeps the checks and makes the model-backed tests 4 to 7 times faster. On the Mac mini (M6, 32 GB), the engine tests of tiny Qwen3.5 went from 103 to 16 seconds, and the vendor tests from 106 to 26 seconds.
-- **`make test` and `make test-engine` must use the same build settings.** They share `.build/xcode`. With different settings, Xcode compiles all of MLX again each time they take turns. So the tests also leave out the build metadata, which changes with every commit.
+- **`make test` and `make test-engine` must use the same build settings.** They share `.build/xcode-tests`. With different settings, Xcode compiles all of MLX again each time they take turns.
+- **Release builds and tests have separate build folders,** `.build/xcode` and `.build/xcode-tests`. In one folder, they make each other compile most Swift code again each time they take turns. On the Mac mini (M6, 32 GB), a Release build after the tests takes 5 s with two folders and 80 s with one. The second folder takes 2.9 GB.
+- **Only the target `CLaunch` gets the build metadata,** such as the Git revision. The revision changes with every commit, and each change compiles every C and C++ file again that sees it. A Release build after a new commit takes 13 s this way, and 133 s when all targets get the metadata.
 - **A test that cannot run must show up as skipped.** Put the reason in an `.enabled(if:)` condition, as `PromptCacheCorrectnessTests` does with `TestCheckpoint`. A test that returns early counts as passed.
 - **Tests never write `Qwen4PromptKernels.enabled`.** It belongs to the whole process, and Swift Testing runs suites in parallel. Use `Qwen4PromptKernels.withEnabled`, which only changes the current task.
 

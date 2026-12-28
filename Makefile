@@ -11,7 +11,11 @@ DERIVED_DATA := .build/xcode
 EXTRA_SWIFT_FLAGS :=
 endif
 
-XCODEBUILD := xcodebuild -destination platform=macOS -derivedDataPath $(DERIVED_DATA) -skipPackagePluginValidation -skipMacroValidation
+# The tests have a build folder of their own. In one folder, a Release build and the tests make each
+# other compile most Swift code again each time they take turns.
+TEST_DERIVED_DATA := $(DERIVED_DATA)-tests
+
+XCODEBUILD := xcodebuild -destination platform=macOS -skipPackagePluginValidation -skipMacroValidation
 SWIFT_SOURCES := Package.swift Sources Tests
 VERSION ?= 0.1.0-dev
 REVISION ?= $(shell git describe --always --dirty 2>/dev/null || echo unknown)
@@ -32,7 +36,9 @@ PATCHED := vendor/mlx-swift-lm patches/mlx-swift-lm vendor/mlx-swift patches/mlx
 MODEL_CODE := patches/mlx-swift-lm/model-files vendor/mlx-swift-lm vendor/mlx-swift vendor/mlx-swift/Source/Cmlx/mlx
 
 # Expands inside recipes (after `vendor` writes `.oiu-patches`) to embed the pinned vendor commits
-# and patch series checksums into CLaunch's build metadata.
+# and patch series checksums into CLaunch's build metadata. Only the target CLaunch may get these
+# definitions: the revision changes with every commit, and each change compiles every C and C++ file
+# again that sees it.
 BUILD_METADATA_DEFS = \
 	OIU_VERSION=$(VERSION) \
 	OIU_REVISION=$(REVISION) \
@@ -62,9 +68,10 @@ metal-toolchain:
 # for a Release build. These checks took about 5% of a Qwen4 decode step. The generated package
 # scheme also turns code coverage on, which adds a counter to most branches, so it is turned off here.
 build: vendor metal-toolchain
-	$(XCODEBUILD) -scheme oiu-Package -configuration Release build \
+	$(XCODEBUILD) -derivedDataPath $(DERIVED_DATA) -scheme oiu-Package -configuration Release build \
 		CLANG_COVERAGE_MAPPING=NO CLANG_ENABLE_CODE_COVERAGE=NO ENABLE_CODE_COVERAGE=NO \
-		"GCC_PREPROCESSOR_DEFINITIONS=\$$(inherited) NDEBUG=1 $(BUILD_METADATA_DEFS)" \
+		"GCC_PREPROCESSOR_DEFINITIONS=\$$(inherited) NDEBUG=1 \$$(OIU_BUILD_METADATA_\$$(TARGET_NAME))" \
+		"OIU_BUILD_METADATA_CLaunch=$(BUILD_METADATA_DEFS)" \
 		"OTHER_SWIFT_FLAGS=\$$(inherited) $(EXTRA_SWIFT_FLAGS)"
 
 smoke:
@@ -75,9 +82,9 @@ package:
 
 # MLX's C++ code is optimised, but keeps the checks of a Debug build: without the optimisation, those
 # checks take most of the time of the model-backed tests. No test reads the build metadata, so it is
-# left out: it changes with every commit, and each change would compile all of MLX again.
+# left out.
 test: vendor metal-toolchain test-scripts
-	$(XCODEBUILD) -scheme oiu-Package test GCC_OPTIMIZATION_LEVEL=2 \
+	$(XCODEBUILD) -derivedDataPath $(TEST_DERIVED_DATA) -scheme oiu-Package test GCC_OPTIMIZATION_LEVEL=2 \
 		$(if $(EXTRA_SWIFT_FLAGS),"OTHER_SWIFT_FLAGS=\$$(inherited) $(EXTRA_SWIFT_FLAGS)")
 
 # Generates tiny random Qwen3.5, Qwen4, and Gemma3 checkpoints and runs the model-backed

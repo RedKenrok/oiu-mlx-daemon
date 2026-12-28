@@ -1,6 +1,6 @@
 ---
 name: vendor-patches
-description: How to update, test, and regenerate patches in patches/mlx-swift-lm/ and patches/mlx/ without corrupting local submodules.
+description: "Use before you edit a file in vendor/ or patches/, when you add, reorder or remove a patch, when you update a submodule, and when `make vendor` or `make verify-vendor` refuses the tree."
 ---
 
 # Updating vendor patches

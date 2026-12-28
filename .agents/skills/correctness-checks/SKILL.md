@@ -1,6 +1,6 @@
 ---
 name: correctness-checks
-description: How to verify that changes to rendering, prefill, cache reuse, SSD cache, or MTP do not alter model output.
+description: Use after a change that can alter the model's output, such as prompt rendering, tokenising, prefill, cache reuse, the SSD cache, MTP drafts, tool call parsing, expert streaming or a kernel, and before you claim that answers stay the same.
 ---
 
 # Running correctness checks

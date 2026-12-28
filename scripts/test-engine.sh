@@ -14,7 +14,7 @@ abs_tiny=$(cd "$tiny_dir" && pwd)
 for model in $models; do
     echo "=== running engine correctness suites on $model ==="
     TEST_RUNNER_OIU_TEST_MODEL="$abs_tiny/$model" \
-        xcodebuild -scheme oiu-Package -destination platform=macOS -derivedDataPath .build/xcode \
+        xcodebuild -scheme oiu-Package -destination platform=macOS -derivedDataPath .build/xcode-tests \
         -skipPackagePluginValidation -skipMacroValidation \
         -only-testing:OIUEngineTests/PromptCacheCorrectnessTests \
         -only-testing:OIUEngineTests/ModelSegmentTokenTests \
