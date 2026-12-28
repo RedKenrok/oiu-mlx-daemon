@@ -114,8 +114,8 @@ struct RecipientFrameConstraintProcessor: LogitProcessor {
         case .header(let text, let allowsReasoning):
             if tokenID == tokens.message {
                 phase = phaseAfterHeader(text)
-            } else if table.tokenStrings.indices.contains(tokenID) {
-                phase = .header(text: text + table.tokenStrings[tokenID], allowsReasoning: allowsReasoning)
+            } else if tokenID >= 0, tokenID < table.count {
+                phase = .header(text: text + table.text(of: tokenID), allowsReasoning: allowsReasoning)
             }
         case .reasoning:
             if tokenID == tokens.endOfMessage { phase = .nextHeader(index: 0) }
@@ -163,7 +163,7 @@ struct RecipientFrameConstraintProcessor: LogitProcessor {
         let open = headers.filter { $0.hasPrefix(text) }
         let nextScalars = Set(open.compactMap { $0.dropFirst(text.count).unicodeScalars.first })
         var allowed = table.candidateTokenIDs(startingWithAnyOf: nextScalars, limit: logits.dim(-1)).filter { tokenID in
-            let extended = text + table.tokenStrings[tokenID]
+            let extended = text + table.text(of: tokenID)
             return open.contains { $0.hasPrefix(extended) }
         }
         if headers.contains(text) { allowed.append(tokens.message) }

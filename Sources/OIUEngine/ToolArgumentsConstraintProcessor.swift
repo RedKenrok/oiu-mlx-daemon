@@ -115,8 +115,8 @@ struct ToolArgumentsConstraintProcessor: LogitProcessor {
         let tokenID = token.item(Int.self)
         if reasoningGate.isActiveReasoning {
             table.ensureSize(tokenID + 1)
-            if tokenID >= 0, tokenID < table.tokenStrings.count {
-                _ = reasoningGate.consume(table.tokenStrings[tokenID])
+            if tokenID >= 0, tokenID < table.count {
+                _ = reasoningGate.consume(table.text(of: tokenID))
             }
             return
         }
@@ -133,8 +133,8 @@ struct ToolArgumentsConstraintProcessor: LogitProcessor {
 
         case .arguments:
             table.ensureSize(tokenID + 1)
-            guard tokenID >= 0, tokenID < table.tokenStrings.count else { return }
-            let piece = table.tokenStrings[tokenID]
+            guard tokenID >= 0, tokenID < table.count else { return }
+            let piece = table.text(of: tokenID)
             if let next = automaton.advancing(by: piece) {
                 automaton = next
                 if automaton.isComplete {
@@ -280,7 +280,7 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
         table.ensureSize(vocabSize)
         let originalShape = logits.shape
         let originalType = logits.dtype
-        let limit = min(vocabSize, table.tokenStrings.count)
+        let limit = min(vocabSize, table.count)
         guard limit > 0 else { return logits }
 
         switch phase {
@@ -357,13 +357,13 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
         let tokenID = token.item(Int.self)
         if reasoningGate.isActiveReasoning {
             table.ensureSize(tokenID + 1)
-            if tokenID >= 0, tokenID < table.tokenStrings.count {
-                _ = reasoningGate.consume(table.tokenStrings[tokenID])
+            if tokenID >= 0, tokenID < table.count {
+                _ = reasoningGate.consume(table.text(of: tokenID))
             }
             return
         }
         table.ensureSize(tokenID + 1)
-        let piece = (tokenID >= 0 && tokenID < table.tokenStrings.count) ? table.tokenStrings[tokenID] : ""
+        let piece = (tokenID >= 0 && tokenID < table.count) ? table.text(of: tokenID) : ""
 
         switch phase {
         case .prefix(let index):
@@ -577,7 +577,7 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
         }
         let isValid: (Int) -> Bool = { tokenID in
             if table.eosTokenIDs.contains(tokenID) || reasoningStartTokenIDs.contains(tokenID) { return false }
-            let piece = table.tokenStrings[tokenID]
+            let piece = table.text(of: tokenID)
             guard !piece.isEmpty else { return false }
             var combined = buffer + piece
             if allowLeadingWhitespace {
@@ -613,7 +613,7 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
         }
         let isValid: (Int) -> Bool = { tokenID in
             if table.eosTokenIDs.contains(tokenID) || reasoningStartTokenIDs.contains(tokenID) { return false }
-            let piece = table.tokenStrings[tokenID]
+            let piece = table.text(of: tokenID)
             guard !piece.isEmpty else { return false }
             var incoming = piece
             if leadingNewlinePending, incoming.hasPrefix("\n") {

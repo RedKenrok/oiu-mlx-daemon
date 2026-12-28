@@ -462,7 +462,7 @@ A long run can become much slower when macOS swaps. With 16,000 tokens, the 4B m
 
 ### Drafts with forced tool calls and JSON output
 
-Requests with a forced tool call or `response_format` also use drafts. The model's scores are limited to the allowed tokens before a draft is accepted, so the output keeps to the schema. Decode in tokens per second on the Mac mini (M6, 32 GB), without reasoning:
+Requests with a forced tool call or `response_format` also use drafts. The model's scores are limited to the allowed tokens before a draft is accepted, so the output keeps to the schema. Finding the allowed tokens takes about 3% of the decode time with Qwen3.5-4B. Decode in tokens per second on the Mac mini (M6, 32 GB), without reasoning:
 
 | Request | Qwen4-35B-A3B without drafts | With drafts | Qwen3.8-27B without drafts | With drafts | Qwen3.5-4B without drafts | With drafts |
 |---|---|---|---|---|---|---|

@@ -11,6 +11,31 @@ import Testing
 
 /// Unit tests for `JSONSchemaAutomaton` and real-model structured output / forced `tool_choice` checks.
 struct StructuredOutputTests {
+    /// Checks that the first JSON request after a load sees the end of the reasoning, and that only the texts it needs are decoded.
+    @Test func firstJSONRequestSeesTheEndOfTheReasoning() throws {
+        let vocabulary = ["<eos>", "<think>", "thought", "</think>", "{", "}", "word"]
+        let decoded = NIOLockedValueBox<[Int]>([])
+        let table = VocabularyTokenTable(eosTokenIDs: [0]) { tokenID in
+            decoded.withLockedValue { $0.append(tokenID) }
+            return vocabulary[tokenID]
+        }
+        var processor = JSONConstrainedLogitProcessor(
+            table: table,
+            automaton: .jsonSchema(try OrderedJSON.parse(#"{"type": "object"}"#)),
+            delimiters: ReasoningDelimiters(start: "<think>", end: "</think>"),
+            primedInsideReasoning: true,
+            reasoningStartTokenIDs: [1])
+        let logits = MLXArray(Array(repeating: Float(1), count: vocabulary.count))
+        let unmasked = processor.process(logits: logits).asArray(Float.self)
+        #expect(!unmasked.contains(-.infinity))
+        processor.didSample(token: MLXArray(Int32(2)))
+        processor.didSample(token: MLXArray(Int32(3)))
+        #expect(decoded.withLockedValue { $0 } == [2, 3])
+        let masked = processor.process(logits: logits).asArray(Float.self)
+        #expect(masked.indices.filter { masked[$0].isFinite } == [4])
+        #expect(decoded.withLockedValue { Set($0).count == $0.count })
+    }
+
     /// Verifies schema compilation, required keys, `additionalProperties: false`, `enum`, `const`,
     /// `anyOf`, nested arrays, string escaping, and `$ref`/`$defs` transitions character by character.
     @Test func jsonSchemaAutomatonAcceptsValidAndRejectsInvalidJSON() throws {
