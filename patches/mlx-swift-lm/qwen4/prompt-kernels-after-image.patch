@@ -1,0 +1,369 @@
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 6393d72..542f26e 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -402,8 +402,9 @@ private final class Qwen4ExpMRoPE {
+ private enum Qwen4ExpRotary {
+     /// Text only so far: the cache offset.
+     case cacheOffset
+-    /// Text after an image: 1D RoPE at the cache offset plus each row's shift `[B]`.
+-    case shifted(MLXArray, positions: MLXArray)
++    /// Text after an image: 1D RoPE at the cache offset plus each row's shift `[B]`. `known` is
++    /// the shift of a one-row prompt, read back for the prompt kernels.
++    case shifted(MLXArray, positions: MLXArray, known: Int?)
+     /// An image prompt: `[B, S, 3]` (t, h, w) positions.
+     case positions(MLXArray)
+ 
+@@ -411,7 +412,17 @@ private enum Qwen4ExpRotary {
+     var positions: MLXArray? {
+         switch self {
+         case .cacheOffset: nil
+-        case .shifted(_, let positions), .positions(let positions): positions
++        case .shifted(_, let positions, _), .positions(let positions): positions
++        }
++    }
++
++    /// The shift of the text positions from the cache offset, or `nil` when the prompt kernels,
++    /// which take one number, cannot rotate the tokens.
++    var textShift: Int? {
++        switch self {
++        case .cacheOffset: 0
++        case .shifted(_, _, let known): known
++        case .positions: nil
+         }
+     }
+ }
+@@ -434,7 +445,7 @@ private final class Qwen4ExpRotaryEmbedding {
+     func callAsFunction(_ x: MLXArray, _ rotary: Qwen4ExpRotary, offset: RoPEOffset?) -> MLXArray {
+         switch rotary {
+         case .cacheOffset: applyRotaryPosition(rope, to: x, offset: offset)
+-        case .shifted(let shift, _):
++        case .shifted(let shift, _, _):
+             switch offset {
+             case .batch(let offsets): rope(x, offset: offsets + shift)
+             case .scalar(let offset): rope(x, offset: MLXArray(Int32(offset)) + shift)
+@@ -562,6 +573,8 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
+     private var keys: MLXArray?
+     // `[B, T, 3]` int32 (t, h, w) positions, from the first image on.
+     private var positions: MLXArray?
++    /// The shift of the text after the last image, once a prompt step has read it back.
++    private(set) var textShift: Int?
+     private var pooled: MLXArray?
+     private var pooledCount = 0
+     private var pooledRatio = 1
+@@ -618,8 +631,12 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
+ 
+     /// Append `newKeys` `[B, S, D]` and return every key so far. `newPositions` `[B, S, 3]`
+     /// are the new tokens' (t, h, w) positions, required once the cache keeps positions.
+-    func append(_ newKeys: MLXArray, positions newPositions: MLXArray?) -> MLXArray {
++    /// `textShift` is their known shift, `nil` for an image.
++    func append(
++        _ newKeys: MLXArray, positions newPositions: MLXArray?, textShift: Int?
++    ) -> MLXArray {
+         let previous = offset
++        self.textShift = textShift
+         keys = reserve(keys, used: previous, for: newKeys)
+         offset += newKeys.dim(1)
+         keys![0..., previous ..< offset, 0...] = newKeys
+@@ -682,6 +699,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
+             keys = newValue.first
+             positions = newValue.count > 1 ? newValue[1] : nil
+             offset = keys?.dim(1) ?? 0
++            textShift = nil
+             pooled = nil
+             pooledCount = 0
+         }
+@@ -695,6 +713,8 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
+         let trimmed = Swift.min(Swift.max(n, 0), offset)
+         offset -= trimmed
+         pooledCount = Swift.min(pooledCount, offset / pooledRatio)
++        // The last token can now be in an image.
++        if trimmed > 0 { textShift = nil }
+         if offset == 0 {
+             positions = nil
+         }
+@@ -706,6 +726,7 @@ private final class Qwen4ExpIndexerKeyCache: BaseKVCache, GrowingAuxiliaryKVCach
+         let s = state
+         if !s.isEmpty {
+             new.state = s.map { $0[.ellipsis] }
++            new.textShift = textShift
+         }
+         if let pooled, pooledCount > 0 {
+             new.pooled = pooled[0..., ..<pooledCount, 0...]
+@@ -779,7 +800,8 @@ private final class Qwen4ExpQSAIndexer: Module {
+ 
+         let offset = cache?.offset ?? 0
+         if let cache {
+-            rawK = cache.append(rawK, positions: position.positions)
++            rawK = cache.append(
++                rawK, positions: position.positions, textShift: position.textShift)
+         }
+         let kvLength = rawK.dim(1)
+ 
+@@ -818,7 +840,9 @@ private final class Qwen4ExpQSAIndexer: Module {
+         _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
+         rotary position: Qwen4ExpRotary, mode: PromptBlockMode = .portable
+     ) -> (topBlocks: MLXArray, offset: Int)? {
+-        guard case .cacheOffset = position else { return nil }
++        guard let textShift = position.textShift else {
++            preconditionFailure("promptBlocks needs a known text shift")
++        }
+         let B = x.dim(0)
+         let S = x.dim(1)
+         let r = compressRatio
+@@ -826,7 +850,7 @@ private final class Qwen4ExpQSAIndexer: Module {
+         let split = heads * headDim
+         var rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
+         let offset = cache.offset
+-        rawK = cache.append(rawK, positions: nil)
++        rawK = cache.append(rawK, positions: position.positions, textShift: textShift)
+         let kvLength = rawK.dim(1)
+         if kvLength <= tokenBudget {
+             return nil
+@@ -840,7 +864,7 @@ private final class Qwen4ExpQSAIndexer: Module {
+             queries = qwen4ExpPromptAttentionPrepK(
+                 qk[.ellipsis, ..<split], normWeight: qLayerNorm.weight, eps: qLayerNorm.eps,
+                 heads: heads, headDim: headDim, rotaryDim: rotaryDim, ropeBase: rotary.base,
+-                offset: offset)
++                offset: offset + textShift)
+         } else {
+             let q = qk[.ellipsis, ..<split].reshaped(B, S, heads, headDim)
+             queries = rotary(
+@@ -1053,7 +1077,7 @@ private final class Qwen4ExpAttention: Module {
+         let gate: MLXArray
+         var queries: MLXArray
+         var keys: MLXArray
+-        if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
++        if S > qwen4ExpKernelRows, B == 1, let textShift = position.textShift,
+             case .scalar(let scalarOffset) = offset ?? .scalar(0),
+             Qwen4PromptKernels.enabled.contains(.attention),
+             qNorm.groupSize == nil, kNorm.groupSize == nil,
+@@ -1068,11 +1092,12 @@ private final class Qwen4ExpAttention: Module {
+             let prepared = qwen4ExpAttentionPrep(
+                 queries: qRaw, keys: kRaw, queryWeight: qNorm.weight, keyWeight: kNorm.weight,
+                 eps: (qNorm.eps, kNorm.eps), heads: heads, kvHeads: kvHeads,
+-                rotaryDimensions: rotary.dimensions, base: rotary.base, offset: scalarOffset)
++                rotaryDimensions: rotary.dimensions, base: rotary.base,
++                offset: scalarOffset + textShift)
+             queries = prepared.queries
+             keys = prepared.keys
+             gate = qRaw.reshaped(B, S, heads, -1)[.ellipsis, headDim...].reshaped(B, S, -1)
+-        } else if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
++        } else if S > qwen4ExpKernelRows, B == 1, let textShift = position.textShift,
+             case .scalar(let scalarOffset) = offset ?? .scalar(0),
+             qwen4ExpSupportsPromptAttentionPrep(
+                 dtype: qRaw.dtype, headDim: headDim, rotaryDim: rotary.dimensions,
+@@ -1083,12 +1108,14 @@ private final class Qwen4ExpAttention: Module {
+         {
+             let preppedQ = qwen4ExpPromptAttentionPrepQ(
+                 qRaw, normWeight: qNorm.weight, eps: qNorm.eps, heads: heads, headDim: headDim,
+-                rotaryDim: rotary.dimensions, ropeBase: rotary.base, offset: scalarOffset)
++                rotaryDim: rotary.dimensions, ropeBase: rotary.base,
++                offset: scalarOffset + textShift)
+             queries = preppedQ.queries
+             gate = preppedQ.gate
+             keys = qwen4ExpPromptAttentionPrepK(
+                 kRaw, normWeight: kNorm.weight, eps: kNorm.eps, heads: kvHeads, headDim: headDim,
+-                rotaryDim: rotary.dimensions, ropeBase: rotary.base, offset: scalarOffset)
++                rotaryDim: rotary.dimensions, ropeBase: rotary.base,
++                offset: scalarOffset + textShift)
+         } else {
+             let qSplit = qRaw.reshaped(B, S, heads, -1).split(parts: 2, axis: -1)
+             gate = qSplit[1].reshaped(B, S, -1)
+@@ -1107,7 +1134,7 @@ private final class Qwen4ExpAttention: Module {
+             && qwen4ExpSupportsBlockAttention(
+                 heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
+                 dtype: queries.dtype)
+-        if useNAXAttention, case .cacheOffset = position, let indexerCache,
++        if useNAXAttention, position.textShift != nil, let indexerCache,
+             let cache = Qwen4ExpKeyValueCache(kvCache)
+         {
+             guard
+@@ -1137,7 +1164,7 @@ private final class Qwen4ExpAttention: Module {
+             && qwen4ExpSupportsSimdgroupBlockAttention(
+                 heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
+                 dtype: queries.dtype)
+-        if useSimdgroupAttention, case .cacheOffset = position, let indexerCache,
++        if useSimdgroupAttention, position.textShift != nil, let indexerCache,
+             let cache = Qwen4ExpKeyValueCache(kvCache)
+         {
+             guard
+@@ -1159,7 +1186,7 @@ private final class Qwen4ExpAttention: Module {
+                 first: picked.offset, scale: scale)
+             return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
+         }
+-        if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
++        if S > qwen4ExpKernelRows, B == 1, position.textShift != nil,
+             let indexerCache,
+             let cache = Qwen4ExpKeyValueCache(kvCache),
+             indexer.headDim >= 32, indexer.headDim % 32 == 0, indexer.headDim <= 512,
+@@ -2895,13 +2922,16 @@ package final class Qwen4ExpModelInner: Module {
+         return (hyperConnectionMixer(h).mixed, h)
+     }
+ 
+-    /// The last mixed row of the prompt `ids` `[1, L]` and the streams of every row, which an MTP head reads, prefilled in the chunks of `prefill`. Optional `embeddings` and `positions` slice per chunk for multimodal prompts.
++    /// The last mixed row of the prompt `ids` `[1, L]` and the streams of every row, which an MTP head reads, prefilled in the chunks of `prefill`. Optional `embeddings` and `positions` slice per chunk for multimodal prompts; a chunk without any of the `mediaTokens` indices continues as text.
+     package func prefillStreams(
+         _ ids: MLXArray, embeddings: MLXArray? = nil, cache: [KVCache],
+-        positions: MLXArray? = nil, prefill: PrefillParameters
++        positions: MLXArray? = nil, mediaTokens: [Int]? = nil, prefill: PrefillParameters
+     ) throws -> (mixed: MLXArray, streams: MLXArray) {
+         var streams = [MLXArray]()
+         let total = ids.dim(1)
++        func chunkPositions(_ range: Range<Int>) -> MLXArray? {
++            Self.positions(positions, of: range, mediaTokens: mediaTokens)
++        }
+         let ngram = layers.indices.compactMap { index in
+             layers[index].ple.map {
+                 (layer: index, table: $0.pleEmbedding, cache: cache[index] as? ArraysCache)
+@@ -2960,7 +2990,7 @@ package final class Qwen4ExpModelInner: Module {
+                     ids[0..., range],
+                     embeddings: embeddings.map { $0[0..., range, 0...] },
+                     cache: cache,
+-                    positions: positions.map { $0[0..., range, 0...] },
++                    positions: chunkPositions(range),
+                     prefetchedNgramRows: currentRows.isEmpty ? nil : currentRows
+                 ).streams)
+             currentRows = nextRows
+@@ -2971,7 +3001,7 @@ package final class Qwen4ExpModelInner: Module {
+             ids[0..., processed...],
+             embeddings: embeddings.map { $0[0..., processed..., 0...] },
+             cache: cache,
+-            positions: positions.map { $0[0..., processed..., 0...] },
++            positions: chunkPositions(processed ..< total),
+             prefetchedNgramRows: currentRows.isEmpty ? nil : currentRows)
+         streams.append(last.streams)
+         prefill.progress?(total, total)
+@@ -2995,7 +3025,21 @@ package final class Qwen4ExpModelInner: Module {
+         let tokens = broadcast(
+             expandedDimensions(index + expandedDimensions(shift, axis: 1), axis: 2),
+             to: [batch, length, 3])
+-        return .shifted(shift, positions: tokens)
++        // Read back only for a prompt step, and only once: the cache keeps it for the next steps.
++        let known =
++            keys.textShift
++            ?? (batch == 1 && length > qwen4ExpKernelRows ? shift.item(Int.self) : nil)
++        return .shifted(shift, positions: tokens, known: known)
++    }
++
++    /// The slice `range` of `positions`, or `nil` for a chunk without any of the `mediaTokens`: its
++    /// text continues from the cache, and the prompt kernels read it.
++    package static func positions(
++        _ positions: MLXArray?, of range: Range<Int>, mediaTokens: [Int]?
++    ) -> MLXArray? {
++        guard let positions else { return nil }
++        if let mediaTokens, !mediaTokens.contains(where: range.contains) { return nil }
++        return positions[0..., range, 0...]
+     }
+ 
+     /// The position the next text token of a one-row `cache` takes: one past the largest
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoE.swift b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+index 10701d5..197be85 100644
+--- a/Libraries/MLXVLM/Models/Qwen4MoE.swift
++++ b/Libraries/MLXVLM/Models/Qwen4MoE.swift
+@@ -226,6 +226,9 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider,
+             visionStartTokenId: config.visionStartTokenId,
+             positionOffset: cache.isEmpty ? 0 : model.nextPosition(cache: cache))
+         let positions = positionIds.transposed(1, 2, 0)
++        let mediaTokens = ids.indices.filter {
++            ids[$0] == config.imageTokenId || ids[$0] == config.videoTokenId
++        }
+ 
+         let cache = cache.isEmpty ? nil : cache
+         if state?[mtpEmitFlagKey] == true {
+@@ -234,7 +237,7 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider,
+             if let cache {
+                 (hidden, streams) = try model.prefillStreams(
+                     tokens, embeddings: embeddings, cache: cache, positions: positions,
+-                    prefill: prefill)
++                    mediaTokens: mediaTokens, prefill: prefill)
+             } else {
+                 let output = model.forward(
+                     tokens, embeddings: embeddings, cache: nil, positions: positions)
+@@ -249,7 +252,8 @@ public final class Qwen4MoE: Module, VLMModel, KVCacheDimensionProvider,
+         func forward(_ range: Range<Int>) -> MLXArray {
+             model(
+                 tokens[0..., range], embeddings: embeddings[0..., range, 0...], cache: cache,
+-                positions: positions[0..., range, 0...])
++                positions: Qwen4ExpModelInner.positions(
++                    positions, of: range, mediaTokens: mediaTokens))
+         }
+         // Without a cache, chunks would not see each other: one forward takes the prompt.
+         let total = tokens.dim(1)
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index db6d08b..0766edb 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -311,6 +311,72 @@ final class Qwen4MoETests: XCTestCase {
+         }
+     }
+ 
++    /// Text after an image reads the prompt kernels: they match the operations, and chunks of text
++    /// match one forward with explicit positions.
++    func testPromptKernelsReadTheTextAfterAnImage() throws {
++        guard Device.defaultDevice().deviceType == .gpu else {
++            throw XCTSkip("The prompt kernels need a Metal GPU")
++        }
++        var root = try XCTUnwrap(
++            JSONSerialization.jsonObject(with: configurationData, options: .json5Allowed)
++                as? [String: Any])
++        var text = try XCTUnwrap(root["text_config"] as? [String: Any])
++        // The dimensions that the kernels take.
++        text["num_attention_heads"] = 8
++        text["num_key_value_heads"] = 1
++        text["head_dim"] = 256
++        text["indexer_head_dim"] = 128
++        text["indexer_budget"] = 32
++        var rope = try XCTUnwrap(text["rope_parameters"] as? [String: Any])
++        rope["partial_rotary_factor"] = 0.25
++        rope["mrope_section"] = [11, 11, 10]
++        text["rope_parameters"] = rope
++        root["text_config"] = text
++        let configuration = try JSONDecoder.json5().decode(
++            Qwen4MoEConfiguration.self, from: JSONSerialization.data(withJSONObject: root))
++        MLXRandom.seed(7)
++        let model = Qwen4MoE(configuration)
++        model.update(parameters: model.mapParameters { $0.asType(.bfloat16) })
++        eval(model)
++
++        let start = Array(Qwen4MoEReferenceValues.tokens[..<Qwen4MoEReferenceValues.prefill])
++        let vocabulary = Int32(configuration.text.text.vocabularySize)
++        let media = Set([configuration.imageTokenId, configuration.visionStartTokenId])
++        let more = (0 ..< Int32(300)).map { ($0 * 37 + 5) % vocabulary }
++            .filter { !media.contains(Int($0)) }
++        let prompt = MLXArray(start + more).reshaped(1, -1)
++
++        func logits(_ kernels: Qwen4PromptKernels, stepSize: Int) throws -> MLXArray {
++            let enabled = Qwen4PromptKernels.enabled
++            defer { Qwen4PromptKernels.enabled = enabled }
++            Qwen4PromptKernels.enabled = kernels
++            let cache = try model.newCache(parameters: nil)
++            let input = LMInput(text: .init(tokens: prompt), image: image)
++            guard
++                case .logits(let output) = try model.prepare(
++                    input, cache: cache, state: nil, prefill: .init(stepSize: stepSize))
++            else {
++                XCTFail("An image prompt returns logits")
++                return MLXArray(0)
++            }
++            let next = model(
++                LMInput.Text(tokens: MLXArray(more[..<40]).reshaped(1, -1)), cache: cache,
++                state: nil)
++            let result = concatenated(
++                [output.logits[0..., -1], next.logits[0..., -1]], axis: 0
++            ).asType(.float32)
++            eval(result)
++            return result
++        }
++        let expected = try logits([], stepSize: 4096)
++        for (kernels, stepSize) in [([], 64), (Qwen4PromptKernels.all, 64), (.all, 100)] {
++            let difference = abs(try logits(kernels, stepSize: stepSize) - expected)
++            XCTAssertLessThan(
++                difference.max().item(Float.self), 0.015 * abs(expected).max().item(Float.self),
++                "\(kernels.names), \(stepSize)")
++        }
++    }
++
+     func testMediaTokensWithoutMediaAreRejected() throws {
+         let model = Qwen4MoE(try configuration())
+         XCTAssertThrowsError(

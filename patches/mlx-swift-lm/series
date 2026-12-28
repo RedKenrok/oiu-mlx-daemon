@@ -49,3 +49,4 @@ speed qwen4/expert-streaming.patch
 speed common/dflash2-drafts.patch
 speed muse-glimmer/dflash2-target.patch
 speed qwen4/checkpoint-names.patch
+speed qwen4/prompt-kernels-after-image.patch

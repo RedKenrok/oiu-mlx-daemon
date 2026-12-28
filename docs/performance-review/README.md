@@ -39,7 +39,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [One image turns off the Qwen4 prompt kernels for the rest of the conversation](qwen4-images-disable-prompt-kernels.md) | Medium for conversations with images | Medium |
 | [The 8-bit cache waits for the GPU after every 64 rows on Qwen3.5 and Qwen3.8](kv8-prefill-waits-per-tile.md) | Medium with `kv_bits = 8` | Small to medium |
 | [Short prompt steps write the full score matrix on Qwen3.5 and Qwen3.8](short-prompt-steps-write-score-matrix.md) | Medium for memory, low for speed | Small to medium |
 | [A faster Gated DeltaNet kernel exists upstream](gated-delta-kernel-is-outdated.md) | Low, about 1 to 2% of prefill | Medium |
