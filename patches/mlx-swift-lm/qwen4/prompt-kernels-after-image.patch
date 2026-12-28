@@ -291,32 +291,42 @@ index 10701d5..197be85 100644
          // Without a cache, chunks would not see each other: one forward takes the prompt.
          let total = tokens.dim(1)
 diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
-index db6d08b..0766edb 100644
+index db6d08b..dbb9aa7 100644
 --- a/Tests/MLXLMTests/Qwen4MoETests.swift
 +++ b/Tests/MLXLMTests/Qwen4MoETests.swift
-@@ -311,6 +311,72 @@ final class Qwen4MoETests: XCTestCase {
+@@ -311,6 +311,82 @@ final class Qwen4MoETests: XCTestCase {
          }
      }
  
 +    /// Text after an image reads the prompt kernels: they match the operations, and chunks of text
-+    /// match one forward with explicit positions.
++    /// match one forward with explicit positions. Each shape takes another attention path.
 +    func testPromptKernelsReadTheTextAfterAnImage() throws {
 +        guard Device.defaultDevice().deviceType == .gpu else {
 +            throw XCTSkip("The prompt kernels need a Metal GPU")
 +        }
++        // The tensor units, the simdgroup kernels, and the kernels for any shape.
++        try checkTextAfterAnImage(keyValueHeads: 1, headDimension: 256, sections: [11, 11, 10])
++        try checkTextAfterAnImage(keyValueHeads: 2, headDimension: 256, sections: [11, 11, 10])
++        try checkTextAfterAnImage(keyValueHeads: 1, headDimension: 128, sections: [6, 5, 5])
++    }
++
++    /// Compares an image prompt with and without the prompt kernels, for one attention shape.
++    private func checkTextAfterAnImage(
++        keyValueHeads: Int, headDimension: Int, sections: [Int]
++    ) throws {
 +        var root = try XCTUnwrap(
 +            JSONSerialization.jsonObject(with: configurationData, options: .json5Allowed)
 +                as? [String: Any])
 +        var text = try XCTUnwrap(root["text_config"] as? [String: Any])
 +        // The dimensions that the kernels take.
 +        text["num_attention_heads"] = 8
-+        text["num_key_value_heads"] = 1
-+        text["head_dim"] = 256
++        text["num_key_value_heads"] = keyValueHeads
++        text["head_dim"] = headDimension
 +        text["indexer_head_dim"] = 128
 +        text["indexer_budget"] = 32
 +        var rope = try XCTUnwrap(text["rope_parameters"] as? [String: Any])
 +        rope["partial_rotary_factor"] = 0.25
-+        rope["mrope_section"] = [11, 11, 10]
++        rope["mrope_section"] = sections
 +        text["rope_parameters"] = rope
 +        root["text_config"] = text
 +        let configuration = try JSONDecoder.json5().decode(
@@ -360,7 +370,7 @@ index db6d08b..0766edb 100644
 +            let difference = abs(try logits(kernels, stepSize: stepSize) - expected)
 +            XCTAssertLessThan(
 +                difference.max().item(Float.self), 0.015 * abs(expected).max().item(Float.self),
-+                "\(kernels.names), \(stepSize)")
++                "\(kernels.names), \(stepSize), \(keyValueHeads) x \(headDimension)")
 +        }
 +    }
 +

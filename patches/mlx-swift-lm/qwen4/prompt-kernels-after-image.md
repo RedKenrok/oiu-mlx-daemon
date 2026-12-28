@@ -14,7 +14,7 @@ A chunk that holds an image still takes the slower path.
 
 ## Checks
 
-`Qwen4MoETests.testPromptKernelsReadTheTextAfterAnImage` compares an image prompt with and without the kernels, with several chunk sizes. It fails when the shift is off by two.
+`Qwen4MoETests.testPromptKernelsReadTheTextAfterAnImage` compares an image prompt with and without the kernels, with several chunk sizes, for the tensor units, the simdgroup kernels and the kernels for any shape. It fails when the shift is off by two.
 
 ## Results
 

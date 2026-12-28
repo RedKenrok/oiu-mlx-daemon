@@ -58,6 +58,7 @@ Qwen4-35B-A3B-oQ4e-mtp with the default settings:
 
 - **Memory.** The model takes 20 GB, and 23 to 24 GB at the peak with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file.
 - **Memory bandwidth limits decode.** A step of one token reads about 2.9 GB of weights, and a step of 8 tokens about 6.9 GB, both at about 113 GB/s. So a step gets cheaper only when it reads fewer bytes, which needs another checkpoint.
+- **Text after an image is read about as fast as other text.** A small image and 20,300 tokens of text take 13.5 to 13.9 s, and the text alone 13.1 to 13.9 s.
 
 These parts give the most speed:
 
@@ -280,7 +281,6 @@ A dense 30B model, so every token reads all the weights:
 
 - **The effort decides the waiting time.** A small riddle takes about 25 s at `low`, and 75 to 107 s at `xhigh`, the default.
 - **A large image and a long text fit together.** A prompt of 32,852 tokens, of which 4,096 are one image, peaks at 24 GB with oQ4e.
-- **Text after an image is read about as fast as other text.** A small image and 20,300 tokens of text take 13.5 to 13.9 s on the Mac mini (M6, 32 GB), and the text alone 13.1 to 13.9 s.
 - **oiu loads the vision encoder only for images,** so a text prompt of 19,101 tokens peaks at 19 GB with oQ4e.
 
 Against oMLX on Muse-Glimmer-1.5-30B-oQ4e, without drafts and without oMLX's image encoder:
