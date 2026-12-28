@@ -57,7 +57,7 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 **Already possible:** a smaller Qwen4 cache, with `kv_bits = 8` ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)).
 
-**Measured earlier and rejected** ([slower alternatives](../technical/performance.md#slower-alternatives)): more drafts on Qwen4, larger command buffers, and loading weights past the file cache.
+**Known to be slower** ([slower alternatives](../technical/performance.md#slower-alternatives)): more drafts on Qwen4, larger command buffers, and loading weights past the file cache.
 
 **Needs a count first:** the model reads its own answer again on the next turn. Continuing from the end of the answer helps only when the client sends it back unchanged, and uio does not send reasoning back by default. First count how many turns match in full.
 
