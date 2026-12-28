@@ -46,6 +46,18 @@ struct MLXFailureTests {
         #expect(throws: APIError.self) { try failure.check(promptTokens: 1) }
     }
 
+    /// An embedding request that runs out of memory must not read like a failed model load.
+    @Test func errorMappingNamesTheSizeOfARequest() async {
+        await #expect {
+            _ = try await Engine.withMLXErrorMapping(promptTokens: 321) { failure in
+                failure.record("[METAL] Command buffer execution failed: Insufficient Memory")
+                try failure.check(promptTokens: 321)
+            }
+        } throws: { error in
+            (error as? APIError)?.status == 503 && (error as? APIError)?.message.contains("321 tokens") == true
+        }
+    }
+
     @Test func loadErrorMappingPrefersRecordedMLXMemoryErrorOverSecondaryErrors() async {
         do {
             _ = try await Engine.withMLXErrorMapping { failure in

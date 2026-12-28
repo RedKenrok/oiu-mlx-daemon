@@ -287,17 +287,17 @@ extension Engine {
             }
         } catch let mlxError as MLXError {
             // Prefer an earlier MLX failure if one happened before the inner scoped error.
-            try failure.check(promptTokens: nil)
+            try failure.check(promptTokens: promptTokens)
             if case .caught(let message) = mlxError {
-                throw MLXFailure.apiError(message, promptTokens: nil)
+                throw MLXFailure.apiError(message, promptTokens: promptTokens)
             }
             throw mlxError
         } catch {
             // An earlier MLX failure leaves downstream arrays zeroed, which can trigger misleading config errors.
-            try failure.check(promptTokens: nil)
+            try failure.check(promptTokens: promptTokens)
             throw error
         }
-        try failure.check(promptTokens: nil)
+        try failure.check(promptTokens: promptTokens)
         return result
     }
 

@@ -788,7 +788,7 @@ A request with many inputs, on the same Mac:
 | 100 texts of 183 tokens | 1.2 s | 7.9 s |
 | 99 texts of 183 tokens and one of 7,400 | 2.0 s | 13 s |
 
-The peak footprint is 1.5 GB for the 0.6B model and 3.5 GB for the 4B model. oiu runs the inputs in groups of similar length with at most 1,024 tokens. Larger groups are slower: with 4,096 tokens, the 4B model needs 10 to 45% more time.
+The peak footprint is 1.5 GB for the 0.6B model and 3.5 GB for the 4B model. oiu runs the inputs in groups of similar length with at most 1,024 tokens, and a longer input alone. Larger groups are slower: with 4,096 tokens, the 4B model needs 10 to 45% more time.
 
 ## Decision
 

@@ -140,8 +140,8 @@ public actor EmbeddingEngine: HostedEmbeddingEngine {
             inputs.flatMap { tokens in
                 [Int32](repeating: 1, count: tokens.count) + [Int32](repeating: 0, count: length - tokens.count)
             }, [inputs.count, length])
-        // A mask takes a byte per pair of tokens and a slower path through the attention. Qwen3 reads from left to right, so no token sees the padding behind it.
-        let needsMask = !(context.model is MLXEmbedders.Qwen3Model) && inputs.contains { $0.count < length }
+        // A mask takes a byte per pair of tokens and a slower path through the attention. Qwen3 reads from left to right, so no token sees the padding behind it. Other models need the mask even without padding: Gemma 3 would otherwise skip tokens with ID 0.
+        let needsMask = !(context.model is MLXEmbedders.Qwen3Model)
         let output = context.model(
             MLXArray(padded, [inputs.count, length]), positionIds: nil, tokenTypeIds: nil,
             attentionMask: needsMask ? mask : nil)
