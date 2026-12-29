@@ -21,7 +21,7 @@ One call of the sampler on made-up scores for 248,320 tokens, on the Mac mini (M
 | 8 | 7.45 ms | 0.50 ms |
 | 16 | 16.59 ms | 0.89 ms |
 
-[Performance](../../../docs/technical/performance.md#sampling-with-top-k) has the speed of whole answers.
+A whole model step with `top_k` takes 8 to 11% less time on Qwen4-35B-A3B, and 5 to 23% less on Qwen3.5-4B. Wide copy steps gain the most.
 
 ## Checks
 

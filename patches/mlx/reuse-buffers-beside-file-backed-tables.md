@@ -19,7 +19,7 @@ The allocator counts the bytes of buffers made by `make_buffer` (which wraps cal
 
 ## Results
 
-Together with a Release build that defines `NDEBUG`, which turns off MLX's debug checks, MTP decode on the Mac mini (M6, 32 GB) became 8 to 11% faster (`docs/technical/performance.md`).
+Together with a Release build that defines `NDEBUG`, which turns off MLX's debug checks, MTP decode on the Mac mini (M6, 32 GB) became 8 to 11% faster.
 
 ## Upstream note
 

@@ -71,4 +71,6 @@ To run the same check on a real conversation, also set `TEST_RUNNER_OIU_TEST_REQ
 
 `expert_memory_gb` must not change a single bit, so its checks compare for equality. `ExpertStreamingTests` in mlx-swift-lm (part of `make test-vendor`) compares the logits of a small Qwen4 checkpoint with some and all experts in memory, and `NemoChonkExpertStreamingTests` does the same for Mistral 5. For the full Qwen4 model, write the same `logits` run twice, once with `--expert-memory-mb 4540`, and compare the two files with `cmp`. `TEST_RUNNER_OIU_TEST_EXPERT_MEMORY_GB` runs `PromptCacheCorrectnessTests` with streamed experts, and its tests change the number of experts in memory between requests (`resizedExpertsKeepTheAnswer`) and in the middle of a prompt and an answer (`expertsShrinkDuringARequest`). A model whose experts do not all fit, such as Mistral 5 Nano on a Mac with 32 GB, needs this variable.
 
-[Performance](performance.md#correctness) has the results. Run `comparisons/compare-logits.swift DIR conv03 conv08` (pointing `DIR` at your local teacher-forcing output folder, for example under the git-ignored `comparisons/out/`) to check a saved run. The script exits with status 1 if any comparison fails.
+## A saved run
+
+Run `comparisons/compare-logits.swift DIR conv03 conv08` (pointing `DIR` at your local teacher-forcing output folder, for example under the git-ignored `comparisons/out/`) to check a saved run. The script exits with status 1 if any comparison fails.

@@ -34,7 +34,7 @@ fi
 derived="$root/.build/xcode-$name"
 bundle="$root/.build/$name-tests.xcresult"
 
-# Test classes and suites to run. Each one covers a patch; see patches/README.md. The tests build in
+# Test classes and suites to run. Each one covers a patch. The tests build in
 # Debug, so MLX keeps its asserts. In the --patched-mlx run, FileBackedEmbeddingTests then also
 # checks patches/mlx/reuse-buffers-beside-file-backed-tables.patch: every file-backed table they free
 # passes the assert that the allocator's count of caller-owned memory never drops below zero.

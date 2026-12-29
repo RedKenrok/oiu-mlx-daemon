@@ -19,7 +19,7 @@
 
 ## Results
 
-See [performance](../../../docs/technical/performance.md#qwen4-decode-hot-path). The direct lookup made file edits with long copies about 2.5% faster. Prose and long-context decode moved within the noise. The prepared head did not change the speed measurably.
+The direct lookup made file edits with long copies about 2.5% faster. Prose and long-context decode moved within the noise. The prepared head did not change the speed measurably.
 
 ## Licence
 

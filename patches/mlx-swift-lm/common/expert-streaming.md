@@ -21,7 +21,11 @@ A model takes part with `ExpertStreamingModel`, and each of its expert layers wi
 
 ## Results
 
-[Performance](../../../docs/technical/performance.md#expert-streaming-on-qwen4) has the speeds and the memory.
+[Expert streaming](../../../docs/reference/configuration.md#expert-streaming-expert_memory_gb) says what a user gains and pays. Three results shaped the design:
+
+- **The wait for the router costs more than the reads.** Decode of Qwen4 loses about a third as soon as experts are streamed, also when 96% of the used experts are in memory.
+- **Longer prompt steps read less.** A step of 2,048 tokens uses almost every expert of a layer, so a prompt of 21,000 tokens takes about half the time with steps of 16,384 tokens.
+- **A larger pool of freed buffers gains no speed,** and raises the peak by up to 10 GB. So oiu keeps it at 1 GB.
 
 ## Checks
 

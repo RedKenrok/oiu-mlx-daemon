@@ -19,4 +19,4 @@ Read `docs/technical/correctness.md` for full details before running checks.
 2. For Qwen4 tool-call parsing changes, regenerate `expected.json` with `comparisons/qwen4_tool_calls.py` and run `make test` (`Qwen4ToolCallTests`).
 3. For Qwen4 segmented encoder changes, run `comparisons/compare_qwen4_encoder.py` and `Qwen4SegmentTokenTests` with `OIU_TEST_MODEL` and `OIU_QWEN4_OFFICIAL_TOKENS`.
 4. Never commit prompt or answer text; write any temporary token dumps under the cache directory or `/private/tmp`.
-5. Record new measurements in `docs/technical/performance.md` with their setup (Mac, commits, versions). Raw output goes into `comparisons/out/`, which git ignores; the docs hold the numbers and the setup.
+5. Put the results with their setup (Mac, commits, versions) in the pull request. The documentation only says what a setting changes in the answers, in its section of `docs/reference/configuration.md`. Raw output goes into `comparisons/out/`, which git ignores.

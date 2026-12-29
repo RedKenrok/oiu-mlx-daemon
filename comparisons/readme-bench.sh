@@ -1,5 +1,5 @@
 #!/bin/sh
-# Unified comparison benchmark for the README performance table (docs/technical/performance.md).
+# Unified comparison benchmark for the table in the README (docs/technical/performance.md describes the requests).
 # Runs decode (story, paragraph, edit, copy), agent-turn cache reuse (turn 2 of Tests/Fixtures/qwen4-session after turn 1),
 # long prefill (~21,000 tokens), and peak physical footprint on one model and one program at a time,
 # restarting the server between runs and writing JSON lines to comparisons/out/readme-bench/.

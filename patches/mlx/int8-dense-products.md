@@ -16,7 +16,7 @@ This is upstream MLX's own code, taken from [#4802](https://github.com/ml-explor
 
 ## How it was checked
 
-`Int8ProductTests.denseInt8ProductsFollowTheSwitch` checks that the switch works, that a product of 512 rows stays within 2% of the 16-bit product, and that a product of 16 rows does not change. [Performance](../../docs/technical/performance.md#int8-prefill-with-mlxs-dense-products) has the speed and the drift of real checkpoints.
+`Int8ProductTests.denseInt8ProductsFollowTheSwitch` checks that the switch works, that a product of 512 rows stays within 2% of the 16-bit product, and that a product of 16 rows does not change. Prompts of real checkpoints take about 20 to 25% less time on Qwen3.5, Qwen3.8 and Muse Glimmer, and [INT8 prefill](../../docs/reference/configuration.md#int8-prefill-int8_prefill--true) says how much the answers change.
 
 ## Upstream note
 

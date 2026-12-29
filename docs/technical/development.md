@@ -99,7 +99,7 @@ mlx-swift is a submodule in `vendor/mlx-swift`, pinned to the release that mlx-s
 4. Rebase the `required` patches of `patches/mlx-swift-lm/series` first, one patch per commit in the temporary worktree, dropping anything upstream now provides. Stage new files with `git add -N` and export each patch with `git diff > "$REPO/patches/mlx-swift-lm/FAMILY/NAME.patch"`. `FAMILY` is the folder of a model family, or `common`. Add a line for a new patch to `series`, below the patches it needs. Put new code and tests in files of their own, and check with `scripts/patch-dependencies.sh` that no patch depends on the text of another without a reason.
 5. Remove the temporary worktree (`git -C vendor/mlx-swift-lm worktree remove --force "$tmp"`), run `make PATCH_SET=required test`, and confirm the required set builds and passes tests on its own.
 6. Repeat in a fresh temporary worktree for the `speed` patches on top of the `required` ones, keeping each prompt kernel in its own file.
-7. Update each changed patch's paired `.md` note and the tables in `patches/README.md`.
+7. Update each changed patch's paired `.md` note.
 8. Run `make vendor`, `make verify-vendor`, `make test-vendor`, `make test`, `make build`, and `make smoke`. Run `TEST_RUNNER_OIU_TEST_MODEL=<dir> make test` when any change can alter model output.
 
 To run mlx-swift-lm's own tests on a patched clone directly, run `xcodebuild test -scheme mlx-swift-lm-Package -destination platform=macOS -skipPackagePluginValidation -skipMacroValidation -only-testing:MLXLMTests/Qwen4MoETests`. Swift Testing functions outside a suite need their full name with argument labels, such as `-only-testing:MLXLMTests/testStoppingEarlyLeavesTheTimelineAtWhatWasEmitted(stopAfter:)`. A selector that matches nothing is ignored without a warning, which is why `scripts/test-vendor.sh` checks the result bundle. A copy of the project without `.git` keeps the patched files and trusts `.oiu-patches`.
@@ -132,7 +132,7 @@ For a quick measurement of a running daemon, use `oiu bench`.
 - **Run only one program that loads a model at a time.** Two Qwen4 servers do not fit in 32 GB, and an overlap crashed the Mac once. oMLX renames its process to `omlx-server`, so stop it by the process ID that `lsof -ti tcp:PORT` gives, and wait until that process has exited.
 - **Measure memory as `phys_footprint`** (`footprint -p PID`, or the "Memory" column of Activity Monitor). The resident size also counts the pages of the n-gram table, which macOS can drop at any time. Watch swap with `sysctl vm.swapusage`.
 - **Use a new offset for each prompt,** because the turn cache answers a repeated prompt from memory.
-- **Record the Mac, the commits and the versions** with the numbers in [performance](performance.md). Raw output stays in `comparisons/out/`.
+- **Record the Mac, the commits and the versions** with the numbers, and put the full results in the pull request. Raw output stays in `comparisons/out/`.
 
 ### Finding where a decode step goes
 

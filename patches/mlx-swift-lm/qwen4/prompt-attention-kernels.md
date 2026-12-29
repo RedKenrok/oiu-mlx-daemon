@@ -21,7 +21,7 @@ This patch writes all four prompt-attention kernels from scratch under the MIT L
 
 ## Results
 
-On the Mac mini (M6, 32 GB) and the MacBook Air (M1, 8 GB), these kernels are slower than MLX's own sparse attention path: on the Mac mini (M6, 32 GB), a 21,004-token prompt took 17.6 to 18.6 s with them and 15.0 to 16.1 s without them, on both matrix paths; on the MacBook Air (M1, 8 GB) at 2,048 rows with 20,000 cached tokens, their top-k kernel takes 213.5 ms against 47.4 ms for MLX. `qwen4/prompt-attention-simdgroup` (MIT `simdgroup_matrix` on M1 to M4) and `qwen4/prompt-attention-nax` (Apache-2.0 tensor units on M5 and newer) now run faster kernels in their place on every Apple Silicon GPU, leaving these portable kernels only for fallback shapes ([performance](../../../docs/technical/performance.md#qwen4-prompt-attention-on-apple-m1-to-m4)).
+On the Mac mini (M6, 32 GB) and the MacBook Air (M1, 8 GB), these kernels are slower than MLX's own sparse attention path: on the Mac mini (M6, 32 GB), a 21,004-token prompt took 17.6 to 18.6 s with them and 15.0 to 16.1 s without them, on both matrix paths; on the MacBook Air (M1, 8 GB) at 2,048 rows with 20,000 cached tokens, their top-k kernel takes 213.5 ms against 47.4 ms for MLX. `qwen4/prompt-attention-simdgroup` (MIT `simdgroup_matrix` on M1 to M4) and `qwen4/prompt-attention-nax` (Apache-2.0 tensor units on M5 and newer) now run faster kernels in their place on every Apple Silicon GPU, leaving these portable kernels only for fallback shapes.
 
 ## Licence
 
