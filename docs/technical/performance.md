@@ -296,7 +296,7 @@ Against oMLX on Muse-Glimmer-1.5-30B-oQ4e, without drafts and without oMLX's ima
 
 - **Decode is level.** Memory bandwidth limits both programs.
 - **Long prompts are faster in oiu.** The speed of both programs varies between days, and their rows come from different days.
-- **The second turn is level.** It adds about 1,150 tokens to the conversation.
+- **The second turn is level.**
 
 ### Prompt steps of large dense models
 
@@ -501,7 +501,7 @@ A build with only the required patches (`make PATCH_SET=required build`) against
 | Qwen3.8-27B | required only | 12.1 | 12.2 | 12.9 | 11.8 | 281 tok/s |
 | Qwen3.8-27B | all patches | 14.7 | 17.0 | 15.3 | 18.0 | 296 tok/s |
 
-On Qwen4, long prompts are 34% faster and a copy decodes twice as fast. On Qwen3.8, decoding is 18 to 53% faster, mostly because more drafts per step work, and long prompts are 6% faster.
+On Qwen4, long prompts are 34% faster and a copy decodes twice as fast. On Qwen3.8, decoding is 18 to 53% faster, mostly because more drafts per step work, and long prompts are 5% faster.
 
 ## Long contexts with 16-bit and 8-bit caches
 
