@@ -29,13 +29,13 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [Short prompt steps write the full score matrix on Qwen3.5 and Qwen3.8](short-prompt-steps-write-score-matrix.md) | Medium for memory, low for speed | Small to medium |
+| [Prompt steps write the full score matrix on Qwen3.5 and Qwen3.8 on M1 to M4](short-prompt-steps-write-score-matrix.md) | Medium for memory, low for speed | Small to medium |
 | [A faster Gated DeltaNet kernel exists upstream](gated-delta-kernel-is-outdated.md) | Low, about 1 to 2% of prefill | Medium |
 | [MLX frees all pooled buffers after every prompt chunk](buffer-pool-cleared-per-chunk.md) | Low, at most about 2% of prefill | Small |
 
 ## Left out
 
-**Known separately:** rounding the dense projections and the shared expert to 8-bit, and a fused `gate + up + SiLU` kernel for Qwen3.8.
+**Known separately:** a fused `gate + up + SiLU` kernel for Qwen3.8. The split and the SiLU take at most 0.75 s of a prompt of 20,291 tokens, which takes 56 to 71 s in total (Mac mini, M6, 32 GB).
 
 **Already possible:** a smaller Qwen4 cache, with `kv_bits = 8` ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)).
 

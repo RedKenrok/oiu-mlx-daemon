@@ -1,0 +1,137 @@
+diff --git a/Libraries/MLXLMCommon/AttentionUtils.swift b/Libraries/MLXLMCommon/AttentionUtils.swift
+index 1f8343e..7b87e67 100644
+--- a/Libraries/MLXLMCommon/AttentionUtils.swift
++++ b/Libraries/MLXLMCommon/AttentionUtils.swift
+@@ -53,7 +53,9 @@ package enum AttentionKVState {
+         switch self {
+         case .regular(let keys, let values):
+             return MLXFast.scaledDotProductAttention(
+-                queries: queries, keys: keys, values: values, scale: scale, mask: mask)
++                queries: queries, keys: keys, values: values, scale: scale, mask: mask,
++                forceFused: usesTensorUnitAttention(
++                    queries: queries, valueHeadDim: values.dim(-1), mask: mask))
+         case .quantized(let keys, let values, let groupSize, let bits, let mode):
+             return quantizedCacheAttention(
+                 queries: queries, quantizedKeys: keys, quantizedValues: values,
+@@ -170,7 +172,9 @@ public func attentionWithCacheUpdate(
+             keys: cachedKeys,
+             values: cachedValues,
+             scale: scale,
+-            mask: mask
++            mask: mask,
++            forceFused: usesTensorUnitAttention(
++                queries: queries, valueHeadDim: cachedValues.dim(-1), mask: mask)
+         )
+     }
+ }
+@@ -189,9 +193,10 @@ package func quantizedCacheAttention(
+ ) -> MLXArray {
+     // Scales carry one entry per group, so they recover the value head dim for any mode.
+     let valueHeadDim = quantizedValues.1.dim(-1) * groupSize
+-    if usesDequantizedPrefillAttention(queries: queries, valueHeadDim: valueHeadDim)
+-        || usesDequantizedTensorUnitAttention(
+-            queries: queries, valueHeadDim: valueHeadDim, mask: mask)
++    let usesTensorUnits = usesTensorUnitAttention(
++        queries: queries, valueHeadDim: valueHeadDim, mask: mask)
++    if usesTensorUnits
++        || usesDequantizedPrefillAttention(queries: queries, valueHeadDim: valueHeadDim)
+     {
+         // Prefill over a quantized cache: dequantize once and run the fused kernel
+         // instead of materializing [B, H, L, N] scores through quantized matmuls.
+@@ -202,7 +207,8 @@ package func quantizedCacheAttention(
+             quantizedValues.0, scales: quantizedValues.1, biases: quantizedValues.2,
+             groupSize: groupSize, bits: bits, mode: mode, dtype: queries.dtype)
+         return MLXFast.scaledDotProductAttention(
+-            queries: queries, keys: keys, values: values, scale: scale, mask: mask)
++            queries: queries, keys: keys, values: values, scale: scale, mask: mask,
++            forceFused: usesTensorUnits)
+     }
+     if let output = quantizedCacheDecodeAttention(
+         queries: queries, quantizedKeys: quantizedKeys, quantizedValues: quantizedValues,
+@@ -228,7 +234,7 @@ package let dequantizedPrefillAttentionMinimumLength = 64
+ /// Head dims whose fused SDPA kernel MLX compiles for every GPU generation
+ /// (`mlx/backend/metal/scaled_dot_product_attention.cpp`). MLX routes 192 and 256 to
+ /// its unfused path on most GPUs, where the quantized matmuls are competitive, so they stay out.
+-/// ``usesDequantizedTensorUnitAttention(queries:valueHeadDim:mask:hasTensorUnits:)`` covers 256.
++/// ``usesTensorUnitAttention(queries:valueHeadDim:mask:hasTensorUnits:)`` covers 256.
+ package let dequantizedPrefillAttentionHeadDims: Set<Int> = [64, 72, 80, 96, 128]
+ 
+ /// Whether prefill attention over a quantized cache should dequantize and use the fused
+@@ -240,16 +246,16 @@ package func usesDequantizedPrefillAttention(queries: MLXArray, valueHeadDim: In
+         && dequantizedPrefillAttentionHeadDims.contains(headDim)
+ }
+ 
+-/// Whether MLX has a fused kernel on the tensor units for these queries with a head dim of 256.
++/// Whether to ask MLX for its fused kernel on the tensor units, for a head dim of 256.
+ ///
+-/// The limits are those of `ScaledDotProductAttention::use_fallback` in MLX. Below them, MLX would
+-/// write the scores of all queries at once, so the tiled quantized route is better.
+-package func usesDequantizedTensorUnitAttention(
++/// MLX itself only picks it from 512 rows, and writes the scores of all queries to memory below.
++/// Measured with 16 and 24 heads on an M6, the fused kernel is faster from 64 rows.
++package func usesTensorUnitAttention(
+     queries: MLXArray, valueHeadDim: Int, mask: MLXFast.ScaledDotProductAttentionMaskMode,
+     hasTensorUnits: Bool = TensorUnits.isAvailable
+ ) -> Bool {
+     if case .none = mask { return false }
+-    let fewestRows = queries.dim(0) * queries.dim(1) >= 8 ? 512 : 1024
++    let fewestRows = queries.dim(0) * queries.dim(1) >= 8 ? 64 : 1024
+     return hasTensorUnits && queries.dtype != .float32
+         && queries.dim(-1) == 256 && valueHeadDim == 256 && queries.dim(2) >= fewestRows
+ }
+diff --git a/Tests/MLXLMTests/KVCacheTests.swift b/Tests/MLXLMTests/KVCacheTests.swift
+index 856eba4..412a29a 100644
+--- a/Tests/MLXLMTests/KVCacheTests.swift
++++ b/Tests/MLXLMTests/KVCacheTests.swift
+@@ -2133,17 +2133,17 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
+                 queries: deterministicTensor(shape: [1, 4, 64, 128], salt: 51), valueHeadDim: 64))
+     }
+ 
+-    @Test func testDequantizedTensorUnitAttentionRouteGates() {
++    @Test func testTensorUnitAttentionRouteGates() {
+         func uses(
+             _ shape: [Int], _ dtype: DType = .bfloat16, valueHeadDim: Int = 256,
+             mask: MLXFast.ScaledDotProductAttentionMaskMode = .causal, hasTensorUnits: Bool = true
+         ) -> Bool {
+-            usesDequantizedTensorUnitAttention(
++            usesTensorUnitAttention(
+                 queries: MLXArray.zeros(shape, dtype: dtype), valueHeadDim: valueHeadDim,
+                 mask: mask, hasTensorUnits: hasTensorUnits)
+         }
+-        #expect(uses([1, 8, 512, 256]))
+-        #expect(!uses([1, 8, 511, 256]))
++        #expect(uses([1, 8, 64, 256]))
++        #expect(!uses([1, 8, 63, 256]))
+         #expect(!uses([1, 4, 512, 256]))
+         #expect(uses([1, 4, 1024, 256]))
+         #expect(!uses([1, 8, 512, 128]))
+@@ -2246,6 +2246,29 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
+         }
+     }
+ 
++    @Test(.enabled(if: TensorUnits.isAvailable, "Needs a GPU with tensor units."), arguments: [64, 300])
++    func testShortPromptStepsMatchTheUnfusedAttention(rows: Int) {
++        let cached = 1500
++        let shape = [1, 4, cached + rows, 256]
++        let keys = deterministicTensor(shape: shape, salt: 70).asType(.bfloat16)
++        let values = deterministicTensor(shape: shape, salt: 71).asType(.bfloat16)
++        let queries = deterministicTensor(shape: [1, 16, rows, 256], salt: 72).asType(.bfloat16)
++        let causal = createCausalMask(n: rows, offset: cached)
++        for mask in [MLXFast.ScaledDotProductAttentionMaskMode.causal, .array(causal)] {
++            for cache in [KVCacheSimple(), QuantizedKVCache(groupSize: 64, bits: 8)] as [any KVCache] {
++                _ = AttentionKVState.update(
++                    keys: keys[0..., 0..., ..<cached], values: values[0..., 0..., ..<cached], cache: cache)
++                let output = attentionWithCacheUpdate(
++                    queries: queries, keys: keys[0..., 0..., cached...],
++                    values: values[0..., 0..., cached...], cache: cache, scale: 1 / 16, mask: mask)
++                let expected = MLXFast.scaledDotProductAttention(
++                    queries: queries.asType(.float32), keys: keys.asType(.float32),
++                    values: values.asType(.float32), scale: 1 / 16, mask: mask)
++                #expect(relativeRMSError(output, expected) < 1e-2)
++            }
++        }
++    }
++
+     @Test func testVarianceNormalizedKVCacheQuantizedTileAttentionSupportsGQA() {
+         let nativeCache = VarianceNormalizedKVCache(
+             tileSize: 32, keyBits: 4, valueBits: 4, sinkhornIterations: 2)

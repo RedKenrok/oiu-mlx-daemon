@@ -553,6 +553,7 @@ One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB), 
 | Qwen3.8-27B | 36,704 | 8 | 143.4 s | 6.8 | 21 GB |
 
 - **On the Mac mini (M6, 32 GB), the 8-bit cache costs almost no speed.** Qwen3.5-9B is level with 16 bits. Qwen3.8-27B reads prompts 4% slower, because it converts the cache to 16 bits in every step of 512 tokens, and decodes at the same speed.
+- **A follow-up message in a long conversation is read about as fast with both caches.** On M5 and newer, steps of 64 tokens and more use MLX's fused attention (`common/fused-attention-for-short-prompt-steps`). About 390 new tokens on 50,000 cached ones take 0.86 s with 16 bits and 0.90 s with 8 bits on Qwen3.5-9B.
 - **M1 to M4 read prompts in blocks of 64 rows,** because MLX has no fused attention for a head size of 256 there. The speed there has not been compared with 16 bits.
 - **The answers stay close.** [Configuration](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) has the drift per model.
 
