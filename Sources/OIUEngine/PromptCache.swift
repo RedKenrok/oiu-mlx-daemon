@@ -236,15 +236,16 @@ public final class PromptCache {
             #endif
         }
 
-        /// Adds the snapshots at `points`, which lie before the end of the layers, from the states that the layers kept.
-        func takeSnapshots(at points: [Int]) {
+        /// Adds the snapshots at the `points` that all layers have passed, from the states that the layers kept. Returns the last of those points.
+        @discardableResult
+        func takeSnapshots(at points: [Int]) -> Int? {
             #if !OIU_REQUIRED_PATCHES_ONLY
-                guard !points.isEmpty else { return }
-                var copies = points.map { _ in [Int: any KVCache]() }
-                for index in snapshotLayers {
-                    let kept = (layers[index] as? MambaCache)?.takeKeptStates() ?? []
-                    precondition(kept.count == points.count, "a layer did not keep its state at every point")
-                    for (place, state) in kept.enumerated() { copies[place][index] = state }
+                guard !points.isEmpty else { return nil }
+                let kept = snapshotLayers.map { ($0, (layers[$0] as? MambaCache)?.takeKeptStates() ?? []) }
+                // An interrupted part ends before some of the points.
+                let points = points.prefix(kept.map(\.1.count).min() ?? 0)
+                let copies = points.indices.map { place in
+                    Dictionary(uniqueKeysWithValues: kept.map { ($0.0, $0.1[place] as any KVCache) })
                 }
                 // The states are lazy, and would keep the inputs of the pass in memory.
                 eval(copies.flatMap { $0.values.flatMap { $0.innerState() } })
@@ -254,6 +255,9 @@ public final class PromptCache {
                             length: length, layers: layers, bytes: layers.values.reduce(0) { $0 + Entry.bytes(of: $1) })
                     )
                 }
+                return points.last
+            #else
+                return nil
             #endif
         }
 

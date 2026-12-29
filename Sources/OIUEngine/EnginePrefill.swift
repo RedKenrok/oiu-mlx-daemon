@@ -46,8 +46,10 @@ extension Engine {
         let points = snapshotPoints(prompt, after: position, interval: snapshotInterval)
         let keepsStatesInside = canKeepStatesInsidePart(prompt, entry: entry, model: model)
         for point in points {
-            // The part that ends at a later point also takes the snapshot of this one.
-            if keepsStatesInside, mandatoryPoints.contains(point), point != points.last { continue }
+            // The part that ends at a later point also takes the snapshot of this one. The points of
+            // the interval still end a part, so that memory can come free there.
+            let isIntervalPoint = snapshotInterval > 0 && point.isMultiple(of: snapshotInterval)
+            if keepsStatesInside, mandatoryPoints.contains(point), !isIntervalPoint, point != points.last { continue }
             let innerPoints = points.filter { position < $0 && $0 < point }
             try Task.checkCancellation()
             if stopCheck?() == true { throw APIError.memoryPressure }
@@ -107,8 +109,16 @@ extension Engine {
                 entry.keepStates(at: innerPoints, after: position)
                 let range = position..<point
                 let segmentInput = makeInput(prompt: prompt, imagePayload: imagePayload, range: range)
-                targetState = try prefill(
-                    segmentInput, model: model, cache: entry.layers, state: targetState, stepSize: stepSize)
+                do {
+                    targetState = try prefill(
+                        segmentInput, model: model, cache: entry.layers, state: targetState, stepSize: stepSize)
+                } catch {
+                    // A cancelled request keeps the snapshots that it reached. The cache cuts the entry back to the last one.
+                    if failure?.message == nil, let reached = entry.takeSnapshots(at: innerPoints) {
+                        entry.tokens = Array(prompt.cacheKeys[..<reached])
+                    }
+                    throw error
+                }
             }
             entry.drafter?.keepWindow(at: point)
             try failure?.check(promptTokens: prompt.tokens.count)

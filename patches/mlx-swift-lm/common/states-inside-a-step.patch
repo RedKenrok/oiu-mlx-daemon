@@ -1,19 +1,19 @@
 diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
-index 56ecd2c..6330fad 100644
+index 56ecd2c..aebd2ec 100644
 --- a/Libraries/MLXLMCommon/KVCache.swift
 +++ b/Libraries/MLXLMCommon/KVCache.swift
-@@ -2088,6 +2088,10 @@ public class ArraysCache: BaseKVCache {
+@@ -2087,6 +2087,10 @@ public class ArraysCache: BaseKVCache {
+     }
  }
  
- /// Simple cache for Mamba-style state space models
 +/// A model whose recurrent layers can keep their state in the middle of a step, through
 +/// ``MambaCache/keepStates(after:)``. All its other caches must be able to go back to any length.
 +public protocol StatePointModel: BaseLanguageModel {}
 +
+ /// Simple cache for Mamba-style state space models
  public class MambaCache: ArraysCache {
      public override class var serializedClassName: String? { "MambaCache" }
- 
-@@ -2121,6 +2125,39 @@ public class MambaCache: ArraysCache {
+@@ -2121,6 +2125,41 @@ public class MambaCache: ArraysCache {
  
      private var speculativeCheckpoints: SpeculativeCheckpoints?
  
@@ -21,9 +21,11 @@ index 56ecd2c..6330fad 100644
 +    private var statePoints = [Int]()
 +    private var keptStates = [MambaCache]()
 +
-+    /// Keep a copy of the state after each of `tokenCounts` more tokens, in ascending order, as
-+    /// if a step ended there. Only the layers of a ``StatePointModel`` do this.
++    /// Keep a copy of the state after each of `tokenCounts` more tokens, as if a step ended there.
++    /// The counts must be positive and strictly ascending. Only the layers of a
++    /// ``StatePointModel`` do this.
 +    public func keepStates(after tokenCounts: [Int]) {
++        precondition(zip([0] + tokenCounts, tokenCounts).allSatisfy { $0 < $1 })
 +        statePoints = tokenCounts
 +        keptStates = []
 +    }

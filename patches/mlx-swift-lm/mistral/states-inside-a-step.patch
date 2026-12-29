@@ -40,10 +40,10 @@ index 5583c01..bd90594 100644
      var expertStreamingLayers: [any ExpertStreamingLayer] { language.expertStreamingLayers }
      var reasoningConfig: ReasoningConfig? { language.reasoningConfig }
 diff --git a/Tests/MLXLMTests/NemoChonkTests.swift b/Tests/MLXLMTests/NemoChonkTests.swift
-index 5aa163f..5f4f6ae 100644
+index 5aa163f..660fa40 100644
 --- a/Tests/MLXLMTests/NemoChonkTests.swift
 +++ b/Tests/MLXLMTests/NemoChonkTests.swift
-@@ -39,6 +39,35 @@ struct NemoChonkTests {
+@@ -39,6 +39,40 @@ struct NemoChonkTests {
          }
      }
  
@@ -70,6 +70,11 @@ index 5aa163f..5f4f6ae 100644
 +                for (x, y) in zip(states[place].state, reference[index].state) {
 +                    let difference = abs(x - y).max().item(Float.self)
 +                    #expect(difference < MatmulPrecision.splitTolerance, "point \(point)")
++                }
++                // The limit would not hide the state of another point.
++                if place > 0 {
++                    let other = abs(states[place - 1].state[0] - reference[index].state[0]).max()
++                    #expect(other.item(Float.self) > 10 * MatmulPrecision.splitTolerance)
 +                }
 +            }
 +        }

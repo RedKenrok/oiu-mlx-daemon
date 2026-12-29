@@ -2,7 +2,7 @@
 
 ## Why
 
-A recurrent layer cannot go back to an earlier token. So oiu saves its state at places where a later request may continue, and ended a prompt step at each of them. Every step is a pass through all layers. When the experts of a model are on the SSD, a step of 50 tokens reads about 40% as many of them as a step of 900.
+A recurrent layer cannot go back to an earlier token. So oiu saves its state at places where a later request may continue. Without this patch, the state is only known where a prompt step ends, and each such place needs a step of its own. Every step is a pass through all layers. When the experts of a model are on the SSD, a step of 50 tokens reads about 40% as many of them as a step of 900.
 
 ## The change
 

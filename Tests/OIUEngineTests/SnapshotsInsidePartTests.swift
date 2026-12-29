@@ -4,10 +4,38 @@
     import MLX
     import MLXLLM
     import MLXLMCommon
+    import MLXNN
     import Testing
 
     @testable import OIUEngine
     @testable import OIUPrompt
+
+    /// Stops in the middle of a part, as a cancelled request does.
+    private final class InterruptedModel: Module, LanguageModel, StatePointModel {
+        let model: NemoChonkModel
+        let readTokens: Int
+
+        init(_ model: NemoChonkModel, after readTokens: Int) {
+            self.model = model
+            self.readTokens = readTokens
+        }
+
+        /// Reads the first tokens, and then ends as a cancelled task does.
+        func prepare(
+            _ input: LMInput, cache: [KVCache], state: LMOutput.State?, prefill: PrefillParameters
+        ) throws -> PrepareResult {
+            eval(model(input.text.tokens[..<readTokens].reshaped(1, -1), cache: cache))
+            throw CancellationError()
+        }
+
+        /// Passes a step on to the model.
+        func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray { model(inputs, cache: cache) }
+
+        /// The caches of the model.
+        func newCache(parameters: GenerateParameters?) throws -> [KVCache] {
+            try model.newCache(parameters: parameters)
+        }
+    }
 
     /// Reads prompts of a tiny Mistral 5 with random weights, whose recurrent layers keep their state in the middle of a pass.
     @Suite(.serialized)
@@ -29,6 +57,8 @@
               "residual": { "wide_residual": { "num_residuals": 3 } }
             }
             """
+        /// GPUs with tensor units multiply float32 matrices less precisely, so a pass that is split elsewhere rounds differently.
+        private static let tolerance = TensorUnits.isAvailable ? 2e-2 : 1e-3
         private static let tokens = (0..<120).map { ($0 * 37 + $0 / 9) % 251 }
 
         /// The model, with the same weights in every test.
@@ -56,40 +86,56 @@
             return (entry, parts)
         }
 
-        /// The logits of the token at `length`, after the tokens that `entry` holds.
-        private static func nextLogits(_ model: NemoChonkModel, _ entry: PromptCache.Entry, at length: Int) -> MLXArray
-        {
-            model(MLXArray([tokens[length]]).reshaped(1, 1), cache: entry.layers)
+        /// Checks that `entry` goes on after `length` tokens as a prompt that ends there.
+        private static func expectSameNextToken(
+            _ model: NemoChonkModel, _ entry: PromptCache.Entry, at length: Int
+        ) throws {
+            let fresh = try read(model, points: [length]).entry
+            let next = MLXArray([tokens[length]]).reshaped(1, 1)
+            let logits = model(next, cache: entry.layers)
+            let expected = model(next, cache: fresh.layers)
+            #expect(allClose(logits, expected, rtol: tolerance, atol: tolerance).item(Bool.self), "length \(length)")
         }
 
         /// One part takes all snapshots, and the conversation continues from each of them as from a prompt that ends there.
         @Test func onePartTakesAllSnapshots() throws {
             let model = try Self.model()
-            let points = [5, 33, 40, 110]
+            // 32 and 64 are also the ends of a prefill step.
+            let points = [5, 32, 40, 64, 110]
             let (entry, parts) = try Self.read(model, points: points)
             #expect(parts == 1)
             #expect(entry.snapshots.map(\.length) == points)
             #expect(entry.snapshots.allSatisfy { $0.bytes > 0 })
-            for point in points {
-                let fresh = try Self.read(model, points: [point]).entry
-                let branch = entry.branch(at: point)
-                #expect(
-                    allClose(
-                        Self.nextLogits(model, branch, at: point), Self.nextLogits(model, fresh, at: point), rtol: 1e-3,
-                        atol: 1e-3
-                    ).item(Bool.self), "length \(point)")
-            }
+            for point in points { try Self.expectSameNextToken(model, entry.branch(at: point), at: point) }
             // The next turn starts at a snapshot from inside the part.
-            let next = try Self.read(model, points: points, from: entry.branch(at: 33), reused: 33)
+            let next = try Self.read(model, points: points, from: entry.branch(at: 32), reused: 32)
             #expect(next.parts == 1)
             #expect(next.entry.snapshots.map(\.length) == points)
+            for point in points { try Self.expectSameNextToken(model, next.entry.branch(at: point), at: point) }
         }
 
-        /// The points every `snapshotInterval` tokens still end a part, because a request can stop only there.
+        /// A cancelled request keeps the snapshots that it passed, and the next one continues from the last of them.
+        @Test func anInterruptedPartKeepsItsSnapshots() throws {
+            let model = try Self.model()
+            let entry = PromptCache.Entry(layers: try model.newCache(parameters: nil))
+            #expect(throws: CancellationError.self) {
+                try Engine.readToSnapshots(
+                    RenderedPrompt(tokens: Self.tokens, primedReasoning: false, snapshotPoints: [5, 40, 80, 110]),
+                    from: .init(entry: entry, reused: 0, decision: .miss), model: InterruptedModel(model, after: 60),
+                    stepSize: 32, snapshotInterval: 0)
+            }
+            #expect(entry.snapshots.map(\.length) == [5, 40])
+            #expect(entry.tokens == Array(Self.tokens[..<40]))
+            entry.restore(to: 40)
+            try Self.expectSameNextToken(model, entry, at: 40)
+        }
+
+        /// The points every `snapshotInterval` tokens still end a part, also when a message ends there, because a request frees memory only between parts.
         @Test func intervalsEndParts() throws {
             let (entry, parts) = try Self.read(try Self.model(), points: [5, 70, 110], interval: 50)
             #expect(parts == 3)
             #expect(entry.snapshots.map(\.length) == [5, 50, 70, 100, 110])
+            #expect(try Self.read(try Self.model(), points: [50, 110], interval: 50).parts == 3)
         }
 
         /// A prompt with an image ends a part at each point.

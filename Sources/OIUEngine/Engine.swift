@@ -649,9 +649,9 @@ public final class Engine: Sendable {
     /// Reads the prompt and generates until a stop token or maxTokens.
     ///
     /// The prompt cache supplies the start of the prompt that an earlier request
-    /// has read. The rest is read up to each snapshot point, where the cache copies
-    /// the layers that cannot be cut back, and then the token iterator reads the
-    /// last part and generates. Cancelling the calling task stops the work between
+    /// has read. The rest is read in parts that end at a snapshot point, where the cache
+    /// copies the layers that cannot be cut back. Some models also keep their state at the
+    /// points inside a part. Then the token iterator reads the last part and generates. Cancelling the calling task stops the work between
     /// prefill chunks or between tokens. The events arrive in order through onEvent.
     public func generate(
         prompt: RenderedPrompt, request: ChatRequest, maxTokens: Int,
