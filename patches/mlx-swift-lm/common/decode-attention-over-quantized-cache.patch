@@ -1,0 +1,314 @@
+diff --git a/Libraries/MLXLMCommon/AttentionUtils.swift b/Libraries/MLXLMCommon/AttentionUtils.swift
+index c4f8331..1f8343e 100644
+--- a/Libraries/MLXLMCommon/AttentionUtils.swift
++++ b/Libraries/MLXLMCommon/AttentionUtils.swift
+@@ -204,6 +204,12 @@ package func quantizedCacheAttention(
+         return MLXFast.scaledDotProductAttention(
+             queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+     }
++    if let output = quantizedCacheDecodeAttention(
++        queries: queries, quantizedKeys: quantizedKeys, quantizedValues: quantizedValues,
++        scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
++    {
++        return output
++    }
+     return quantizedScaledDotProductAttention(
+         queries: queries, quantizedKeys: quantizedKeys, quantizedValues: quantizedValues,
+         scale: scale, mask: mask, groupSize: groupSize, bits: bits, mode: mode)
+@@ -221,7 +227,8 @@ package let dequantizedPrefillAttentionMinimumLength = 64
+ 
+ /// Head dims whose fused SDPA kernel MLX compiles for every GPU generation
+ /// (`mlx/backend/metal/scaled_dot_product_attention.cpp`). MLX routes 192 and 256 to
+-/// its unfused path, where the quantized matmuls are competitive, so they stay out.
++/// its unfused path on most GPUs, where the quantized matmuls are competitive, so they stay out.
++/// ``usesDequantizedTensorUnitAttention(queries:valueHeadDim:mask:hasTensorUnits:)`` covers 256.
+ package let dequantizedPrefillAttentionHeadDims: Set<Int> = [64, 72, 80, 96, 128]
+ 
+ /// Whether prefill attention over a quantized cache should dequantize and use the fused
+diff --git a/Libraries/MLXLMCommon/QuantizedCacheDecodeAttention.swift b/Libraries/MLXLMCommon/QuantizedCacheDecodeAttention.swift
+new file mode 100644
+index 0000000..1f04b41
+--- /dev/null
++++ b/Libraries/MLXLMCommon/QuantizedCacheDecodeAttention.swift
+@@ -0,0 +1,156 @@
++// Copyright © 2026 Apple Inc.
++
++import MLX
++
++/// Attention of a few queries over an 8-bit cache, for a head dim of 256.
++///
++/// As in MLX's `sdpa_vector_2pass`, the first kernel goes through every `BLOCKS`-th cached token in
++/// each block, and the second joins the blocks. The rows stay 8-bit in memory.
++private enum QuantizedCacheDecodeKernels {
++    static let blocks = MLXFast.metalKernel(
++        name: "quantized_cache_attention_blocks",
++        inputNames: [
++            "q", "k", "k_scales", "k_biases", "v", "v_scales", "v_biases", "mask", "scale",
++        ],
++        outputNames: ["partial", "sums", "maxs"],
++        source: """
++            const uint lane = thread_position_in_threadgroup.x;
++            const uint block = thread_position_in_grid.z;
++            const uint rows = q_shape[2], total = k_shape[2];
++            const uint query = thread_position_in_grid.y % (RATIO * rows);
++            const uint kv_head = thread_position_in_grid.y / (RATIO * rows);
++            const uint head = kv_head * RATIO + query / rows, row = query % rows;
++
++            const device T* qp = q + head * q_strides[1] + row * q_strides[2] + lane * 8;
++            const float4 q0 = scale * float4(qp[0], qp[1], qp[2], qp[3]);
++            const float4 q1 = scale * float4(qp[4], qp[5], qp[6], qp[7]);
++            const float q_sum = dot(q0 + q1, float4(1));
++
++            const device uchar4* kp = (const device uchar4*)(
++                k + kv_head * k_strides[1] + block * k_strides[2]) + lane * 2;
++            const device uchar4* vp = (const device uchar4*)(
++                v + kv_head * v_strides[1] + block * v_strides[2]) + lane * 2;
++            const uint group = lane / 8;
++            const device T* ks = k_scales + kv_head * k_scales_strides[1]
++                + block * k_scales_strides[2] + group;
++            const device T* kb = k_biases + kv_head * k_biases_strides[1]
++                + block * k_biases_strides[2] + group;
++            const device T* vs = v_scales + kv_head * v_scales_strides[1]
++                + block * v_scales_strides[2] + group;
++            const device T* vb = v_biases + kv_head * v_biases_strides[1]
++                + block * v_biases_strides[2] + group;
++            const size_t k_step = BLOCKS * k_strides[2], v_step = BLOCKS * v_strides[2];
++            const size_t ks_step = BLOCKS * k_scales_strides[2];
++            const size_t kb_step = BLOCKS * k_biases_strides[2];
++            const size_t vs_step = BLOCKS * v_scales_strides[2];
++            const size_t vb_step = BLOCKS * v_biases_strides[2];
++
++            float4 o0 = 0, o1 = 0;
++            float highest = -FLT_MAX, sum = 0;
++            for (uint token = block; token < total; token += BLOCKS) {
++                const float4 k0 = float4(kp[0]), k1 = float4(kp[1]);
++                const float4 v0 = float4(vp[0]), v1 = float4(vp[1]);
++                const float k_scale = *ks, k_bias = *kb, v_scale = *vs, v_bias = *vb;
++                if (!HAS_MASK || mask[(rows > 1 ? row * total : 0) + token]) {
++                    const float score = simd_sum(
++                        k_scale * (dot(q0, k0) + dot(q1, k1)) + k_bias * q_sum);
++                    const float next = max(highest, score);
++                    const float keep = fast::exp(highest - next), add = fast::exp(score - next);
++                    highest = next;
++                    sum = sum * keep + add;
++                    const float weight = add * v_scale, offset = add * v_bias;
++                    o0 = o0 * keep + weight * v0 + offset;
++                    o1 = o1 * keep + weight * v1 + offset;
++                }
++                kp = (const device uchar4*)((const device uint*)kp + k_step);
++                vp = (const device uchar4*)((const device uint*)vp + v_step);
++                ks += ks_step; kb += kb_step; vs += vs_step; vb += vb_step;
++            }
++
++            const uint out = (head * rows + row) * BLOCKS + block;
++            if (lane == 0) { sums[out] = sum; maxs[out] = highest; }
++            device float* p = partial + size_t(out) * 256 + lane * 8;
++            for (int i = 0; i < 4; ++i) { p[i] = o0[i]; p[i + 4] = o1[i]; }
++            """,
++        ensureRowContiguous: false)
++
++    static let join = MLXFast.metalKernel(
++        name: "quantized_cache_attention_join",
++        inputNames: ["partial", "sums", "maxs"], outputNames: ["y"],
++        source: """
++            const uint column = thread_position_in_grid.x, query = thread_position_in_grid.y;
++            const device float* m = maxs + query * BLOCKS;
++            const device float* s = sums + query * BLOCKS;
++            const device float* p = partial + size_t(query) * BLOCKS * 256 + column;
++            float highest = m[0];
++            for (uint block = 1; block < BLOCKS; ++block) highest = max(highest, m[block]);
++            float value = 0, sum = 0;
++            for (uint block = 0; block < BLOCKS; ++block) {
++                const float factor = fast::exp(m[block] - highest);
++                value += factor * p[block * 256];
++                sum += factor * s[block];
++            }
++            // A query without a visible token gives zeros, as in MLX.
++            y[query * 256 + column] = sum == 0 ? T(0) : T(value / sum);
++            """)
++}
++
++/// The attention output of one to eight tokens over an 8-bit cache, or `nil` when the kernel does
++/// not cover the shapes.
++func quantizedCacheDecodeAttention(
++    queries: MLXArray,
++    quantizedKeys: (MLXArray, MLXArray, MLXArray?),
++    quantizedValues: (MLXArray, MLXArray, MLXArray?),
++    scale: Float,
++    mask: MLXFast.ScaledDotProductAttentionMaskMode,
++    groupSize: Int,
++    bits: Int,
++    mode: QuantizationMode
++) -> MLXArray? {
++    let (heads, rows) = (queries.dim(1), queries.dim(2))
++    let (keyHeads, total) = (quantizedKeys.0.dim(1), quantizedKeys.0.dim(2))
++    let ratio = heads / keyHeads
++    guard bits == 8, groupSize == 64, mode == .affine,
++        let keyBiases = quantizedKeys.2, let valueBiases = quantizedValues.2,
++        queries.dim(0) == 1, queries.dim(3) == 256, quantizedValues.1.dim(-1) == 4,
++        queries.dtype != .float32, quantizedKeys.1.dtype == queries.dtype,
++        rows <= 8, ratio <= 32, total >= 1024
++    else { return nil }
++
++    var tokenMask = MLXArray([true])
++    var hasMask = false
++    switch mask {
++    case .none: break
++    case .causal:
++        if rows > 1 {
++            tokenMask = createCausalMask(n: rows, offset: total - rows)
++            hasMask = true
++        }
++    case .array(let array):
++        guard array.dtype == .bool, array.size == rows * total else { return nil }
++        tokenMask = array
++        hasMask = true
++    case .arrays: return nil
++    }
++
++    let blocks = ratio * rows >= 4 ? 64 : 32
++    let queryCount = heads * rows
++    // The simdgroups of a threadgroup read the same cached tokens. A threadgroup holds 32 of them.
++    let queriesPerGroup = ratio * rows <= 32 ? ratio * rows : ratio
++    let partial = QuantizedCacheDecodeKernels.blocks(
++        [
++            queries, quantizedKeys.0, quantizedKeys.1, keyBiases,
++            quantizedValues.0, quantizedValues.1, valueBiases,
++            contiguous(tokenMask), MLXArray(scale),
++        ],
++        template: [
++            ("T", queries.dtype), ("BLOCKS", blocks), ("RATIO", ratio), ("HAS_MASK", hasMask),
++        ],
++        grid: (32, queryCount, blocks), threadGroup: (32, queriesPerGroup, 1),
++        outputShapes: [[queryCount, blocks, 256], [queryCount, blocks], [queryCount, blocks]],
++        outputDTypes: [.float32, .float32, .float32])
++    return QuantizedCacheDecodeKernels.join(
++        partial, template: [("T", queries.dtype), ("BLOCKS", blocks)],
++        grid: (256, queryCount, 1), threadGroup: (256, 1, 1),
++        outputShapes: [[1, heads, rows, 256]], outputDTypes: [queries.dtype])[0]
++}
+diff --git a/Tests/MLXLMTests/KVCacheTests.swift b/Tests/MLXLMTests/KVCacheTests.swift
+index b6fbea2..856eba4 100644
+--- a/Tests/MLXLMTests/KVCacheTests.swift
++++ b/Tests/MLXLMTests/KVCacheTests.swift
+@@ -2153,33 +2153,97 @@ private final class ProtocolDefaultTrimmabilityCache: KVCache {
+         #expect(!uses([1, 8, 512, 256], hasTensorUnits: false))
+     }
+ 
++    /// An 8-bit cache of random keys and values. The last `hidden` tokens have large values, so a
++    /// query that sees one of them by mistake gives a clearly different output.
++    private func quantizedCache(total: Int, hidden: Int) throws -> (
++        keys: (MLXArray, MLXArray, MLXArray?), values: (MLXArray, MLXArray, MLXArray?)
++    ) {
++        let keys = MLXRandom.normal([1, 4, total, 256], key: MLXRandom.key(70))
++        let values = MLXRandom.normal([1, 4, total, 256], key: MLXRandom.key(71))
++        values[.ellipsis, (total - hidden)..., 0...] *= 1000
++        // The cache holds more room than tokens, so its rows are not contiguous.
++        let cache = QuantizedKVCache(groupSize: 64, bits: 8)
++        _ = cache.updateQuantized(keys: keys.asType(.bfloat16), values: values.asType(.bfloat16))
++        return try #require(cache.getQuantizedState())
++    }
++
+     @Test(.enabled(if: TensorUnits.isAvailable, "Needs a GPU with tensor units."))
+-    func testTensorUnitAttentionOverQuantizedCacheMatchesQuantizedMatmulPath() {
++    func testTensorUnitAttentionOverQuantizedCacheMatchesQuantizedMatmulPath() throws {
+         // 512 queries over 2,048 cached tokens, so the quantized route runs in tiles.
+-        let fusedCache = QuantizedKVCache(groupSize: 64, bits: 8)
+-        let matmulCache = QuantizedKVCache(groupSize: 64, bits: 8)
+-        let history = (
+-            keys: deterministicTensor(shape: [1, 2, 1536, 256], salt: 60).asType(.bfloat16),
+-            values: deterministicTensor(shape: [1, 2, 1536, 256], salt: 61).asType(.bfloat16)
+-        )
+-        for cache in [fusedCache, matmulCache] {
+-            _ = cache.updateQuantized(keys: history.keys, values: history.values)
++        let (keys, values) = try quantizedCache(total: 2048, hidden: 511)
++        let queries = MLXRandom.normal([1, 8, 512, 256], key: MLXRandom.key(72)).asType(.bfloat16)
++        /// The output of the fused or of the quantized route.
++        func output(_ mask: MLXArray, quantized: Bool) -> MLXArray {
++            let mask = MLXFast.ScaledDotProductAttentionMaskMode.array(mask)
++            return quantized
++                ? quantizedScaledDotProductAttention(
++                    queries: queries, quantizedKeys: keys, quantizedValues: values,
++                    scale: 1 / 16, mask: mask, groupSize: 64, bits: 8)
++                : quantizedCacheAttention(
++                    queries: queries, quantizedKeys: keys, quantizedValues: values,
++                    scale: 1 / 16, mask: mask, groupSize: 64, bits: 8, mode: .affine)
+         }
+-        let queries = deterministicTensor(shape: [1, 8, 512, 256], salt: 62).asType(.bfloat16)
+-        let keys = deterministicTensor(shape: [1, 2, 512, 256], salt: 63).asType(.bfloat16)
+-        let values = deterministicTensor(shape: [1, 2, 512, 256], salt: 64).asType(.bfloat16)
+-        let mask = MLXFast.ScaledDotProductAttentionMaskMode.array(
+-            createCausalMask(n: 512, offset: 1536))
+-        let fused = attentionWithCacheUpdate(
+-            queries: queries, keys: keys, values: values, cache: fusedCache, scale: 1 / 16,
+-            mask: mask)
+-        let (quantizedKeys, quantizedValues) = matmulCache.updateQuantized(
+-            keys: keys, values: values)
+-        let viaMatmul = quantizedScaledDotProductAttention(
+-            queries: queries, quantizedKeys: quantizedKeys, quantizedValues: quantizedValues,
+-            scale: 1 / 16, mask: mask, groupSize: 64, bits: 8)
++        let causal = createCausalMask(n: 512, offset: 1536)
++        let (fused, reference) = (
++            output(causal, quantized: false), output(causal, quantized: true)
++        )
+         #expect(fused.dtype == .bfloat16)
+-        #expect(relativeRMSError(fused, viaMatmul) < 1e-2)
++        #expect(relativeRMSError(fused, reference) < 1e-2)
++        // The first query alone, because the large values of the later ones would hide an error.
++        let first = reference[0..., 0..., 0]
++        #expect(relativeRMSError(fused[0..., 0..., 0], first) < 2e-2)
++        let open = output(MLXArray.ones([512, 2048], dtype: .bool), quantized: false)
++        #expect(relativeRMSError(open[0..., 0..., 0], first) > 1)
++    }
++
++    @Test(arguments: [1, 2, 3, 6, 8], [1100, 5000])
++    func testDecodeAttentionOverQuantizedCacheMatchesQuantizedMatmulPath(rows: Int, total: Int)
++        throws
++    {
++        let (keys, values) = try quantizedCache(total: total, hidden: rows - 1)
++        // Every second token is hidden, and so are all tokens for the last query.
++        let sparse = MLXArray((0 ..< rows * total).map { $0 % 2 == 0 && $0 < (rows - 1) * total })
++            .reshaped(rows, total)
++        // Ratios of 1, 2, 4 and 6 queries per key head. Qwen3.8-27B has 6.
++        for heads in [4, 8, 16, 24] {
++            let queries = MLXRandom.normal([1, heads, rows, 256], key: MLXRandom.key(72))
++                .asType(.bfloat16)
++            /// The output of the kernel.
++            func output(_ mask: MLXFast.ScaledDotProductAttentionMaskMode) throws -> MLXArray {
++                try #require(
++                    quantizedCacheDecodeAttention(
++                        queries: queries, quantizedKeys: keys, quantizedValues: values,
++                        scale: 1 / 16, mask: mask, groupSize: 64, bits: 8, mode: .affine))
++            }
++            for mask in [
++                MLXFast.ScaledDotProductAttentionMaskMode.causal,
++                .array(createCausalMask(n: rows, offset: total - rows)),
++            ] {
++                let kernel = try output(mask)
++                let reference = quantizedScaledDotProductAttention(
++                    queries: queries.asType(.float32), quantizedKeys: keys, quantizedValues: values,
++                    scale: 1 / 16, mask: mask, groupSize: 64, bits: 8)
++                #expect(kernel.shape == reference.shape)
++                #expect(kernel.dtype == .bfloat16)
++                // Each query on its own, because the large values of a later one would hide an error.
++                for row in 0 ..< rows {
++                    #expect(
++                        relativeRMSError(kernel[0..., 0..., row], reference[0..., 0..., row]) < 1e-2)
++                }
++                if rows > 1 {
++                    let open = try output(.none)
++                    #expect(relativeRMSError(open[0..., 0..., 0], reference[0..., 0..., 0]) > 1)
++                }
++            }
++            let kernel = try output(.array(sparse))
++            #expect(abs(kernel[0..., 0..., rows - 1]).max().item(Float.self) == 0)
++            if rows > 1 {
++                let reference = quantizedScaledDotProductAttention(
++                    queries: queries.asType(.float32), quantizedKeys: keys, quantizedValues: values,
++                    scale: 1 / 16, mask: .array(sparse), groupSize: 64, bits: 8)
++                #expect(relativeRMSError(kernel[0..., 0..., 0], reference[0..., 0..., 0]) < 1e-2)
++            }
++        }
+     }
+ 
+     @Test func testVarianceNormalizedKVCacheQuantizedTileAttentionSupportsGQA() {

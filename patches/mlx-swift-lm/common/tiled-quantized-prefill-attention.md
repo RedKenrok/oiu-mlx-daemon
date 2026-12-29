@@ -4,7 +4,9 @@ Bounds temporary attention score memory during long quantized KV cache prefill o
 
 ## Why
 
-`AttentionUtils.swift` routes `QuantizedKVCache` prefill on `head_dim = 256` models (such as Qwen3.5 and Qwen3.8) to `quantizedScaledDotProductAttention` instead of fused Flash Attention. Previously, `quantizedScaledDotProductAttention` computed one full `[B, nQHeads, L, kL]` score tensor and softmax tensor across the entire prefill chunk (`L = 512` on 8 GB Macs, `L = 2048` on 32 GB Macs). At 36k tokens on `Qwen3.5-4B` on the MacBook Air (M1, 8 GB), that scratch matrix consumed over 1.2 GB and erased nearly all of `kv_bits = 8`'s context-window gain; on `Qwen3.8-27B` (`chunk = 2048`, 24 query heads), it would exceed 12 GB at 65k tokens.
+`AttentionUtils.swift` sends prompt steps over a `QuantizedKVCache` on `head_dim = 256` models (such as Qwen3.5 and Qwen3.8) to `quantizedScaledDotProductAttention`, because MLX has no fused attention for that head size on M1 to M4. On M5 and newer, [tensor-unit-attention-over-quantized-cache](tensor-unit-attention-over-quantized-cache.md) gives steps of at least 512 rows to MLX's fused kernel, so only shorter steps take this route there.
+
+Without tiles, `quantizedScaledDotProductAttention` computes one full `[B, nQHeads, L, kL]` score tensor and softmax tensor for the entire prompt step (`L = 512` on 8 GB Macs, `L = 2048` on 32 GB Macs). At 36k tokens on `Qwen3.5-4B` on the MacBook Air (M1, 8 GB), that scratch matrix takes over 1.2 GB and removes nearly all of the context window that `kv_bits = 8` gains. On `Qwen3.8-27B` (`L = 2048`, 24 query heads), it would exceed 12 GB at 65k tokens.
 
 ## The change
 
