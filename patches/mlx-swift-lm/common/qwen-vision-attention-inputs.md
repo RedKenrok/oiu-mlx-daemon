@@ -2,11 +2,11 @@
 
 ## Why
 
-Each of the 27 blocks computed the same cosine and sine tables twice, rotated the queries and keys with separate operations, transposed them, and padded each head from 72 to 80. On a GPU with tensor units (M5 and newer), MLX then padded again from 80 to 96 and cropped the result.
+Each of the 27 blocks computed the same cosine and sine tables twice, rotated the queries and keys with separate operations, transposed them, and padded each head from 72 to 80. On a GPU with tensor units (M5 and newer), MLX then padded again from 80 to 96 and cropped the result, for 16-bit types and images of at least 512 patches.
 
 ## The change
 
-- `RotaryTables` holds the cosines and sines, once per image.
+- `RotaryTables` holds the cosines and sines, once per encoder call.
 - `attentionInputs` splits, rotates, transposes and pads in one Metal kernel. The CPU does the same with operations.
 - `attentionWidth` picks a width that MLX has a fused kernel for: 64, 96 or 128 with tensor units, and also 72 and 80 without them.
 
@@ -15,7 +15,8 @@ The encoder is shared by Qwen3-VL, Qwen3.5, Qwen3.8 and Qwen4.
 ## Checks
 
 - `testVisionAttentionInputsMatchTheOperations` compares the kernel with the operations.
-- `testVisionTowerOnTheGPUMatchesTheCPU` compares the whole encoder with the reference of the Python code. The difference is the same as without the patch.
+- `testVisionTowerOnTheGPUMatchesPythonReference` compares the whole encoder with the reference of the Python code. The difference is the same as without the patch.
+- `testVisionTowerEncodesEachImageAndFrameSeparately` compares an image and a video encoded together with separate calls.
 - `testVisionAttentionWidths` checks the widths.
 
 ## Results
