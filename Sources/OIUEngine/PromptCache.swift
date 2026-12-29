@@ -227,6 +227,40 @@ public final class PromptCache {
                     length: tokens.count, layers: copies, bytes: copies.values.reduce(0) { $0 + Entry.bytes(of: $1) }))
         }
 
+        /// Asks the layers to keep their state at `points` while they read on from `position`.
+        func keepStates(at points: [Int], after position: Int) {
+            #if !OIU_REQUIRED_PATCHES_ONLY
+                for index in snapshotLayers {
+                    (layers[index] as? MambaCache)?.keepStates(after: points.map { $0 - position })
+                }
+            #endif
+        }
+
+        /// Adds the snapshots at the `points` that all layers have passed, from the states that the layers kept. Returns the last of those points.
+        @discardableResult
+        func takeSnapshots(at points: [Int]) -> Int? {
+            #if !OIU_REQUIRED_PATCHES_ONLY
+                guard !points.isEmpty else { return nil }
+                let kept = snapshotLayers.map { ($0, (layers[$0] as? MambaCache)?.takeKeptStates() ?? []) }
+                // An interrupted part ends before some of the points.
+                let points = points.prefix(kept.map(\.1.count).min() ?? 0)
+                let copies = points.indices.map { place in
+                    Dictionary(uniqueKeysWithValues: kept.map { ($0.0, $0.1[place] as any KVCache) })
+                }
+                // The states are lazy, and would keep the inputs of the pass in memory.
+                eval(copies.flatMap { $0.values.flatMap { $0.innerState() } })
+                for (length, layers) in zip(points, copies) {
+                    snapshots.append(
+                        Snapshot(
+                            length: length, layers: layers, bytes: layers.values.reduce(0) { $0 + Entry.bytes(of: $1) })
+                    )
+                }
+                return points.last
+            #else
+                return nil
+            #endif
+        }
+
         /// Identifies one underlying MLX memory buffer so views sharing the same backing storage
         /// (such as a snapshot taken with `a[.ellipsis]`) are counted once instead of twice.
         enum BufferIdentity: Hashable {

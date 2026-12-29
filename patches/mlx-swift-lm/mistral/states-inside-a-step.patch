@@ -1,0 +1,86 @@
+diff --git a/Libraries/MLXLMCommon/Models/NemoChonk.swift b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+index 83d2223..9ad48ac 100644
+--- a/Libraries/MLXLMCommon/Models/NemoChonk.swift
++++ b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+@@ -306,6 +306,14 @@ final class NemoGDP: Module {
+     }
+ 
+     func callAsFunction(_ x: MLXArray, cache: MambaCache?, checkpoint: Bool = false) -> MLXArray {
++        guard let cache else { return step(x, cache: nil, checkpoint: checkpoint) }
++        return cache.keepingStates(tokens: x.dim(1)) { part in
++            step(
++                part.count == x.dim(1) ? x : x[0..., part], cache: cache, checkpoint: checkpoint)
++        }
++    }
++
++    private func step(_ x: MLXArray, cache: MambaCache?, checkpoint: Bool) -> MLXArray {
+         let b = x.dim(0)
+         let t = x.dim(1)
+         let h = gdp.nQkHeads
+@@ -1100,7 +1108,7 @@ package final class NemoPredictionHead: Module {
+ /// A text-only NemoChonk model with recurrent and sparse attention blocks.
+ /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
+ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
+-    InputOnlyEmbeddingsProviding, ExpertStreamingModel
++    InputOnlyEmbeddingsProviding, ExpertStreamingModel, StatePointModel
+ {
+     /// The prediction head keeps all of its experts in memory.
+     package var expertStreamingLayers: [any ExpertStreamingLayer] {
+diff --git a/Libraries/MLXVLM/Models/NemoChonk.swift b/Libraries/MLXVLM/Models/NemoChonk.swift
+index 5583c01..bd90594 100644
+--- a/Libraries/MLXVLM/Models/NemoChonk.swift
++++ b/Libraries/MLXVLM/Models/NemoChonk.swift
+@@ -88,7 +88,7 @@ private final class NanoImageEncoder: Module {
+ }
+ 
+ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelComponentsProviding,
+-    InputOnlyEmbeddingsProviding, ExpertStreamingModel
++    InputOnlyEmbeddingsProviding, ExpertStreamingModel, StatePointModel
+ {
+     var expertStreamingLayers: [any ExpertStreamingLayer] { language.expertStreamingLayers }
+     var reasoningConfig: ReasoningConfig? { language.reasoningConfig }
+diff --git a/Tests/MLXLMTests/NemoChonkTests.swift b/Tests/MLXLMTests/NemoChonkTests.swift
+index 5aa163f..660fa40 100644
+--- a/Tests/MLXLMTests/NemoChonkTests.swift
++++ b/Tests/MLXLMTests/NemoChonkTests.swift
+@@ -39,6 +39,40 @@ struct NemoChonkTests {
+         }
+     }
+ 
++    /// Points in the first step, at its end, and in the next one.
++    @Test func keepsTheStateInsideAStep() throws {
++        let model = try Self.makeModel()
++        let points = [2, 5, 7, 8]
++        let cache = try model.newCache(parameters: nil)
++        for layer in cache { (layer as? MambaCache)?.keepStates(after: points) }
++        let output = concatenated(
++            [model(Self.tokens[0..., ..<7], cache: cache), model(Self.tokens[0..., 7...], cache: cache)],
++            axis: 1)
++        let whole = model(Self.tokens, cache: try model.newCache(parameters: nil))
++        #expect(abs(output - whole).max().item(Float.self) < MatmulPrecision.splitTolerance)
++
++        let recurrent = cache.indices.filter { cache[$0] is MambaCache }
++        #expect(!recurrent.isEmpty)
++        let kept = recurrent.map { (cache[$0] as! MambaCache).takeKeptStates() }
++        for (place, point) in points.enumerated() {
++            let reference = try model.newCache(parameters: nil)
++            eval(model(Self.tokens[0..., ..<point], cache: reference))
++            for (states, index) in zip(kept, recurrent) {
++                #expect(states.count == points.count)
++                for (x, y) in zip(states[place].state, reference[index].state) {
++                    let difference = abs(x - y).max().item(Float.self)
++                    #expect(difference < MatmulPrecision.splitTolerance, "point \(point)")
++                }
++                // The limit would not hide the state of another point.
++                if place > 0 {
++                    let other = abs(states[place - 1].state[0] - reference[index].state[0]).max()
++                    #expect(other.item(Float.self) > 10 * MatmulPrecision.splitTolerance)
++                }
++            }
++        }
++        #expect((cache[recurrent[0]] as! MambaCache).takeKeptStates().isEmpty)
++    }
++
+     @Test func declaresItsReasoningTags() throws {
+         let reasoning = try #require(try Self.makeModel().reasoningConfig)
+         #expect(reasoning.startDelimiter == "[THINK]" && reasoning.endDelimiter == "[/THINK]")

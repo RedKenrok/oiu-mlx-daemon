@@ -60,4 +60,6 @@ speed mistral/expert-streaming.patch
 speed mistral/index-key-token-ranges.patch
 speed mistral/reasoning-tags.patch
 speed mistral/convolution-history-copy.patch
+speed common/states-inside-a-step.patch
+speed mistral/states-inside-a-step.patch
 speed qwen35/symbolic-causal-mask.patch
