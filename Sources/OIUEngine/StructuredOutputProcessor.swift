@@ -4,47 +4,62 @@ import MLXLMCommon
 import OIUConfig
 import OIUProtocol
 
-/// Pre-decoded per-token string table and first-scalar index cached once per loaded tokenizer
-/// for fast constrained logit masking.
+/// The text of each token, kept for as long as the tokenizer is loaded, so that a constraint can check which tokens fit.
+///
+/// A text is decoded when it is first needed, because decoding the whole vocabulary would hold up the first request.
 final class VocabularyTokenTable: @unchecked Sendable {
-    private(set) var tokenStrings: [String] = []
-    private(set) var tokensByFirstScalar: [UnicodeScalar: [Int]] = [:]
+    /// The number of token IDs that the table covers.
+    private(set) var count: Int
     let eosTokenIDs: Set<Int>
+    private var texts: [String?]
+    private var tokensByFirstScalar: [UnicodeScalar: [Int]] = [:]
+    private var indexedCount = 0
     private let decodeToken: (Int) -> String
 
-    /// Builds a lazy vocabulary lookup table using `tokenizer` and `eosTokenIDs`.
-    init(tokenizer: any Tokenizer, eosTokenIDs: Set<Int>) {
+    /// Builds an empty table that decodes with `decodeToken`.
+    init(eosTokenIDs: Set<Int>, decodeToken: @escaping (Int) -> String) {
+        self.count = 0
+        self.texts = []
         self.eosTokenIDs = eosTokenIDs
-        self.decodeToken = { id in tokenizer.decode(tokenIds: [id], skipSpecialTokens: false) }
+        self.decodeToken = decodeToken
     }
 
-    /// Builds a pre-populated vocabulary lookup table for deterministic unit tests.
+    /// Builds an empty table that decodes with `tokenizer`.
+    convenience init(tokenizer: any Tokenizer, eosTokenIDs: Set<Int>) {
+        self.init(eosTokenIDs: eosTokenIDs) { id in tokenizer.decode(tokenIds: [id], skipSpecialTokens: false) }
+    }
+
+    /// Builds a filled table for unit tests.
     init(tokenStrings: [String], eosTokenIDs: Set<Int>) {
-        self.tokenStrings = tokenStrings
+        self.count = tokenStrings.count
+        self.texts = tokenStrings
         self.eosTokenIDs = eosTokenIDs
         self.decodeToken = { _ in "" }
-        for (id, piece) in tokenStrings.enumerated() {
-            if let first = piece.unicodeScalars.first {
-                tokensByFirstScalar[first, default: []].append(id)
-            }
-        }
     }
 
-    /// Ensures decoded strings and first-scalar buckets exist for every token ID in `0..<vocabularySize`.
+    /// Makes the table cover every token ID in `0..<vocabularySize`.
     func ensureSize(_ vocabularySize: Int) {
-        guard tokenStrings.count < vocabularySize else { return }
-        tokenStrings.reserveCapacity(vocabularySize)
-        for id in tokenStrings.count..<vocabularySize {
-            let piece = decodeToken(id)
-            tokenStrings.append(piece)
-            if let first = piece.unicodeScalars.first {
-                tokensByFirstScalar[first, default: []].append(id)
-            }
-        }
+        guard count < vocabularySize else { return }
+        texts.append(contentsOf: repeatElement(nil, count: vocabularySize - count))
+        count = vocabularySize
     }
 
-    /// Returns all token IDs below `limit` whose decoded text starts with one of `scalars`.
+    /// The text of `tokenID`, which must be below `count`.
+    func text(of tokenID: Int) -> String {
+        if let text = texts[tokenID] { return text }
+        let text = decodeToken(tokenID)
+        texts[tokenID] = text
+        return text
+    }
+
+    /// Returns all token IDs below `limit` whose text starts with one of `scalars`. The first call decodes the whole vocabulary.
     func candidateTokenIDs(startingWithAnyOf scalars: Set<UnicodeScalar>, limit: Int) -> [Int] {
+        for tokenID in indexedCount..<count {
+            if let first = text(of: tokenID).unicodeScalars.first {
+                tokensByFirstScalar[first, default: []].append(tokenID)
+            }
+        }
+        indexedCount = count
         var result: [Int] = []
         for scalar in scalars {
             guard let bucket = tokensByFirstScalar[scalar] else { continue }
@@ -201,7 +216,7 @@ struct JSONConstrainedLogitProcessor: LogitProcessor {
         reasoningStartTokenIDs: Set<Int>
     ) -> [Int] {
         let vocabSize = logits.dim(-1)
-        let limit = min(vocabSize, table.tokenStrings.count)
+        let limit = min(vocabSize, table.count)
         guard limit > 0 else { return [] }
 
         if let cached = maskCache.lookup(automaton) {
@@ -215,7 +230,7 @@ struct JSONConstrainedLogitProcessor: LogitProcessor {
             if reasoningStartTokenIDs.contains(tokenID) {
                 return false
             }
-            let piece = table.tokenStrings[tokenID]
+            let piece = table.text(of: tokenID)
             guard !piece.isEmpty else { return false }
             return automaton.advancing(by: piece) != nil
         }
@@ -264,9 +279,11 @@ struct JSONConstrainedLogitProcessor: LogitProcessor {
     /// Advances the reasoning gate and JSON automaton with the sampled token.
     mutating func didSample(token: MLXArray) {
         let tokenID = token.item(Int.self)
-        guard tokenID >= 0, tokenID < table.tokenStrings.count else { return }
+        // `process` does not size the table during the reasoning, but the end of the reasoning must still be seen.
+        table.ensureSize(tokenID + 1)
+        guard tokenID >= 0, tokenID < table.count else { return }
         if table.eosTokenIDs.contains(tokenID) { return }
-        let piece = table.tokenStrings[tokenID]
+        let piece = table.text(of: tokenID)
         let visible = reasoningGate.consume(piece)
         guard !visible.isEmpty else { return }
         if let next = automaton.advancing(by: visible) {
