@@ -1,0 +1,226 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen35.swift b/Libraries/MLXVLM/Models/Qwen35.swift
+index 8b01696..e17b87a 100644
+--- a/Libraries/MLXVLM/Models/Qwen35.swift
++++ b/Libraries/MLXVLM/Models/Qwen35.swift
+@@ -540,7 +540,7 @@ public enum Qwen35Language {
+ 
+         func callAsFunction(
+             _ x: MLXArray,
+-            mask: MLXArray?,
++            mask: MLXFast.ScaledDotProductAttentionMaskMode,
+             cache: KVCache?,
+             positionIds: MLXArray?,
+             ropeOffset: RoPEOffset? = nil
+@@ -595,7 +595,7 @@ public enum Qwen35Language {
+             queries initialQueries: MLXArray,
+             keys initialKeys: MLXArray,
+             values: MLXArray,
+-            mask: MLXArray?,
++            mask: MLXFast.ScaledDotProductAttentionMaskMode,
+             cache: KVCache?,
+             positionIds providedPositionIds: MLXArray?,
+             ropeOffset: RoPEOffset? = nil
+@@ -624,18 +624,15 @@ public enum Qwen35Language {
+                     q: queries, k: keys, cos: cosValues, sin: sinValues)
+             }
+ 
+-            // The mask is sized for the keys the cache presents; slicing it to
++            // An array mask is sized for the keys the cache presents; slicing it to
+             // an offset-derived length would misalign it after eviction.
+-            let attentionMask: MLXFast.ScaledDotProductAttentionMaskMode =
+-                mask.map { .array($0) } ?? .none
+-
+             return attentionWithCacheUpdate(
+                 queries: queries,
+                 keys: keys,
+                 values: values,
+                 cache: cache,
+                 scale: scale,
+-                mask: attentionMask
++                mask: mask
+             )
+         }
+ 
+@@ -1336,7 +1333,7 @@ public enum Qwen35Language {
+ 
+         open func callAsFunction(
+             _ x: MLXArray,
+-            attentionMask: MLXArray?,
++            attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
+             ssmMask: MLXArray?,
+             cache: KVCache?,
+             positionIds: MLXArray?,
+@@ -1356,7 +1353,7 @@ public enum Qwen35Language {
+ 
+         func forward(
+             _ x: MLXArray,
+-            attentionMask: MLXArray?,
++            attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
+             ssmMask: MLXArray?,
+             cache: KVCache?,
+             positionIds: MLXArray?,
+@@ -1364,11 +1361,12 @@ public enum Qwen35Language {
+             checkpointAfter: Int?,
+             allowCompiledDecode: Bool
+         ) -> MLXArray {
++            let hasNoAttentionMask = if case .none = attentionMask { true } else { false }
+             let canCompile =
+                 allowCompiledDecode && allowsCompiledDecode && !training
+                 && supportsExactCompiledDecode(x.dtype)
+                 && x.dim(0) == 1 && x.dim(1) == 1
+-                && attentionMask == nil && ssmMask == nil && checkpointAfter == nil
++                && hasNoAttentionMask && ssmMask == nil && checkpointAfter == nil
+                 && supportsCompiledDecode
+ 
+             if canCompile, isLinear, let mambaCache = cache as? MambaCache,
+@@ -1496,7 +1494,7 @@ public enum Qwen35Language {
+             keys: MLXArray,
+             values: MLXArray,
+             cache: KVCache,
+-            mask: MLXArray? = nil,
++            mask: MLXFast.ScaledDotProductAttentionMaskMode = .none,
+             positionIds: MLXArray?,
+             ropeOffset: RoPEOffset? = nil
+         ) -> MLXArray {
+@@ -1647,18 +1645,10 @@ public enum Qwen35Language {
+                 cacheArray = Array(repeating: nil as KVCache?, count: layers.count)
+             }
+ 
+-            let faMask: MLXArray?
+-            if let faIdx {
+-                let faMaskMode = createAttentionMask(
+-                    h: hiddenStates, cache: cacheArray?[faIdx], returnArray: true)
+-                if case .array(let arrayMask) = faMaskMode {
+-                    faMask = arrayMask
+-                } else {
+-                    faMask = nil
+-                }
+-            } else {
+-                faMask = nil
+-            }
++            // A symbolic causal mask lets the attention kernel skip reading an array.
++            let faMask =
++                faIdx.map { createAttentionMask(h: hiddenStates, cache: cacheArray?[$0]) } ?? .none
++            let hasNoAttentionMask = if case .none = faMask { true } else { false }
+             let ssmMask = ssmIdx.flatMap {
+                 createSSMMask(h: hiddenStates, cache: cacheArray?[$0] as? MambaCache)
+             }
+@@ -1668,7 +1658,7 @@ public enum Qwen35Language {
+                 && inputsEmbeds == nil && applyFinalNorm
+                 && supportsExactCompiledDecode(hiddenStates.dtype)
+                 && hiddenStates.dim(0) == 1 && hiddenStates.dim(1) == 1
+-                && faMask == nil && ssmMask == nil && checkpointAfter == nil
++                && hasNoAttentionMask && ssmMask == nil && checkpointAfter == nil
+                 && layers.enumerated().allSatisfy { index, layer in
+                     guard layer.supportsCompiledDecode else { return false }
+                     if layer.isLinear {
+@@ -1928,18 +1918,8 @@ public enum Qwen35Language {
+                 }
+             }
+ 
+-            let faMask: MLXArray?
+-            if let faIdx {
+-                let faMaskMode = createAttentionMask(
+-                    h: embedded, cache: cache[faIdx], returnArray: true)
+-                if case .array(let arrayMask) = faMaskMode {
+-                    faMask = arrayMask
+-                } else {
+-                    faMask = nil
+-                }
+-            } else {
+-                faMask = nil
+-            }
++            let faMask =
++                faIdx.map { createAttentionMask(h: embedded, cache: cache[$0]) } ?? .none
+ 
+             var carry = embedded
+             var pendingAttention: [MLXArray] = []
+diff --git a/Libraries/MLXVLM/Models/Qwen35MTP.swift b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+index 8565ef9..75e4b1e 100644
+--- a/Libraries/MLXVLM/Models/Qwen35MTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen35MTP.swift
+@@ -67,17 +67,9 @@ final class Qwen35VLMNextNPredictor: Module {
+             ropeOffset = .scalar(positionOffset)
+         }
+         for (layer, layerCache) in zip(layers, cache) {
+-            let maskMode = createAttentionMask(
+-                h: hiddenStates, cache: layerCache, returnArray: true)
+-            let attentionMask: MLXArray?
+-            if case .array(let arrayMask) = maskMode {
+-                attentionMask = arrayMask
+-            } else {
+-                attentionMask = nil
+-            }
+             hiddenStates = layer(
+                 hiddenStates,
+-                attentionMask: attentionMask,
++                attentionMask: createAttentionMask(h: hiddenStates, cache: layerCache),
+                 ssmMask: nil,
+                 cache: layerCache,
+                 positionIds: positionIds,
+diff --git a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+index e2ac091..e39747d 100644
+--- a/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
++++ b/Tests/MLXLMTests/Qwen35SpeedPatchTests.swift
+@@ -184,12 +184,59 @@ import Testing
+         let pos3D = tiled(
+             (MLXArray([Int32(0), 1, 2, 3, 4]) + shift).reshaped(1, 1, 5), repetitions: [3, 1, 1])
+ 
+-        let out3D = attention(input, mask: nil, cache: KVCacheSimple(), positionIds: pos3D)
++        let out3D = attention(input, mask: .none, cache: KVCacheSimple(), positionIds: pos3D)
+         let out1D = attention(
+-            input, mask: nil, cache: KVCacheSimple(), positionIds: nil,
++            input, mask: .none, cache: KVCacheSimple(), positionIds: nil,
+             ropeOffset: .batch(MLXArray(shift)))
+         eval(out3D, out1D)
+         let maxDiff = abs(out3D - out1D).max().item(Float.self)
+         #expect(maxDiff < 1e-4)
+     }
++
++    /// A prompt step reads the same tokens with a symbolic causal mask as with a causal array.
++    @Test(arguments: [5, 512]) func symbolicCausalMaskMatchesArrayMask(rows: Int) throws {
++        let json = """
++            {
++                "model_type": "qwen3_5",
++                "hidden_size": 64,
++                "num_hidden_layers": 2,
++                "intermediate_size": 128,
++                "num_attention_heads": 8,
++                "num_key_value_heads": 2,
++                "head_dim": 256,
++                "rms_norm_eps": 1e-6,
++                "vocab_size": 32,
++                "full_attention_interval": 2,
++                "rope_parameters": {
++                    "type": "default",
++                    "mrope_section": [32, 16, 16],
++                    "rope_theta": 10000000.0,
++                    "partial_rotary_factor": 0.25
++                }
++            }
++            """
++        let config = try JSONDecoder().decode(
++            MLXVLM.Qwen35Configuration.TextConfiguration.self, from: Data(json.utf8))
++        let attention = Qwen35Language.Attention(config)
++        attention.update(parameters: attention.mapParameters { $0.asType(.bfloat16) })
++
++        MLXRandom.seed(511)
++        let cachedTokens = 300
++        let input = MLXRandom.normal([1, cachedTokens + rows, 64]).asType(.bfloat16)
++        let outputs = [true, false].map { returnArray in
++            let cache = KVCacheSimple()
++            var output = input
++            for range in [0 ..< cachedTokens, cachedTokens ..< cachedTokens + rows] {
++                let step = input[0..., range]
++                output = attention(
++                    step,
++                    mask: createAttentionMask(h: step, cache: cache, returnArray: returnArray),
++                    cache: cache, positionIds: nil, ropeOffset: .scalar(range.lowerBound))
++            }
++            return output.asType(.float32)
++        }
++        let scale = abs(outputs[0]).max().item(Float.self)
++        #expect(scale > 0)
++        #expect(abs(outputs[0] - outputs[1]).max().item(Float.self) < 0.02 * scale)
++    }
+ }
