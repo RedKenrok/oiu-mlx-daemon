@@ -15,10 +15,10 @@ index 50c37ee..7af42f5 100644
          model.ngramTables + (lmHead == nil ? [] : [model.embedTokens])
      }
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index dcd8f20..305a288 100644
+index dcd8f20..d144e15 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -1522,8 +1522,16 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
+@@ -1522,8 +1522,17 @@ private final class Qwen4ExpMLP: Module, UnaryLayer {
      }
  }
  
@@ -31,12 +31,13 @@ index dcd8f20..305a288 100644
 +    var streamedSlots: ExpertSlots? {
 +        expertSlots.flatMap { $0.isComplete ? nil : $0 }
 +    }
-+    var routedExperts: SwitchGLU { switchMLP }
++    var routedExperts: Module { switchMLP }
++    var expertCount: Int { switchMLP.numExperts }
 +    var expertsPerToken: Int { topK }
      /// Whether a long prompt step may round the expert activations to 8 bits when
      /// `Qwen4PromptKernels.int8Experts` is on. The MTP head keeps 16 bits, as in oMLX.
      let allowsInt8Prefill: Bool
-@@ -1551,7 +1559,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1551,7 +1560,8 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
      }
  
      func callAsFunction(_ x: MLXArray) -> MLXArray {
@@ -46,7 +47,7 @@ index dcd8f20..305a288 100644
          // Decoding runs as one compiled trace, which merges the elementwise steps.
          tracedFusion.validate([compiledForward], for: fusionState)
          return compiledForward(self, x)
-@@ -1574,6 +1583,12 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1574,6 +1584,12 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          _ x: MLXArray,
          residual: (hyper: MLXArray, inject: MLXArray, connection: Qwen4ExpGatedResidual)?
      ) -> MLXArray {
@@ -59,7 +60,7 @@ index dcd8f20..305a288 100644
          let logits =
              type(of: gate) == Linear.self && gate.bias == nil
                  && qwen4ExpSupportsRouterLogits(x, weight: gate.weight)
-@@ -1594,6 +1609,14 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1594,6 +1610,14 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                  argPartition(-logits, kth: topK - 1, axis: -1)[.ellipsis, ..<topK])
              topLogits = takeAlong(logits, indices, axis: -1)
          }
@@ -74,7 +75,7 @@ index dcd8f20..305a288 100644
          if let residual,
              qwen4ExpSupportsMoEDecode(
                  x, indices: indices, logits: topLogits, hyper: residual.hyper,
-@@ -1605,9 +1628,19 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1605,9 +1629,19 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
                  dtype: x.dtype),
              type(of: switchMLP) == SwitchGLU.self, switchMLP.activationProduct != nil
          {
@@ -87,8 +88,8 @@ index dcd8f20..305a288 100644
 +                    inject: residual.inject, streams: residual.connection.hc)
 +            }
 +            // The kernel runs each token by itself, so tokens can go in runs.
-+            return streamedRows(
-+                [x, topLogits, residual.hyper, residual.inject], indices, expertSlots
++            return expertSlots.outputsByRow(
++                [x, topLogits, residual.hyper, residual.inject], indices
 +            ) { parts, slots in
 +                qwen4ExpMoEDecode(
 +                    parts[0], indices: slots, logits: parts[1], weights: weights, hyper: parts[2],
@@ -97,7 +98,7 @@ index dcd8f20..305a288 100644
          }
          let shared: MLXArray
          let sharedGate: MLXArray
-@@ -1620,10 +1653,23 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1620,10 +1654,23 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          }
  
          // Prefill sorts the routes; unsorted routes, as in decoding, are their own order.
@@ -113,7 +114,7 @@ index dcd8f20..305a288 100644
 +                ? streamedExpertOutputs(x, indices, expertSlots) : nil
 +            routed =
 +                sorted?.output
-+                ?? streamedRows([x], indices, expertSlots) { switchMLP($0[0], $1) }
++                ?? expertSlots.outputsByRow([x], indices) { switchMLP($0[0], $1) }
 +                .reshaped(indices.shape + [x.dim(-1)])
 +        } else {
 +            sorted =
@@ -125,7 +126,7 @@ index dcd8f20..305a288 100644
          let order = sorted?.inverseOrder ?? qwen4ExpRouteIndices(indices.size)
  
          let y: MLXArray
-@@ -1664,12 +1710,30 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1664,12 +1711,30 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          output: MLXArray, inverseOrder: MLXArray
      )? {
          let rows = x.reshaped(-1, x.dim(-1))
@@ -161,7 +162,7 @@ index dcd8f20..305a288 100644
          // The down product follows the gate and up products, so it never rounds the few rows of a
          // verify step, whose routes can still pass the row floor.
          let int8 =
-@@ -1678,18 +1742,101 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1678,18 +1743,38 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
          let activated =
              int8
              ? qwen4ExpInt8GatherGateUp(
@@ -192,88 +193,25 @@ index dcd8f20..305a288 100644
 +            : switchMLP.downProj.sortedProduct(activated, sorted, stepRoutes: stepRoutes)
 +    }
 +
-+    // MARK: Streamed experts
-+
-+    /// `body` for the tokens of `inputs` with their experts in memory. When they use more experts
-+    /// than there are slots, the tokens go in several runs. The outputs come back as `[1, tokens, ...]`,
-+    /// or as `body` gives them for a single run.
-+    private func streamedRows(
-+        _ inputs: [MLXArray], _ indices: MLXArray, _ expertSlots: ExpertSlots,
-+        body: ([MLXArray], _ slots: MLXArray) -> MLXArray
-+    ) -> MLXArray {
-+        let picks = expertSlots.picks(indices)
-+        let runs = expertSlots.rowRuns(picks, width: topK)
-+        if runs.count == 1 {
-+            expertSlots.hold(picks)
-+            let slots = MLXArray(expertSlots.slots(of: picks), indices.shape)
-+            return expertSlots.use(for: body(inputs, slots), submitting: false)
-+        }
-+        let tokens = picks.count / topK
-+        let inputs = inputs.map { $0.reshaped(1, tokens, -1) }
-+        let outputs = runs.map { run in
-+            let picks = picks[run.lowerBound * topK ..< run.upperBound * topK]
-+            expertSlots.hold(picks)
-+            let slots = MLXArray(expertSlots.slots(of: picks), [1, run.count, topK])
-+            return expertSlots.use(
-+                for: body(inputs.map { $0[0..., run, 0...] }, slots), submitting: true)
-+        }
-+        return concatenated(outputs, axis: 1)
-+    }
-+
-+    /// The routed expert outputs of a prompt step in sorted order, one group of experts after the
-+    /// other.
++    /// The routed expert outputs of a prompt step in sorted order, with streamed experts.
 +    private func streamedExpertOutputs(
 +        _ x: MLXArray, _ indices: MLXArray, _ expertSlots: ExpertSlots
 +    ) -> (output: MLXArray, inverseOrder: MLXArray) {
-+        let picks = expertSlots.picks(indices)
 +        let rows = x.reshaped(-1, x.dim(-1))
-+        let usesKernels = runsExpertKernels(rows, routes: picks.count)
-+        var routesOfExpert = [[Int32]](repeating: [], count: switchMLP.numExperts)
-+        for (route, expert) in picks.enumerated() { routesOfExpert[expert].append(Int32(route)) }
-+
-+        var inverse = [UInt32](repeating: 0, count: picks.count)
-+        var done = 0
-+        let outputs = expertSlots.expertGroups(picks).map { group in
-+            expertSlots.hold(group)
-+            // The kernels need the routes in the order of the slots.
-+            let bySlot = zip(expertSlots.slots(of: group), group).sorted { $0.0 < $1.0 }
-+            var rowMap = [Int32]()
-+            var sorted = [UInt32]()
-+            var offsets = [Int32](repeating: 0, count: expertSlots.count)
-+            var next = 0
-+            for (slot, expert) in bySlot {
-+                while next <= Int(slot) {
-+                    offsets[next] = Int32(rowMap.count)
-+                    next += 1
-+                }
-+                for route in routesOfExpert[expert] {
-+                    inverse[Int(route)] = UInt32(done + rowMap.count)
-+                    rowMap.append(route / Int32(topK))
-+                    sorted.append(slot)
-+                }
-+            }
-+            while next < offsets.count {
-+                offsets[next] = Int32(rowMap.count)
-+                next += 1
-+            }
-+            done += rowMap.count
-+            let output =
-+                usesKernels
++        let usesKernels = runsExpertKernels(rows, routes: indices.size)
++        return expertSlots.outputsByExpert(indices) { routes in
++            usesKernels
 +                ? sortedExpertOutputs(
-+                    rows, rowMap: MLXArray(rowMap), sorted: MLXArray(sorted),
-+                    offsets: MLXArray(offsets), stepRoutes: picks.count)
++                    rows, rowMap: routes.rowMap, sorted: routes.slots, offsets: routes.offsets,
++                    stepRoutes: routes.stepRoutes)
 +                : switchMLP.sortedExpertOutputs(
-+                    rows, rowMap: MLXArray(rowMap), indices: MLXArray(sorted),
-+                    stepRoutes: picks.count)
-+            return expertSlots.use(for: output, submitting: true)
++                    rows, rowMap: routes.rowMap, indices: routes.slots,
++                    stepRoutes: routes.stepRoutes)
 +        }
-+        return (
-+            outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0), MLXArray(inverse)
-+        )
      }
  
      private var sharedProjections: [Linear] {
-@@ -1713,7 +1860,9 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
+@@ -1713,7 +1798,9 @@ private final class Qwen4ExpSparseMoeBlock: Module, UnaryLayer {
      }
  
      var isFused: Bool { sharedProjection.isReady(sharedProjections) }
@@ -284,7 +222,7 @@ index dcd8f20..305a288 100644
      var fusedModules: [Module] { sharedProjection.modules + router.modules }
  
      func prepareFusedProjection() throws {
-@@ -2546,7 +2695,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2546,7 +2633,7 @@ private final class Qwen4ExpDecoderLayer: Module {
          let (x, inject) = layer.attnHyperConnection(arguments[0])
          let (out, convState, recurrentState) = layer.linearAttn!.forward(
              x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil)
@@ -293,7 +231,7 @@ index dcd8f20..305a288 100644
      }
  
      /// A verify step: the states after each of its tokens but the last come back too.
-@@ -2558,11 +2707,8 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2558,11 +2645,8 @@ private final class Qwen4ExpDecoderLayer: Module {
          let (out, convState, recurrentState) = layer.linearAttn!.forward(
              x, mask: nil, convState: arguments[1], recurrentState: arguments[2], lengths: nil,
              checkpoint: checkpoint)
@@ -307,7 +245,7 @@ index dcd8f20..305a288 100644
      }
  
      private let compiledAttentionInput = CompiledTrace<Qwen4ExpDecoderLayer>(
-@@ -2575,16 +2721,29 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2575,16 +2659,29 @@ private final class Qwen4ExpDecoderLayer: Module {
      private let compiledAttentionOutput = CompiledTrace<Qwen4ExpDecoderLayer>(
          state: { [$0] + $0.fusedModules }
      ) { layer, arguments in
@@ -341,7 +279,7 @@ index dcd8f20..305a288 100644
      }
  
      /// A few tokens through the compiled linear layer, or `nil` for a checkpoint it does not
-@@ -2600,14 +2759,14 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2600,14 +2697,14 @@ private final class Qwen4ExpDecoderLayer: Module {
          let out =
              checkpointed
              ? compiledLinearCheckpointLayer(self, arguments) : compiledLinearLayer(self, arguments)
@@ -360,7 +298,7 @@ index dcd8f20..305a288 100644
      }
  
      private func decodeAttentionLayer(
-@@ -2617,7 +2776,7 @@ private final class Qwen4ExpDecoderLayer: Module {
+@@ -2617,7 +2714,7 @@ private final class Qwen4ExpDecoderLayer: Module {
          validateTraces()
          let input = compiledAttentionInput(self, [h])
          let out = selfAttn!(input[0], mask: mask, cache: cache, rotary: rotary)
@@ -369,7 +307,7 @@ index dcd8f20..305a288 100644
      }
  }
  
-@@ -2652,6 +2811,9 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2652,6 +2749,9 @@ package final class Qwen4ExpModelInner: Module {
      /// The LoRA targets.
      package var decoderLayers: [Module] { layers }
  
@@ -379,7 +317,7 @@ index dcd8f20..305a288 100644
      /// The n-gram tables of the PLE layers. Only lookups read them.
      package var ngramTables: [Embedding] {
          layers.flatMap { $0.ple?.pleEmbedding.ngramEmbedding ?? [] }
-@@ -2719,7 +2881,9 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2719,7 +2819,9 @@ package final class Qwen4ExpModelInner: Module {
          // A decode or verify step builds its graph while the GPU waits: the n-gram lookup of an
          // early layer reads its rows back, and the GPU then idles until the rest is built. Sent
          // in groups of layers, the GPU runs each group while the next one is built.

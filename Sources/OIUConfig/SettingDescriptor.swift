@@ -381,7 +381,7 @@ public struct SettingDescriptor: Sendable {
             defaultValue: { Configuration().expertMemory.settingValue }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Most memory in GB for the routed experts of a Qwen4 model, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero always keeps all in memory."
+                "Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero keeps all in memory, unless the weights are larger than the GPU working set."
         ),
         SettingDescriptor(
             key: "wire_memory", flag: "wire-memory", valueType: .bool, defaultDisplay: "true",

@@ -112,8 +112,18 @@ public protocol ModelFamily: Sendable {
     var int8PrefillPaths: Set<Int8PrefillPath> { get }
     /// Whether `kv_bits = 8` needs the speed patches, because only their kernels read 8-bit rows for this family.
     var eightBitCacheNeedsSpeedPatches: Bool { get }
+    /// Whether `kv_bits = 8` works for this family.
+    var supportsEightBitCache: Bool { get }
+    /// Whether oiu can prepare images for this family.
+    var readsImages: Bool { get }
+    /// Whether oiu can draft with the MTP head in a checkpoint of this family.
+    var supportsOwnMTPHead: Bool { get }
+    /// Parts of the names of the weights that oiu does not load for this family.
+    var unusedWeightNames: [String] { get }
     /// Whether `expert_memory_gb` works for this family.
     var streamsExperts: Bool { get }
+    /// Part of the names of the lookup tables that can stay in the checkpoint file, or nil without such tables.
+    var lookupTableName: String? { get }
     /// The memory that reading a prompt needs, for families that stream experts.
     var promptStepMemory: PromptStepMemory? { get }
     /// Whether this family uses sliding-window attention layers that need snapshots in caches instead of cutback.
@@ -186,8 +196,23 @@ extension ModelFamily {
     /// Most families read an 8-bit cache with MLX's own attention.
     public var eightBitCacheNeedsSpeedPatches: Bool { false }
 
+    /// The attention of most families can read an 8-bit cache.
+    public var supportsEightBitCache: Bool { true }
+
+    /// oiu prepares images for most families with a vision encoder.
+    public var readsImages: Bool { true }
+
+    /// oiu can use the MTP head of most families that have one.
+    public var supportsOwnMTPHead: Bool { true }
+
+    /// oiu loads all weights of most families.
+    public var unusedWeightNames: [String] { [] }
+
     /// Most families keep all of their weights in memory.
     public var streamsExperts: Bool { false }
+
+    /// Most families have no tables that can stay in the checkpoint file.
+    public var lookupTableName: String? { nil }
 
     /// Only measured for families that stream experts.
     public var promptStepMemory: PromptStepMemory? { nil }
@@ -274,6 +299,12 @@ public enum ModelFamilyRegistry {
             || normalizedArchitectures.contains(where: { $0.contains("museglimmer") })
         {
             return MuseGlimmerFamily()
+        }
+        // Not `mistral` alone: older Mistral models do not share these conventions.
+        if normalizedType.hasPrefix("mistral_large5")
+            || normalizedArchitectures.contains(where: { $0.contains("mistrallarge5") })
+        {
+            return Mistral5Family()
         }
         if normalizedType.hasPrefix("gemma")
             || normalizedType == "diffusion_gemma"

@@ -3,7 +3,7 @@
 # A file that is not listed counts for every family. So a new file is safe without a line here. `scripts/model-code-keys.sh --check` fails when a file uses the code of a file that is listed for fewer families.
 
 # The families with a key of their own, by their `ModelFamily.identifier`. Any other family uses the key over all files.
-families qwen4 qwen35 muse_glimmer gemma gemma4
+families qwen4 qwen35 muse_glimmer gemma gemma4 mistral5
 
 # These files only name each model to load it.
 registry Libraries/MLXLLM/LLMModelFactory.swift
@@ -50,3 +50,12 @@ file Libraries/MLXLMCommon/DFlash2ContextCache.swift muse_glimmer
 file Libraries/MLXLMCommon/DFlash2Target.swift muse_glimmer
 file Libraries/MLXVLM/Models/MuseGlimmer.swift muse_glimmer
 file Libraries/MLXVLM/Models/MuseGlimmerNorms.swift muse_glimmer
+
+file Libraries/MLXLLM/Models/NemoChonkModel.swift mistral5
+file Libraries/MLXLMCommon/Models/NemoChonk.swift mistral5
+file Libraries/MLXLMCommon/Models/NemoDeltaProduct.swift mistral5
+file Libraries/MLXLMCommon/Models/NemoProjection.swift mistral5
+file Libraries/MLXLMCommon/Models/NemoSparseAttention.swift mistral5
+file Libraries/MLXVLM/Models/NemoChonk.swift mistral5
+file Libraries/MLXVLM/Models/NemoChonkCheckpoint.swift mistral5
+file Libraries/MLXVLM/Models/NemoChonkMTP.swift mistral5

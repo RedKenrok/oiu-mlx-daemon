@@ -7,7 +7,7 @@ This page describes the machines, the models used during development, and the ca
 | Machine | Role |
 |---|---|
 | MacBook Air (M1, 8 GB) | Writing and testing the server, launchd, cache and SSD code with small models. Running uio against the large model on the Mac mini (M6, 32 GB) over HTTPS. |
-| Mac mini (M6, 32 GB) | Running the large models: Qwen4-35B-A3B, Qwen3.8-27B and Muse Glimmer 1.5. All their speed and memory measurements happen here. |
+| Mac mini (M6, 32 GB) | Running the large models: Qwen4-35B-A3B, Qwen3.8-27B, Muse Glimmer 1.5 and Mistral 5 Nano. All their speed and memory measurements happen here. |
 
 The MacBook Air (M1, 8 GB) cannot hold the large models. So the engine works with any model that mlx-swift-lm supports, and changes are tested with small models first:
 
@@ -37,9 +37,9 @@ Right after a request, Metal keeps the GPU buffers wired. After a few idle secon
 
 ## Attention and recurrent layers
 
-Qwen3.5 and Qwen4 mix two kinds of layers, and they behave differently in a cache.
+Qwen3.5, Qwen4 and Mistral 5 mix two kinds of layers, and they behave differently in a cache.
 
 - An attention layer keeps a cache entry for every token it has read. This cache can be cut back to any earlier length.
-- A recurrent layer (Gated DeltaNet) keeps one state of a fixed size. The state only describes the end of the text it has read, so it cannot be cut back.
+- A recurrent layer (Gated DeltaNet, and Gated DeltaProduct in Mistral 5) keeps one state of a fixed size. The state only describes the end of the text it has read, so it cannot be cut back.
 
 To reuse a conversation from an earlier point, the daemon therefore needs a copy of the recurrent state taken at that point. The docs call such a copy a "snapshot". The size of a snapshot does not depend on the length of the conversation. The [turn cache](architecture.md#turn-cache) describes where the daemon takes snapshots.

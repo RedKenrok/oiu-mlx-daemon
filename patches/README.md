@@ -19,7 +19,7 @@ There is one folder per patched source tree:
 | `mlx-swift/` | `vendor/mlx-swift` (0.33.1) | The generated kernel text that belongs to a kernel change in `mlx/`. |
 | `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety, upstream's INT8 products, and faster large products. |
 
-`mlx-swift-lm/` has one folder per model family (`qwen4/`, `qwen35/` for Qwen3.5 and Qwen3.8, `muse-glimmer/`), and `common/` for code that is not tied to one family. A patch has a name and no number, so two branches can each add a patch without a rename.
+`mlx-swift-lm/` has one folder per model family (`qwen4/`, `qwen35/` for Qwen3.5 and Qwen3.8, `muse-glimmer/`, `mistral/`), and `common/` for code that is not tied to one family. A patch has a name and no number, so two branches can each add a patch without a rename.
 
 The file `series` in each source tree folder lists its patches in the order in which they apply. Each line holds the set and the file, such as `speed qwen4/ple-lookahead.patch`. There are two sets:
 
@@ -92,6 +92,11 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [qwen4/prompt-kernels-after-image](mlx-swift-lm/qwen4/prompt-kernels-after-image.md) | [MIT](LICENSE-MIT) | Lets the prompt kernels read the text after an image, which makes such a prompt of 20,000 tokens about 5% faster. |
 | [common/qwen-vision-attention-inputs](mlx-swift-lm/common/qwen-vision-attention-inputs.md) | [MIT](LICENSE-MIT) | Prepares the attention of the vision encoder of Qwen3.5, Qwen3.8 and Qwen4 in one kernel, which makes the encoder 11 to 19% faster on an M6. |
 | [muse-glimmer/norm-kernel](mlx-swift-lm/muse-glimmer/norm-kernel.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: normalises an output of Muse Glimmer, adds it, and normalises the sum in one kernel. |
+| [mistral/model](mlx-swift-lm/mistral/model.md) | [MIT](LICENSE-MIT) | Adds Mistral 5 Nano (`mistral_large5`) with mlx-swift-lm#944. |
+| [mistral/expert-streaming](mlx-swift-lm/mistral/expert-streaming.md) | [MIT](LICENSE-MIT) | Uses `common/expert-streaming` for Mistral 5 Nano. |
+| [mistral/index-key-token-ranges](mlx-swift-lm/mistral/index-key-token-ranges.md) | [MIT](LICENSE-MIT) | Lets the SSD cache store the index keys of Mistral 5 Nano in blocks of tokens. |
+| [mistral/reasoning-tags](mlx-swift-lm/mistral/reasoning-tags.md) | [MIT](LICENSE-MIT) | Splits the reasoning of Mistral 5 Nano from its answer. |
+| [mistral/convolution-history-copy](mlx-swift-lm/mistral/convolution-history-copy.md) | [MIT](LICENSE-MIT) | Frees the input of a prompt step after each recurrent layer of Mistral 5 Nano, about 2 MB per token. |
 
 ## mlx
 

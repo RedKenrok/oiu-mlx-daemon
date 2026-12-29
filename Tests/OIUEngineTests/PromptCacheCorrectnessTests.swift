@@ -35,7 +35,10 @@ enum TestCheckpoint {
     static var modelType: String { configuration["model_type"] as? String ?? "" }
 
     /// Whether the checkpoint reads images.
-    static var hasVision: Bool { configuration["vision_config"] is [String: Any] }
+    static var hasVision: Bool { configuration["vision_config"] is [String: Any] && family?.readsImages ?? true }
+
+    /// The model family of the checkpoint.
+    static var family: (any ModelFamily)? { directory.map(ModelFamilyRegistry.detect(in:)) }
 
     /// The folder of a separate draft model that OIU_TEST_DRAFT_MODEL names, or nil.
     static let draftModel = ProcessInfo.processInfo.environment["OIU_TEST_DRAFT_MODEL"]
@@ -43,6 +46,7 @@ enum TestCheckpoint {
     /// Whether the checkpoint declares or ships an MTP head, or the test names a draft model.
     static var hasMTPHead: Bool {
         if draftModel != nil { return true }
+        if family?.supportsOwnMTPHead == false { return false }
         let text = configuration["text_config"] as? [String: Any]
         let layers = (text?["mtp_num_hidden_layers"] ?? configuration["mtp_num_hidden_layers"]) as? NSNumber
         return (layers?.intValue ?? 0) > 0 || directory.map(ModelCatalog.hasMTPHead) ?? false
@@ -54,7 +58,7 @@ enum TestCheckpoint {
         #if OIU_REQUIRED_PATCHES_ONLY
             if modelType.hasPrefix("qwen4") { return false }
         #endif
-        return true
+        return family?.supportsEightBitCache ?? true
     }
 
     /// Whether experts can leave memory, which needs the speed patches.
@@ -691,7 +695,11 @@ struct PromptCacheCorrectnessTests {
         defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
         let engine = try await Engine.load(configuration)
         let plan = try #require(await engine.runtime.expertPlan)
-        #expect(plan.current >= plan.smallest)
+        try #require(plan.current > plan.smallest)
+        // All experts of a model that is larger than the GPU working set cannot be in memory.
+        let workingSet = try #require(GPU.maxRecommendedWorkingSetBytes())
+        let most =
+            plan.expertsPerLayer * plan.bytesPerSlot < workingSet / 4 * 3 ? plan.expertsPerLayer : plan.current
 
         var request = try Self.request(Self.question)
         request.maxTokens = 12
@@ -699,7 +707,7 @@ struct PromptCacheCorrectnessTests {
         let prompt = try engine.renderer.render(request)
         var expected: String?
         var activeBeside: Int?
-        for slots in [plan.smallest, plan.expertsPerLayer, plan.smallest + 1, plan.smallest] {
+        for slots in [plan.smallest, most, plan.smallest + 1, plan.smallest] {
             await engine.runtime.resizeExperts(to: slots, because: "for a test")
             await engine.releaseCaches()
             Memory.clearCache()

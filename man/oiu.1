@@ -166,7 +166,7 @@ Enabled Qwen4 prompt\-step Metal kernels, comma\-separated or TOML array (or non
 Keep lookup\-only tables in the checkpoint file (backed), in memory (resident), or auto. Default: auto.
 .TP
 .B expert_memory_gb, \-\-expert\-memory\-gb
-Most memory in GB for the routed experts of a Qwen4 model, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero always keeps all in memory. Default: 0.
+Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero keeps all in memory, unless the weights are larger than the GPU working set. Default: 0.
 .TP
 .B wire_memory, \-\-wire\-memory
 Keep MLX weight and cache buffers wired up to the GPU working set between requests. Default: true.

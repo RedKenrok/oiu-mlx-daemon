@@ -1,0 +1,46 @@
+diff --git a/Libraries/MLXLMCommon/Models/NemoChonk.swift b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+index 1f6cc16..a128f27 100644
+--- a/Libraries/MLXLMCommon/Models/NemoChonk.swift
++++ b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+@@ -1108,6 +1108,12 @@ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
+     @ModuleInfo(key: "lm_head") var lmHead: Linear
+     public let kvHeads: [Int]
+     public var inputOnlyEmbeddings: [Embedding] { [model.embedTokens] }
++    /// The template offers only levels of effort, so reasoning cannot be turned off.
++    public var reasoningConfig: ReasoningConfig? {
++        ReasoningConfig(
++            startDelimiter: "[THINK]", endDelimiter: "[/THINK]", promptStrategy: .alwaysOn,
++            implicitEndDelimiters: ["[TOOL_CALLS]"])
++    }
+     public var kvCacheStart: KVCacheStart { .deferred }
+ 
+     public init(_ args: NemoChonkConfiguration) {
+diff --git a/Libraries/MLXVLM/Models/NemoChonk.swift b/Libraries/MLXVLM/Models/NemoChonk.swift
+index ad55761..5583c01 100644
+--- a/Libraries/MLXVLM/Models/NemoChonk.swift
++++ b/Libraries/MLXVLM/Models/NemoChonk.swift
+@@ -91,6 +91,7 @@ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelCompo
+     InputOnlyEmbeddingsProviding, ExpertStreamingModel
+ {
+     var expertStreamingLayers: [any ExpertStreamingLayer] { language.expertStreamingLayers }
++    var reasoningConfig: ReasoningConfig? { language.reasoningConfig }
+ 
+     @ModuleInfo(key: "vision_tower") private var vision: PixtralVision.PixtralVisionModelInner?
+     @ModuleInfo(key: "multi_modal_projector") private var projector: NanoProjector?
+diff --git a/Tests/MLXLMTests/NemoChonkTests.swift b/Tests/MLXLMTests/NemoChonkTests.swift
+index 022db43..9dac6be 100644
+--- a/Tests/MLXLMTests/NemoChonkTests.swift
++++ b/Tests/MLXLMTests/NemoChonkTests.swift
+@@ -19,6 +19,12 @@ struct NemoChonkTests {
+         return model
+     }
+ 
++    @Test func declaresItsReasoningTags() throws {
++        let reasoning = try #require(try Self.makeModel().reasoningConfig)
++        #expect(reasoning.startDelimiter == "[THINK]" && reasoning.endDelimiter == "[/THINK]")
++        #expect(reasoning.promptStrategy == .alwaysOn)
++    }
++
+     @Test(arguments: [2, 64])
+     func textPrepareRejectsPaddingAndMedia(step: Int) throws {
+         let model: any LanguageModel = try Self.makeModel()

@@ -53,3 +53,8 @@ speed qwen4/checkpoint-names.patch
 speed qwen4/prompt-kernels-after-image.patch
 speed common/qwen-vision-attention-inputs.patch
 speed muse-glimmer/norm-kernel.patch
+speed mistral/model.patch
+speed mistral/expert-streaming.patch
+speed mistral/index-key-token-ranges.patch
+speed mistral/reasoning-tags.patch
+speed mistral/convolution-history-copy.patch

@@ -4,8 +4,8 @@ import Testing
 @testable import OIUConfig
 @testable import OIUProtocol
 
-/// Unit tests covering `ModelFamilyRegistry` detection and all five model families (`Qwen35Family`,
-/// `Qwen4Family`, `MuseGlimmerFamily`, `GemmaFamily`, and `GenericFamily`).
+/// Unit tests covering `ModelFamilyRegistry` detection and all model families (`Qwen35Family`,
+/// `Qwen4Family`, `MuseGlimmerFamily`, `Mistral5Family`, `GemmaFamily`, and `GenericFamily`).
 struct ModelFamilyTests {
     /// Verifies that `ModelFamilyRegistry.detect` selects the expected family from `model_type` and `architectures`.
     @Test func detectsFamiliesFromModelTypeAndArchitectures() {
@@ -18,6 +18,7 @@ struct ModelFamilyTests {
         #expect(ModelFamilyRegistry.detect(modelType: "gemma4").identifier == "gemma4")
         #expect(ModelFamilyRegistry.detect(modelType: "diffusion_gemma").identifier == "gemma4")
         #expect(ModelFamilyRegistry.detect(modelType: "mistral3").identifier == "generic")
+        #expect(ModelFamilyRegistry.detect(modelType: "mistral_large5").identifier == "mistral5")
         #expect(
             ModelFamilyRegistry.detect(modelType: "", architectures: ["Qwen4ForConditionalGeneration"]).identifier
                 == "qwen4")
@@ -78,6 +79,22 @@ struct ModelFamilyTests {
             levels.map(MuseGlimmerFamily.templateEffort)
                 == ["low", "low", "low", "low", "medium", "high", "xhigh", "xhigh", nil])
         #expect(muse.writesRecipientFrames && muse.toolParserRejectsMissingNullableArguments)
+
+        // Mistral 5 maps developer to system, keeps tool-call arguments as text, and has three levels.
+        let mistral = Mistral5Family()
+        let mistralAdapted = mistral.adapt(request)
+        #expect(mistralAdapted.messages.map { $0["role"]?.string } == ["system", "user", "system", "assistant"])
+        #expect(
+            mistralAdapted.messages[3]["tool_calls"]?.array?.first?["function"]?["arguments"]?.string
+                == #"{"path":"."}"#)
+        #expect(
+            levels.map(Mistral5Family.templateEffort)
+                == ["low", "low", "low", "low", "high", "high", "max", "max", nil])
+        #expect(
+            mistral.templateArguments(for: request, templateSource: "").arguments["reasoning_effort"]
+                == .string("max"))
+        #expect(mistral.forcedToolCallPrefix(named: "ls") == "[TOOL_CALLS]ls[ARGS]")
+        #expect(mistral.streamsExperts)
 
         // Gemma 3 and Gemma 4 preserve messages, declare sliding-window layers, and separate Gemma 4 reasoning.
         let gemma3 = GemmaFamily(isGemma4: false)

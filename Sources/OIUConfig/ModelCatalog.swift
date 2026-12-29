@@ -277,6 +277,7 @@ public struct ModelCatalog: Sendable {
         if let configuredDraftModel, !configuredDraftModel.isEmpty {
             return .configured(directory: URL(fileURLWithPath: Configuration.expand(configuredDraftModel)))
         }
+        guard ModelFamilyRegistry.detect(in: directory).supportsOwnMTPHead else { return .none }
         if hasTopLevelMTPWeights(directory) {
             return .embedded(directory: directory)
         }
@@ -395,7 +396,7 @@ public struct ModelCatalog: Sendable {
             (try? Data(contentsOf: folder.appendingPathComponent("config.json")))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         let family = ModelFamilyRegistry.detect(in: folder)
-        let vision = config["vision_config"] is [String: Any]
+        let vision = config["vision_config"] is [String: Any] && family.readsImages
         let templateSource = loadChatTemplateSource(folder: folder, configuredPath: model.chatTemplate)
         let tools =
             templateSource.map { $0.contains("tools") || $0.contains("tool_call") } ?? false
@@ -436,19 +437,50 @@ public struct ModelCatalog: Sendable {
         return nil
     }
 
-    /// Checks whether a single `.safetensors` file header lists MTP head tensors. Only the header is
-    /// read: 8 bytes of length, then a JSON object keyed by tensor name.
+    /// Checks whether a single `.safetensors` file header lists MTP head tensors.
     private static func safetensorsContainsMTPTensors(_ file: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return false }
-        defer { try? handle.close() }
-        guard let size = try? handle.read(upToCount: 8), size.count == 8 else { return false }
-        let length = size.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
-        guard length < 512 * 1024 * 1024, let header = try? handle.read(upToCount: Int(length)),
-            let names = try? JSONSerialization.jsonObject(with: header) as? [String: Any]
-        else { return false }
-        return names.keys.contains { name in
+        safetensorsHeader(file).keys.contains { name in
             ["mtp.", "model.mtp.", "language_model.mtp."].contains { name.hasPrefix($0) }
         }
+    }
+
+    /// The header of a `.safetensors` file, keyed by tensor name, or empty when the file is not valid.
+    /// Only the header is read: 8 bytes of length, then a JSON object.
+    private static func safetensorsHeader(_ file: URL) -> [String: Any] {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return [:] }
+        defer { try? handle.close() }
+        guard let size = try? handle.read(upToCount: 8), size.count == 8 else { return [:] }
+        let length = size.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
+        guard length < 512 * 1024 * 1024, let header = try? handle.read(upToCount: Int(length)) else { return [:] }
+        return (try? JSONSerialization.jsonObject(with: header) as? [String: Any]) ?? [:]
+    }
+
+    /// The size of the weights that the loader reads from `directory`, without the tensors whose name contains one of `excludedNames`.
+    public static func weightBytes(in directory: URL, excluding excludedNames: [String] = []) -> Int {
+        weightFiles(in: directory).reduce(0) { total, file in
+            safetensorsHeader(file).reduce(total) { sum, tensor in
+                guard !excludedNames.contains(where: { tensor.key.contains($0) }),
+                    let offsets = (tensor.value as? [String: Any])?["data_offsets"] as? [Int], offsets.count == 2,
+                    offsets[0] >= 0, offsets[1] >= offsets[0]
+                else { return sum }
+                // A damaged header can hold any numbers. The loader reports it later.
+                let (bytes, overflow) = sum.addingReportingOverflow(offsets[1] - offsets[0])
+                return overflow ? Int.max : bytes
+            }
+        }
+    }
+
+    /// The weight files that `model.safetensors.index.json` names when all of them exist, otherwise every top-level `.safetensors` file, as the loader chooses them.
+    private static func weightFiles(in directory: URL) -> [URL] {
+        if let data = try? Data(contentsOf: directory.appendingPathComponent("model.safetensors.index.json")),
+            let index = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let names = (index["weight_map"] as? [String: String]).map({ Set($0.values) }), !names.isEmpty
+        {
+            let files = names.sorted().map { directory.appendingPathComponent($0) }
+            if files.allSatisfy({ FileManager.default.fileExists(atPath: $0.path) }) { return files }
+        }
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.pathExtension == "safetensors" }
     }
 }
 

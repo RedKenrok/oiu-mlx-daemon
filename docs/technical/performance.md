@@ -17,6 +17,7 @@ This page says how fast oiu is, how much memory it takes, and which settings sui
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
 | Muse Glimmer decode without drafts | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 9.0 to 9.3 tok/s, level with oMLX, and 24 on file edits. Prompts of 4,169 to 19,000 tokens take 28 to 37% less time | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Muse Glimmer decode with Meta's draft model | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 13 to 22 tok/s on prose, 54 to 56 on file edits, about 9 without drafts | [Draft model](#muse-glimmer-with-a-draft-model) |
+| Mistral 5 Nano (95 billion parameters) | NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp, Mac mini (M6, 32 GB) | 15.2 to 16.7 tok/s, with 53 GB of weights partly on the SSD | [Mistral 5 Nano](#mistral-5-nano-on-the-mac-mini-m6-32-gb) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
 | Qwen4 8-bit KV cache | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Context window 210,944 instead of 122,880 tokens, and long prompts 5 to 13% faster | [Qwen4 with an 8-bit cache](#qwen4-with-an-8-bit-cache) |
@@ -388,9 +389,28 @@ The uio acceptance task passes at every effort: a Go module with two parallel su
 
 Decode takes 90 to 94% of the time. `low` is enough for this task.
 
+## Mistral 5 Nano on the Mac mini (M6, 32 GB)
+
+The language model of NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp takes 53 GB, and 47.9 GB of that are routed experts. So oiu [streams its experts](../reference/configuration.md#expert-streaming-expert_memory_gb), also with the default settings. It runs without the MTP head. Each answer has at most 400 tokens, and each cell covers two runs with the file cache in use:
+
+| `expert_memory_gb` | Experts in memory | Story / paragraph / edit / copy (tok/s) | First token, about 19,450 tokens | First token, second turn of the agent session | Footprint after the long prompt |
+|---|---|---|---|---|---|
+| default or `"auto"` | 39% after the load | 16.7 / 15.4 / 15.2 / 15.2 | 39.0 to 39.3 s | 6.0 to 6.1 s | 17 GB |
+| 5.75 | 12% | 16.2 / 15.1 / 14.4 / 14.3 | 40.1 to 42.8 s | 9.1 to 9.3 s | 11 GB |
+| 9.6 | 20% | 16.1 / 14.7 / 14.0 / 14.0 | 40.0 to 40.7 s | 8.2 to 8.3 s | 14 GB |
+| 13.4 | 28% | 16.5 / 14.9 / 14.3 / 14.5 | 38.0 to 38.5 s | 7.1 to 7.3 s | 18 GB |
+| 16.8 | 35% | 16.7 / 15.8 / 14.9 / 15.1 | 43.7 to 43.9 s | 6.3 s | 21 GB |
+
+- **Leave the setting at its default.** It has the shortest second turn, and it follows the free memory. A smaller number costs little speed and leaves more memory for other programs, but macOS then uses that memory for the file cache.
+- **Against [oMLX](#expert-streaming-with-omlx)** with the same shares, the long prompt takes 24 to 36% less time. The story and the paragraph are 1 to 14% faster, and the copy is 1 to 6% slower.
+- **The second turn takes 1.4 to 1.6 times as long as in oMLX.** oiu stops at several points of a prompt to keep the state for later turns, and every part of a prompt reads many experts again.
+- **Long prompts fit.** A prompt of 46,681 tokens takes 105 s with the default settings, and the footprint peaks at 26 GB. The cache takes about 10 KB per token.
+- **Longer prompt steps save the most time.** With 8 GB of experts, a prompt of 19,466 tokens takes 151 s in steps of 512 tokens, 63 s in steps of 2,048, 47 s in steps of 4,096 and 38 s in steps of 8,192. oiu chooses the step from the free memory.
+- **The number of experts in memory does not change an answer.** The [cache checks](correctness.md#expert-streaming) pass on the full model, also when experts leave during an answer. Reads through the turn cache and the SSD cache stay within the noise limit.
+
 ## Expert streaming with oMLX
 
-oMLX also streams experts, for Qwen4 and for Mistral 5 Nano, which oiu does not support. The hit rate is the share of picked experts that are in memory during the story request.
+oMLX also streams experts, for Qwen4 and for Mistral 5 Nano. The hit rate is the share of picked experts that are in memory during the story request.
 
 Qwen4-35B-A3B-oQ4e-mtp, with the n-gram table on the SSD:
 
