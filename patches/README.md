@@ -15,8 +15,8 @@ There is one folder per patched source tree:
 
 | Folder | Source tree | Purpose |
 |---|---|---|
-| `mlx-swift-lm/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Features, fixes and speed for the models that oiu serves. |
-| `mlx-swift/` | `vendor/mlx-swift` (0.33.1) | The generated kernel text that belongs to a kernel change in `mlx/`. |
+| `mlx-swift-lm/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `e186200`) | Features, fixes and speed for the models that oiu serves. |
+| `mlx-swift/` | `vendor/mlx-swift` (`main` `7dae910`) | The generated kernel text that belongs to a kernel change in `mlx/`. |
 | `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety, upstream's INT8 products, and faster large products. |
 
 `mlx-swift-lm/` has one folder per model family (`qwen4/`, `qwen35/` for Qwen3.5 and Qwen3.8, `muse-glimmer/`, `mistral/`), and `common/` for code that is not tied to one family. A patch has a name and no number, so two branches can each add a patch without a rename.

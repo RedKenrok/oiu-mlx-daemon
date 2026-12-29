@@ -118,7 +118,7 @@ To run mlx-swift-lm's own tests on a patched clone directly, run `xcodebuild tes
 
 ```sh
 cd comparisons/engine
-xcodebuild build -scheme oiu-compare -configuration Release -destination platform=macOS -derivedDataPath .build/xcode -skipPackagePluginValidation -skipMacroValidation 'GCC_PREPROCESSOR_DEFINITIONS=$(inherited) NDEBUG=1'
+xcodebuild build -scheme oiu-compare -configuration Release -destination platform=macOS -derivedDataPath .build/xcode -skipPackagePluginValidation -skipMacroValidation
 ```
 
 Its `logits` and `sequence` commands take `--factory vlm` for a model that only MLXVLM has, such as Muse Glimmer.
