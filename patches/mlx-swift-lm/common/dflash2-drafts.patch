@@ -1,8 +1,8 @@
 diff --git a/Libraries/MLXLLM/LLMModelFactory.swift b/Libraries/MLXLLM/LLMModelFactory.swift
-index 36daa92..4fadd22 100644
+index ff6afea..67de4ff 100644
 --- a/Libraries/MLXLLM/LLMModelFactory.swift
 +++ b/Libraries/MLXLLM/LLMModelFactory.swift
-@@ -958,6 +958,9 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
+@@ -960,6 +960,9 @@ public class TrampolineModelFactory: NSObject, ModelFactoryTrampoline {
      }
  
      public static func drafters() -> [any MTPDrafterArchitecture.Type] {
@@ -15,10 +15,10 @@ index 36daa92..4fadd22 100644
  }
 diff --git a/Libraries/MLXLLM/Models/DFlash2.swift b/Libraries/MLXLLM/Models/DFlash2.swift
 new file mode 100644
-index 0000000..f1fdee4
+index 0000000..e459269
 --- /dev/null
 +++ b/Libraries/MLXLLM/Models/DFlash2.swift
-@@ -0,0 +1,614 @@
+@@ -0,0 +1,619 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -192,7 +192,7 @@ index 0000000..f1fdee4
 +    private let configuration: DFlash2Configuration
 +    private let scale: Float
 +    /// The most context rows that the block attends to, or `nil` for all of them.
-+    private let contextLimit: Int?
++    fileprivate let contextLimit: Int?
 +
 +    @ModuleInfo(key: "q_proj") var queryProjection: Linear
 +    @ModuleInfo(key: "k_proj") var keyProjection: Linear
@@ -250,7 +250,8 @@ index 0000000..f1fdee4
 +        let values = heads(valueProjection(x), configuration.kvHeads).transposed(0, 2, 1, 3)
 +        // The block is transient, so it stays out of the cache.
 +        let context = cache.state.map { state in
-+            state[.ellipsis, Swift.max(0, offset - (contextLimit ?? offset))..., 0...]
++            let rows = state.dim(2)
++            return state[.ellipsis, Swift.max(0, rows - (contextLimit ?? rows))..., 0...]
 +        }
 +        let output = MLXFast.scaledDotProductAttention(
 +            queries: queries,
@@ -382,7 +383,11 @@ index 0000000..f1fdee4
 +    }
 +
 +    public func makeState(parameters _: GenerateParameters?) -> MTPDrafterState {
-+        MTPDrafterState(cache: layers.map { _ in KVCacheSimple() })
++        MTPDrafterState(
++            cache: layers.map { layer in
++                layer.attention.contextLimit.map { DFlash2ContextCache(window: $0) }
++                    ?? KVCacheSimple()
++            })
 +    }
 +
 +    public func prepareDrafterState(
@@ -633,6 +638,131 @@ index 0000000..f1fdee4
 +        self.init(configuration)
 +    }
 +}
+diff --git a/Libraries/MLXLMCommon/DFlash2ContextCache.swift b/Libraries/MLXLMCommon/DFlash2ContextCache.swift
+new file mode 100644
+index 0000000..633792c
+--- /dev/null
++++ b/Libraries/MLXLMCommon/DFlash2ContextCache.swift
+@@ -0,0 +1,119 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++
++/// The K/V of a DFlash 2 draft layer that attends to a window of the newest rows. It drops older
++/// rows, so it can only go back a few rows, or to a copy of itself.
++public final class DFlash2ContextCache: BaseKVCache {
++    public override class var serializedClassName: String? { "DFlash2ContextCache" }
++
++    /// The rows kept next to the window. A round that ends early takes its last rows back.
++    private static let rewind = 64
++    private static let step = 256
++
++    /// The newest rows that the layer attends to.
++    public let window: Int
++    private var keys: MLXArray?
++    private var values: MLXArray?
++    /// The rows in `keys` and `values` that are in use, up to the newest one.
++    private var held = 0
++
++    public init(window: Int) {
++        self.window = window
++        super.init()
++    }
++
++    public override class func restore(
++        state: [MLXArray], metaState: [String]
++    ) throws -> any KVCache {
++        guard metaState.count == 2, let offset = Int(metaState[0]), let window = Int(metaState[1]),
++            window > 0, state.count == (offset == 0 ? 0 : 2),
++            state.allSatisfy({ $0.ndim == 4 && $0.dim(2) >= min(offset, window) }),
++            state.allSatisfy({ $0.dim(2) == state[0].dim(2) && $0.dim(2) <= offset })
++        else { throw KVCacheError(message: "Corrupt prompt cache: DFlash2ContextCache") }
++        let cache = DFlash2ContextCache(window: window)
++        cache.state = state
++        cache.offset = offset
++        return cache
++    }
++
++    public override var maxSize: Int? { window }
++    public override var evictedTokenCount: Int { offset - held }
++    public override func innerState() -> [MLXArray] { [keys, values].compactMap { $0 } }
++
++    public override func update(keys: MLXArray, values: MLXArray) -> (MLXArray, MLXArray) {
++        let count = keys.dim(2)
++        if let capacity = self.keys?.dim(2), held + count <= capacity {
++            self.keys![.ellipsis, held ..< (held + count), 0...] = keys
++            self.values![.ellipsis, held ..< (held + count), 0...] = values
++            held += count
++        } else {
++            let limit = window + Self.rewind
++            let added = min(count, limit)
++            let retained = min(held, limit - added)
++            let capacity = ((retained + added) / Self.step + 1) * Self.step
++            func grown(_ old: MLXArray?, _ new: MLXArray) -> MLXArray {
++                var padding = new.shape
++                padding[2] = capacity - retained - added
++                let rows = [
++                    old?[.ellipsis, (held - retained) ..< held, 0...],
++                    new[.ellipsis, (count - added)..., 0...],
++                    MLXArray.zeros(padding, dtype: new.dtype),
++                ]
++                return concatenated(rows.compactMap { $0 }, axis: 2)
++            }
++            (self.keys, self.values) = (grown(self.keys, keys), grown(self.values, values))
++            held = retained + added
++        }
++        offset += count
++        return (state[0], state[1])
++    }
++
++    public override var state: [MLXArray] {
++        get { innerState().map { $0[.ellipsis, ..<held, 0...] } }
++        set {
++            precondition(newValue.isEmpty || newValue.count == 2, "keys and values")
++            (keys, values) = (newValue.first, newValue.last)
++            held = keys?.dim(2) ?? 0
++            offset = held
++        }
++    }
++
++    public override var metaState: [String] {
++        get { [String(offset), String(window)] }
++        set {
++            precondition(newValue.count == 2 && newValue[1] == String(window), "another window")
++            offset = Int(newValue[0])!
++        }
++    }
++
++    public override func currentKeyValues() -> (keys: MLXArray, values: MLXArray)? {
++        held == 0 ? nil : (state[0], state[1])
++    }
++
++    public override var isTrimmable: Bool { true }
++    /// The window must stay complete, unless nothing was dropped yet.
++    public override var maxTrimCount: Int {
++        evictedTokenCount == 0 ? held : max(held - window, 0)
++    }
++    public override func isTrimmable(after positions: Int) -> Bool {
++        positions <= Self.rewind || offset + positions <= window
++    }
++
++    @discardableResult
++    public override func trim(_ n: Int) -> Int {
++        let trimmed = min(max(n, 0), maxTrimCount)
++        held -= trimmed
++        offset -= trimmed
++        return trimmed
++    }
++
++    /// A copy of the window alone. It shares no buffer with this cache once it is evaluated.
++    public override func copy() -> any KVCache {
++        let copy = DFlash2ContextCache(window: window)
++        copy.state = state.map { contiguous($0[.ellipsis, max(held - window, 0)..., 0...]) }
++        copy.offset = offset
++        return copy
++    }
++}
 diff --git a/Libraries/MLXLMCommon/DFlash2Target.swift b/Libraries/MLXLMCommon/DFlash2Target.swift
 new file mode 100644
 index 0000000..ed2d8e9
@@ -678,6 +808,102 @@ index 71182ae..65beba5 100644
      state[mtpCacheCheckpointIndexKey] = nil
      state[mtpLastHiddenStatesKey] = nil
      state[mtpSharedKVStatesKey] = nil
+diff --git a/Tests/MLXLMTests/DFlash2ContextCacheTests.swift b/Tests/MLXLMTests/DFlash2ContextCacheTests.swift
+new file mode 100644
+index 0000000..dd8e686
+--- /dev/null
++++ b/Tests/MLXLMTests/DFlash2ContextCacheTests.swift
+@@ -0,0 +1,90 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import Testing
++
++@testable import MLXLLM
++@testable import MLXLMCommon
++
++/// The cache of a draft layer that keeps only its window.
++@Suite(.serialized)
++struct DFlash2ContextCacheTests {
++    /// K/V whose rows hold their own position.
++    private static func rows(_ range: Range<Int>) -> (MLXArray, MLXArray) {
++        let positions = MLXArray(range.map { Float($0) }).reshaped([1, 1, -1, 1])
++        return (
++            broadcast(positions, to: [1, 2, range.count, 4]),
++            broadcast(-positions, to: [1, 2, range.count, 4])
++        )
++    }
++
++    private static func append(_ count: Int, to cache: any KVCache) {
++        let (keys, values) = rows(cache.offset ..< (cache.offset + count))
++        _ = cache.update(keys: keys, values: values)
++        eval(cache.state)
++    }
++
++    /// The positions a cache holds, after a check that K and V of all heads agree.
++    private static func held(_ cache: any KVCache) -> [Int] {
++        let state = cache.state
++        guard state.count == 2 else { return [] }
++        #expect(arrayEqual(state[0], -state[1]).item(Bool.self))
++        #expect(arrayEqual(state[0][0..., 0], state[0][0..., 1]).item(Bool.self))
++        return state[0][0, 0, 0..., 0].asArray(Float.self).map(Int.init)
++    }
++
++    @Test(
++        "always holds the window in order",
++        arguments: [[1], [7], [300], [100, 1, 900, 3], [2_000]])
++    func keepsWindow(steps: [Int]) {
++        let cache = DFlash2ContextCache(window: 100)
++        for index in 0 ..< 40 {
++            Self.append(steps[index % steps.count], to: cache)
++            let held = Self.held(cache)
++            #expect(held == Array((cache.offset - held.count) ..< cache.offset))
++            #expect(held.count >= min(cache.offset, 100))
++            #expect(cache.innerState()[0].dim(2) <= 100 + 64 + 256)
++        }
++    }
++
++    @Test("goes back while its window stays complete")
++    func trims() {
++        let cache = DFlash2ContextCache(window: 100)
++        Self.append(90, to: cache)
++        #expect(cache.trim(80) == 80)
++        #expect(Self.held(cache) == Array(0 ..< 10))
++        Self.append(2_000, to: cache)
++        #expect(cache.trim(64) == 64)
++        #expect(cache.offset == 1_946)
++        #expect(Self.held(cache) == Array(1_846 ..< 1_946))
++        #expect(cache.trim(1) == 0)
++        #expect(cache.offset == 1_946)
++    }
++
++    @Test("a copy and a restored cache hold the window alone and go on by themselves")
++    func copies() throws {
++        let cache = DFlash2ContextCache(window: 100)
++        Self.append(500, to: cache)
++        let copy = cache.copy()
++        eval(copy.state)
++        #expect(copy.state[0].dim(2) == 100)
++        let restored = try DFlash2ContextCache.restore(
++            state: copy.state, metaState: copy.metaState)
++        Self.append(5, to: cache)
++        for other in [copy, restored] {
++            #expect(other.offset == 500)
++            #expect(Self.held(other) == Array(400 ..< 500))
++            Self.append(30, to: other)
++            #expect(Self.held(other).suffix(100) == Array(430 ..< 530)[...])
++        }
++        #expect(cache.offset == 505)
++        let empty = DFlash2ContextCache(window: 100)
++        #expect(
++            try DFlash2ContextCache.restore(state: empty.state, metaState: empty.metaState).offset
++                == 0)
++        #expect(throws: (any Error).self) {
++            try DFlash2ContextCache.restore(state: copy.state, metaState: ["9", "100"])
++        }
++    }
++}
 diff --git a/Tests/MLXLMTests/DFlash2Tests.swift b/Tests/MLXLMTests/DFlash2Tests.swift
 new file mode 100644
 index 0000000..6507bc2

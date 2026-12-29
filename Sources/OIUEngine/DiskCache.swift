@@ -412,6 +412,8 @@ public final class DiskCache {
     /// rename, commits the SQLite index transaction, logs bytes written by kind, and trims to budget.
     func write(_ entry: PromptCache.Entry, deadline: ContinuousClock.Instant? = nil) throws {
         let layout = try DiskCache.layout(of: entry)
+        // Layers that keep every token go into the blocks. Layers that keep only a window go into the points.
+        let windowDrafter = entry.drafter.flatMap { $0.keepsOnlyWindow ? $0 : nil }
         let drafter = entry.drafter.flatMap { $0.layers.allSatisfy(DiskCache.isTokenSegmentable) ? $0 : nil }
 
         // Select which snapshots to persist. When `persistentPointLengths` is recorded by the
@@ -439,7 +441,10 @@ public final class DiskCache {
         for snapshot in selectedSnapshots {
             let end = snapshot.length
             guard end > 0, end <= entry.tokens.count else { continue }
-            let withDrafter = drafter.map { $0.boundaries[end] != nil && $0.heldTokens >= end - 1 && end > 1 } ?? false
+            let withWindow = windowDrafter.map { $0.boundaries[end] != nil && $0.windows[end] != nil } ?? false
+            let withDrafter =
+                withWindow
+                || drafter.map { $0.boundaries[end] != nil && $0.heldTokens >= end - 1 && end > 1 } ?? false
             let targetState = entry.states[end]
             let hasTargetState = targetState.map { !$0.isEmpty } ?? false
             var stateArrays: [String: MLXArray]?
@@ -454,7 +459,7 @@ public final class DiskCache {
             let needsPoint = !entry.snapshotLayers.isEmpty || withDrafter || hasTargetState
             var kinds: [String] = []
             if !entry.snapshotLayers.isEmpty { kinds.append("layers") }
-            if withDrafter { kinds.append("drafter") }
+            if withDrafter { kinds.append(withWindow ? "window" : "drafter") }
             if hasTargetState { kinds.append("state") }
             let stateKind = kinds.isEmpty ? "none" : kinds.joined(separator: "+")
             storableSnapshots.append(
@@ -531,8 +536,9 @@ public final class DiskCache {
             let url = pointURL(pointRef)
             if !FileManager.default.fileExists(atPath: url.path) {
                 try writePoint(
-                    item.snapshot, boundary: item.withDrafter ? drafter?.boundaries[length] : nil,
-                    stateArrays: item.stateArrays, to: url)
+                    item.snapshot, boundary: item.withDrafter ? entry.drafter?.boundaries[length] : nil,
+                    window: item.withDrafter ? entry.drafter?.windows[length] : nil, stateArrays: item.stateArrays,
+                    to: url)
                 let written = Self.fileSize(at: url)
                 pointBytesWritten += written
                 pointsByLength[length] = (ref: pointRef, bytes: written)
@@ -700,10 +706,11 @@ public final class DiskCache {
         try saveArrays(arrays, metadata, url)
     }
 
-    /// Writes the copies of non-trimmable layers, the MTP drafter boundary stream, and persistent
-    /// target state (such as VLM M-RoPE deltas) at `snapshot`.
+    /// Writes the copies of non-trimmable layers, the MTP drafter boundary stream with the window of its
+    /// layers when they keep only that, and persistent target state (such as VLM M-RoPE deltas) at `snapshot`.
     private func writePoint(
-        _ snapshot: PromptCache.Snapshot, boundary: MLXArray?, stateArrays: [String: MLXArray]?, to url: URL
+        _ snapshot: PromptCache.Snapshot, boundary: MLXArray?, window: [any KVCache]?,
+        stateArrays: [String: MLXArray]?, to url: URL
     ) throws {
         var arrays: [String: MLXArray] = [:]
         var metadata: [String: String] = [:]
@@ -712,6 +719,10 @@ public final class DiskCache {
             metadata["\(index)"] = try String(decoding: JSONEncoder().encode(copy.metaState), as: UTF8.self)
         }
         if let boundary { arrays["d.boundary"] = boundary }
+        for (index, layer) in (window ?? []).enumerated() {
+            for (part, array) in layer.state.enumerated() { arrays["d.\(index).\(part)"] = array }
+            metadata["d.\(index)"] = try String(decoding: JSONEncoder().encode(layer.metaState), as: UTF8.self)
+        }
         for (key, value) in stateArrays ?? [:] {
             arrays["s.\(key)"] = value
         }
@@ -827,7 +838,25 @@ public final class DiskCache {
         }
 
         var drafter: PromptCache.Drafter?
-        if let freshDrafter, blocksNeeded.allSatisfy(\.hasDrafter), let boundary = pointData?.0["d.boundary"] {
+        if let freshDrafter, let currentPointData = pointData, let boundary = currentPointData.0["d.boundary"],
+            currentPointData.1["d.0"] != nil
+        {
+            do {
+                let window = try freshDrafter.enumerated().map { index, layer in
+                    let (state, metaState) = try DiskCache.part(currentPointData, prefix: "d.\(index)")
+                    return try type(of: layer).restore(state: state, metaState: metaState)
+                }
+                eval(window.flatMap { $0.innerState() } + [boundary])
+                let track = PromptCache.Drafter(layers: window)
+                track.boundaries[length] = boundary
+                track.keepWindow(at: length)
+                drafter = track.heldTokens == length - 1 ? track : nil
+            } catch {
+                log("could not read the draft model's cache from the SSD: \(error)")
+            }
+        } else if let freshDrafter, blocksNeeded.allSatisfy(\.hasDrafter),
+            let boundary = pointData?.0["d.boundary"]
+        {
             do {
                 let drafterBlockIndices = blocksNeeded.indices.filter {
                     let block = blocksNeeded[$0]

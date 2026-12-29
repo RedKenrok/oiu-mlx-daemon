@@ -39,17 +39,54 @@ public final class PromptCache {
     /// before it. So after `length` tokens of the entry, its layers hold `length - 1` tokens,
     /// and the next request needs the streams of the token at `length - 1` to continue.
     final class Drafter {
-        /// The head's own cache layers. They can all be cut back.
+        /// The head's own cache layers. They can all be cut back, unless they keep only a window of the newest tokens.
         var layers: [any KVCache]
         /// The target's streams of the last token, by the entry length they end at. The head can
         /// only continue at these lengths, so they are kept at the entry's snapshot points.
         var boundaries: [Int: MLXArray] = [:]
+        /// Copies of layers that keep only a window, by the entry length they end at. Such layers cannot be cut back to an earlier snapshot point.
+        var windows: [Int: [any KVCache]] = [:]
         /// The bytes of the target's streams per prompt token, once a prefill has measured them.
         /// The prefill sizes the groups of tokens the head reads at once from it.
         var streamBytesPerToken: Int?
 
         init(layers: [any KVCache]) {
             self.layers = layers
+        }
+
+        /// Whether a layer keeps only a window of the newest tokens.
+        var keepsOnlyWindow: Bool {
+            !layers.allSatisfy(Entry.canGoBackToAnyLength)
+        }
+
+        /// The bytes of one full window of all layers, or 0 when the layers keep every token.
+        var windowBytes: Int {
+            guard keepsOnlyWindow else { return 0 }
+            return layers.reduce(0) { total, layer in
+                let rows = layer.state.first?.dim(-2) ?? 0
+                guard rows > 0 else { return total }
+                return total + Entry.logicalBytes(of: layer) / rows * (layer.maxSize ?? rows)
+            }
+        }
+
+        /// Copies the window at the snapshot point `length`, where the layers end now.
+        func keepWindow(at length: Int) {
+            guard keepsOnlyWindow, boundaries[length] != nil else { return }
+            let copies = layers.map { $0.copy() }
+            // A lazy copy would keep the buffers of the live layers.
+            eval(copies.flatMap { $0.innerState() })
+            windows[length] = copies
+        }
+
+        /// Drops what the head keeps for other lengths.
+        func keep(at lengths: Set<Int>) {
+            boundaries = boundaries.filter { lengths.contains($0.key) }
+            windows = windows.filter { lengths.contains($0.key) }
+        }
+
+        /// Every array the head keeps.
+        var arrays: [MLXArray] {
+            (layers + windows.values.joined()).flatMap(Entry.backingArrays) + Array(boundaries.values)
         }
 
         /// The tokens the head's layers hold.
@@ -60,14 +97,7 @@ public final class PromptCache {
         var bytes: Int {
             var seen = Set<Entry.BufferIdentity>()
             var total = 0
-            for layer in layers {
-                for array in Entry.backingArrays(of: layer) {
-                    total += Entry.uniqueBytes(of: array, seen: &seen)
-                }
-            }
-            for array in boundaries.values {
-                total += Entry.uniqueBytes(of: array, seen: &seen)
-            }
+            for array in arrays { total += Entry.uniqueBytes(of: array, seen: &seen) }
             return total
         }
 
@@ -75,15 +105,27 @@ public final class PromptCache {
         /// continue there because the streams at that length were not kept.
         func restore(to length: Int) -> Bool {
             boundaries = boundaries.filter { $0.key <= length }
-            guard length > 0, boundaries[length] != nil, heldTokens >= length - 1 else { return false }
-            for layer in layers { layer.trim(Entry.heldTokens(layer) - (length - 1)) }
-            return true
+            windows = windows.filter { $0.key <= length }
+            guard length > 0, boundaries[length] != nil else { return false }
+            let canCutBack = layers.allSatisfy { layer in
+                let surplus = Entry.heldTokens(layer) - (length - 1)
+                return surplus >= 0 && surplus <= layer.maxTrimCount
+            }
+            if canCutBack {
+                for layer in layers { layer.trim(Entry.heldTokens(layer) - (length - 1)) }
+                return true
+            }
+            // The window stays unchanged, so the head can return to it again.
+            guard let window = windows[length] else { return false }
+            layers = window.map { $0.copy() }
+            return heldTokens == length - 1
         }
 
         /// A copy that continues at `length`, or nil when it cannot continue there.
         func branch(at length: Int) -> Drafter? {
             let copy = Drafter(layers: layers.map { $0.copy() })
             copy.boundaries = boundaries
+            copy.windows = windows
             guard copy.restore(to: length) else { return nil }
             // Copied again for the same reason as in `Entry.branch(at:)`. At length 1 no rows are left.
             if length > 1 { copy.layers = copy.layers.map { $0.copy() } }
@@ -233,16 +275,7 @@ public final class PromptCache {
                     }
                 }
             }
-            if let drafter {
-                for layer in drafter.layers {
-                    for array in Entry.backingArrays(of: layer) {
-                        total += Entry.uniqueBytes(of: array, seen: &seen)
-                    }
-                }
-                for array in drafter.boundaries.values {
-                    total += Entry.uniqueBytes(of: array, seen: &seen)
-                }
-            }
+            for array in drafter?.arrays ?? [] { total += Entry.uniqueBytes(of: array, seen: &seen) }
             return total
         }
 
@@ -262,10 +295,7 @@ public final class PromptCache {
             var arrays = layers.flatMap { $0.innerState() }
             arrays += snapshots.flatMap { snapshot in snapshot.layers.values.flatMap { $0.innerState() } }
             arrays += states.values.compactMap { try? $0.serializedArrays() }.flatMap(\.values)
-            if let drafter {
-                arrays += drafter.layers.flatMap { $0.innerState() }
-                arrays += drafter.boundaries.values
-            }
+            arrays += drafter?.arrays ?? []
             eval(arrays)
         }
 
@@ -355,7 +385,7 @@ public final class PromptCache {
             snapshots.removeAll { !lengths.contains($0.length) }
             var liveLengths = lengths
             liveLengths.insert(tokens.count)
-            drafter?.boundaries = drafter?.boundaries.filter { liveLengths.contains($0.key) } ?? [:]
+            drafter?.keep(at: liveLengths)
             states = states.filter { liveLengths.contains($0.key) }
         }
 
@@ -366,8 +396,9 @@ public final class PromptCache {
             var usedOptionalBytes = 0
             for snapshot in snapshots.reversed() where !mandatory.contains(snapshot.length) {
                 if let optional, !optional.contains(snapshot.length) { continue }
-                guard usedOptionalBytes + snapshot.bytes <= maxOptionalBytes else { continue }
-                usedOptionalBytes += snapshot.bytes
+                let bytes = snapshot.bytes + (drafter?.windows[snapshot.length] == nil ? 0 : drafter?.windowBytes ?? 0)
+                guard usedOptionalBytes + bytes <= maxOptionalBytes else { continue }
+                usedOptionalBytes += bytes
                 keptLengths.insert(snapshot.length)
             }
             keepSnapshots(at: keptLengths)
@@ -863,11 +894,14 @@ public final class PromptCache {
     }
 
     /// The memory one token takes in the MTP drafter's growing layers, measured on the most
-    /// recent entry with a drafter cache and retained when entries leave memory.
+    /// recent entry with a drafter cache and retained when entries leave memory. It is 0 for layers
+    /// that keep only a window, because `recurrentSnapshotBytes` counts those.
     var drafterBytesPerToken: Int? {
         if let latest = entries.max(by: { $0.lastUse < $1.lastUse }), let drafter = latest.drafter {
             let positions = drafter.heldTokens
-            if positions > 0 {
+            if drafter.keepsOnlyWindow {
+                lastDrafterBytesPerToken = 0
+            } else if positions > 0 {
                 let layerBytes = drafter.layers.reduce(0) { $0 + Entry.logicalBytes(of: $1) }
                 if layerBytes > 0 {
                     lastDrafterBytesPerToken = max(1, layerBytes / positions)
@@ -890,6 +924,8 @@ public final class PromptCache {
     private var lastDrafterBytesPerToken: Int?
     /// The most recent non-zero size of one recurrent/rotating snapshot, retained after eviction.
     private var lastSnapshotBytes = 0
+    /// The most recent size of the drafter's window, retained when the newest entry has no drafter or leaves memory.
+    private var lastWindowBytes = 0
 
     /// The tokens of the most recently used entry, so a new prompt can be compared with them.
     var latestTokens: [Int] {
@@ -1014,7 +1050,7 @@ public final class PromptCache {
         length >= min(entry.resumeLength, entry.tokens.count)
     }
 
-    /// The size of one snapshot of the non-trimmable layers, measured from the newest entry and
+    /// The size of one snapshot of the non-trimmable layers and of the drafter's window, measured from the newest entry and
     /// retained when entries leave memory so re-planning after eviction stays accurate.
     var recurrentSnapshotBytes: Int {
         if let latest = entries.max(by: { $0.lastUse < $1.lastUse }) {
@@ -1027,8 +1063,11 @@ public final class PromptCache {
                 }
             }
             if measured > 0 { lastSnapshotBytes = measured }
+            if let drafter = latest.drafter, drafter.windowBytes > 0 || !drafter.keepsOnlyWindow {
+                lastWindowBytes = drafter.windowBytes
+            }
         }
-        return lastSnapshotBytes
+        return lastSnapshotBytes + lastWindowBytes
     }
 
     /// Finds the best in-memory entry for `tokens`. When `preferringDrafter` is true and an entry

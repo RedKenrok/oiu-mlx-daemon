@@ -197,6 +197,85 @@ struct DiskCacheTokenAxisTests {
         #expect(plain.drafter == nil)
     }
 
+    /// The cache of a draft layer that keeps only the last 4 tokens, with a copy of that window at each of `points`.
+    static func windowDrafter(length: Int, points: [Int]) -> PromptCache.Drafter {
+        let layer = RotatingKVCache(maxSize: 4, keep: 0)
+        let drafter = PromptCache.Drafter(layers: [layer])
+        for position in 0..<(length - 1) {
+            let value = MLXArray([Float(position)]).reshaped([1, 1, 1, 1])
+            _ = layer.update(keys: value, values: value)
+            guard points.contains(position + 2) else { continue }
+            drafter.boundaries[position + 2] = MLXArray([Float((position + 2) * 10)])
+            drafter.keepWindow(at: position + 2)
+        }
+        return drafter
+    }
+
+    /// The positions that the window of a draft layer holds.
+    private static func window(_ drafter: PromptCache.Drafter?) -> [Float]? {
+        drafter?.layers[0].state.first?.asArray(Float.self).sorted()
+    }
+
+    /// A window cannot be cut back once it is full, so the head returns to a copy, as often as needed.
+    @Test func aWindowGoesBackToItsSnapshotPoints() throws {
+        let drafter = Self.windowDrafter(length: 40, points: [8, 20])
+        #expect(drafter.keepsOnlyWindow)
+        #expect(Self.window(drafter) == [35, 36, 37, 38])
+        let branch = try #require(drafter.branch(at: 20))
+        #expect(branch.heldTokens == 19)
+        #expect(Self.window(branch) == [15, 16, 17, 18])
+        #expect(drafter.branch(at: 21) == nil)
+        // The branch and the head go on without a change to the copies.
+        let value = MLXArray([Float(99)]).reshaped([1, 1, 1, 1])
+        _ = branch.layers[0].update(keys: value, values: value)
+        eval(branch.layers[0].state)
+        #expect(Self.window(drafter.branch(at: 20)) == [15, 16, 17, 18])
+        #expect(Self.window(drafter) == [35, 36, 37, 38])
+        #expect(drafter.restore(to: 8))
+        #expect(Self.window(drafter) == [3, 4, 5, 6])
+        #expect(drafter.windows.keys.sorted() == [8])
+        // Dropping a snapshot drops its window.
+        drafter.keep(at: [])
+        #expect(drafter.windows.isEmpty)
+        #expect(!drafter.restore(to: 8))
+    }
+
+    /// A longer conversation takes no more memory for the head.
+    @Test func aWindowDoesNotGrowWithTheConversation() {
+        let short = Self.windowDrafter(length: 40, points: [8, 20])
+        let long = Self.windowDrafter(length: 400, points: [80, 200])
+        #expect(short.bytes == long.bytes)
+        #expect(short.windowBytes == 4 * 2 * MemoryLayout<Float>.size)
+        #expect(Self.drafter(length: 40, boundaries: [8]).windowBytes == 0)
+    }
+
+    /// A window goes into the point files, and the blocks do not name it.
+    @Test func storesTheWindowOfADraftLayerWithEachPoint() throws {
+        let directory = try DiskCacheTests.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30, blockSize: 2)
+        let entry = Self.entry(tokens: Array(1...20), snapshots: [7, 14])
+        entry.drafter = Self.windowDrafter(length: 20, points: [7, 14])
+        try disk.write(entry)
+        #expect(entry.writtenBlocks.allSatisfy { !$0.hasDrafter })
+
+        let reopened = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30, blockSize: 2)
+        let name = try #require(reopened.records.keys.first)
+        for (length, expected) in [(7, [2, 3, 4, 5]), (14, [9, 10, 11, 12])] as [(Int, [Float])] {
+            let loaded = try reopened.load(
+                name, length: length, fresh: Self.freshLayers(),
+                freshDrafter: [RotatingKVCache(maxSize: 4, keep: 0)], snapshotLayers: [1])
+            let drafter = try #require(loaded.drafter)
+            #expect(drafter.heldTokens == length - 1)
+            #expect(Self.window(drafter) == expected)
+            #expect(drafter.boundaries[length]?.asArray(Float.self) == [Float(length * 10)])
+            // The loaded entry can return to its point after it has read more.
+            #expect(drafter.windows.keys.sorted() == [length])
+        }
+        let plain = try reopened.load(name, length: 14, fresh: Self.freshLayers(), snapshotLayers: [1])
+        #expect(plain.drafter == nil)
+    }
+
     /// Blocks without the head must not stand in for blocks with it, or a shared start would
     /// keep the head out of every later conversation.
     @Test func aChainWithoutTheHeadIsWrittenAgainWithIt() throws {
