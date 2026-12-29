@@ -29,7 +29,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [The 8-bit cache waits for the GPU after every 64 rows on Qwen3.5 and Qwen3.8](kv8-prefill-waits-per-tile.md) | Medium with `kv_bits = 8` | Small to medium |
 | [Short prompt steps write the full score matrix on Qwen3.5 and Qwen3.8](short-prompt-steps-write-score-matrix.md) | Medium for memory, low for speed | Small to medium |
 | [A faster Gated DeltaNet kernel exists upstream](gated-delta-kernel-is-outdated.md) | Low, about 1 to 2% of prefill | Medium |
 | [MLX frees all pooled buffers after every prompt chunk](buffer-pool-cleared-per-chunk.md) | Low, at most about 2% of prefill | Small |

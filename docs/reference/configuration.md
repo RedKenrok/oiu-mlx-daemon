@@ -135,7 +135,7 @@ A large dense model has a hidden size of at least 5,120 in its `config.json` and
 
 Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. That takes the cache from 23,200 to 13,600 bytes per token (-41.4%). A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. Mistral 5 always keeps 16 bits, also with a log line, because its attention cannot read an 8-bit cache. On Qwen4, 8 bits changed no top token with a clear lead over 128 answer tokens, and long prompts were read 5 to 13% faster ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)). On the Mac mini (M6, 32 GB), its calibrated context window is 210,944 tokens at 8 bits and 122,880 at 16 bits. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
 
-**Recommended for Qwen4.** On an M5 or newer Mac, set 8 bits for Qwen4 and calibrate again. The default stays 16 bits, because one setting covers all models and others get slower. The speed on M1 to M4 is not measured.
+**Recommended for Qwen4.** On an M5 or newer Mac, set 8 bits for Qwen4 and calibrate again. The default stays 16 bits, because one setting covers all models, and the answers change a little. The speed on M1 to M4 is not measured.
 
 ```toml
 [models."Qwen4-35B-A3B-oQ4e-mtp"]
@@ -156,7 +156,7 @@ Measured drift against 16-bit KV caches (teacher forcing across agent, file-edit
 | Muse-Glimmer-1.5-30B-oQ4e (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0034 to 0.0118 | 0.1178 | 3 of 125 | not measured |
 | Gemma | not measured | not measured | not measured | not measured | not measured |
 
-The pass rates come from one attempt per task, so a difference of one task says little ([performance](../technical/performance.md#uios-evaluation-tasks)). At long context an 8-bit cache is slower on Qwen3.5 and Qwen3.8: prompts take 11 to 22% longer and decoding is 9 to 19% slower ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). So use it there when the prompt does not fit otherwise, not for speed.
+The pass rates come from one attempt per task, so a difference of one task says little ([performance](../technical/performance.md#uios-evaluation-tasks)). On the Mac mini (M6, 32 GB), an 8-bit cache is as fast as a 16-bit cache on Qwen3.5-9B, and reads prompts 4% slower on Qwen3.8-27B. M1 to M4 read prompts over an 8-bit cache in a slower way ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). So use it there when you need a longer context or more free memory.
 
 ## INT8 prefill (`int8_prefill = true`)
 

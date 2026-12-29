@@ -541,23 +541,24 @@ On Qwen4, long prompts are 34% faster and a copy decodes twice as fast. On Qwen3
 
 ## Long contexts with 16-bit and 8-bit caches
 
-One prompt of source code per row, in steps of 2,048 tokens and without drafts, on the Mac mini (M6, 32 GB):
+One prompt of source code per row, without drafts, on the Mac mini (M6, 32 GB), with oiu `4039a28` plus the patches `common/tensor-unit-attention-over-quantized-cache` and `common/decode-attention-over-quantized-cache`. Qwen3.5-9B reads in steps of 2,048 tokens and Qwen3.8-27B in steps of 512:
 
 | Model | Prompt tokens | `kv_bits` | Prefill | Decode (tok/s) | Footprint after |
 |---|---|---|---|---|---|
-| Qwen3.5-9B | 44,090 | 16 | 55.7 s | 19.5 | 8.8 GB |
-| Qwen3.5-9B | 44,090 | 8 | 67.9 s | 16.7 | 8.0 GB |
-| Qwen3.5-9B | 57,600 | 16 | 78.6 s | 18.1 | 11 GB |
-| Qwen3.5-9B | 57,600 | 8 | 94.3 s | 14.6 | 8.4 GB |
-| Qwen3.8-27B | 34,553 | 16 | 146.0 s | 6.7 | 22 GB |
-| Qwen3.8-27B | 34,553 | 8 | 161.5 s | 6.1 | 20 GB |
+| Qwen3.5-9B | 46,265 | 16 | 60.2 s | 19.6 | 9.0 GB |
+| Qwen3.5-9B | 46,265 | 8 | 60.1 s | 19.7 | 8.2 GB |
+| Qwen3.5-9B | 60,569 | 16 | 83.0 s | 18.1 | 9.5 GB |
+| Qwen3.5-9B | 60,569 | 8 | 83.0 s | 18.7 | 8.5 GB |
+| Qwen3.8-27B | 36,704 | 16 | 137.8 s | 6.7 | 23 GB |
+| Qwen3.8-27B | 36,704 | 8 | 143.4 s | 6.8 | 21 GB |
 
-- **The 8-bit cache helps to fit a longer prompt, not to answer faster.** Prompts take 11 to 22% longer, and decoding is 9 to 19% slower.
+- **On the Mac mini (M6, 32 GB), the 8-bit cache costs almost no speed.** Qwen3.5-9B is level with 16 bits. Qwen3.8-27B reads prompts 4% slower, because it converts the cache to 16 bits in every step of 512 tokens, and decodes at the same speed.
+- **M1 to M4 read prompts in blocks of 64 rows,** because MLX has no fused attention for a head size of 256 there. The speed there has not been compared with 16 bits.
 - **The answers stay close.** [Configuration](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) has the drift per model.
 
 ### Qwen4 with an 8-bit cache
 
-Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`qwen4/8-bit-key-value-cache`), so it does not follow the pattern above. With the MTP head, two prompts of source code per row:
+Qwen4-35B-A3B-oQ4e-mtp reads the 8-bit rows directly in its kernels (`qwen4/8-bit-key-value-cache`), also for prompts. With the MTP head, two prompts of source code per row:
 
 | Prompt tokens | Time to the first token, 16 / 8 bits | Decode, 16 / 8 bits (tok/s) | Footprint after, 16 / 8 bits |
 |---|---|---|---|
@@ -585,7 +586,7 @@ The uio acceptance task passes with both widths.
 
 ## Calibration
 
-The context window that `oiu calibrate --dry-run` finds, on the MacBook Air (M1, 8 GB) for Qwen3.5-4B and on the Mac mini (M6, 32 GB) for the other models. The Qwen3.8 rows use prompt steps of 2,048 tokens, and not the default of 512:
+The context window that `oiu calibrate --dry-run` finds, on the MacBook Air (M1, 8 GB) for Qwen3.5-4B and on the Mac mini (M6, 32 GB) for the other models. The Qwen3.8 rows use prompt steps of 2,048 tokens, except where the row names the default of 512:
 
 | Model | MTP | `kv_bits` | Context window | Time |
 |---|---|---|---|---|
@@ -598,7 +599,8 @@ The context window that `oiu calibrate --dry-run` finds, on the MacBook Air (M1,
 | Qwen4-35B-A3B-oQ4e-mtp, 25% of the experts in memory | on | 16 | 560,128 | 2,262 s |
 | Qwen3.8-27B-OptiQ-4bit | on | 16 | 59,392 | 354 s |
 | Qwen3.8-27B-OptiQ-4bit | off | 16 | 67,584 | 389 s |
-| Qwen3.8-27B-OptiQ-4bit | on | 8 | 86,016 | 1,330 s |
+| Qwen3.8-27B-OptiQ-4bit | on | 8 | 96,256 | 605 s |
+| Qwen3.8-27B-OptiQ-4bit, prompt steps of 512 | on | 8 | 154,624 | 2,168 s |
 
 - **`--thorough` finds a little more, but takes longer.** On Qwen4 it finds 128,000 tokens in 1,192 s.
 - **[Expert streaming](#expert-streaming-on-qwen4) makes the window 4.6 times as large,** with `expert_memory_gb = 4.54` and `memory_guard = "aggressive"`. A prompt that fills it takes about 18 minutes.
