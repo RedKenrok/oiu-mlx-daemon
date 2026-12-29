@@ -58,6 +58,7 @@ Qwen4-35B-A3B-oQ4e-mtp with the default settings:
 
 - **Memory.** The model takes 20 GB, and 23 to 24 GB at the peak with prompts of up to 32,000 tokens. The 13.3 GB n-gram table stays in the checkpoint file.
 - **Memory bandwidth limits decode.** A step of one token reads about 2.9 GB of weights, and a step of 8 tokens about 6.9 GB, both at about 113 GB/s. So a step gets cheaper only when it reads fewer bytes, which needs another checkpoint.
+- **Text after an image is read about as fast as other text.** A small image and 20,300 tokens of text take 13.5 to 13.9 s, and the text alone 13.1 to 13.9 s.
 
 These parts give the most speed:
 
