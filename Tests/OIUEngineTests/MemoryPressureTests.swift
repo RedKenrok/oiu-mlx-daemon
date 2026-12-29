@@ -415,6 +415,18 @@ struct MemoryPressureTests {
         #expect(cache.entries.map(\.tokens.count) == [40])
     }
 
+    /// The next turn of an older conversation keeps that conversation, and the newer one leaves.
+    @Test func sheddingKeepsTheConversationOfTheNextTurn() {
+        let cache = PromptCache(budget: Int.max)
+        cache.store(Self.entry(tokens: Array(0..<40), lastUse: 0))
+        cache.store(Self.entry(tokens: Array(100..<140), lastUse: 1))
+        #expect(cache.shed(for: Array(0..<50)) == 1)
+        #expect(cache.entries.map(\.tokens.first) == [0])
+        cache.store(Self.entry(tokens: Array(100..<140), lastUse: 2))
+        #expect(cache.shed(for: Array(200..<250)) == 1)
+        #expect(cache.entries.map(\.tokens.first) == [100])
+    }
+
     /// A new conversation that shares a start with the last one may push it out when it only fits that way, but the next turn of a conversation keeps its own entry, also when that entry holds a long answer.
     @Test func aSharedStartDoesNotKeepAConversation() throws {
         /// A cache with one conversation: a prompt of 156 tokens and an answer of 100. A cache grows in steps of 256 tokens, so it holds no unused rows.

@@ -171,9 +171,9 @@ The check runs twice. Before a request takes a place in the queue, `Server.refus
 
 The exact check compares what the new tokens need with what is left. The need follows from the attention layers of the most recent entry, so the check starts after the first request of a model. What is left is the free, inactive, purgeable and speculative pages, a share of other programs' memory, and MLX's buffer cache, minus the reserve of the tier and 512 MiB for temporary arrays. When the tokens do not fit, `EngineActor.checkSystemHeadroom` frees memory in steps, the cheapest to get back first, and checks after each step. The daemon:
 
-1. moves the cold entries out of memory;
-2. moves the image encoder out, unless the request holds an image that is not in the prompt cache. The next new image loads it again;
-3. moves the most recent entry out too, unless the request is the next turn of that conversation. A request that only shares a start with it reads that start again, and does so only when it then fits;
+1. moves the image encoder out of memory, unless the request holds an image that is not in the prompt cache. The next new image loads it again;
+2. moves the cold entries out: all but the one that the request continues, or else the most recent one;
+3. moves the last entry out too, unless the request is the next turn of that conversation. A request that only shares a start with it reads that start again, and does so only when it then fits;
 4. shrinks the experts of a model with expert streaming, as often as needed;
 5. refuses with 503 `insufficient_memory` and `Retry-After: 30`.
 

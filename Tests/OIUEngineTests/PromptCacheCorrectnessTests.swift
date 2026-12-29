@@ -310,16 +310,23 @@ struct PromptCacheCorrectnessTests {
         let first = try await answer(red)
         #expect(try await isLoaded())
 
-        // macOS counts freed memory late. When the older conversation was enough, nothing else leaves.
+        // macOS counts freed memory late. When the encoder was enough, every conversation stays.
         _ = try await answer(Self.request(Self.question))
+        let conversations = try await engine.performForTesting { _, cache, _ in cache.entries.count }
+        #expect(conversations == 2)
         let started: ContinuousClock.Instant = .now
         let (error, facts) = await engine.runtime.checkSystemHeadroom(
             for: try engine.renderer.render(Self.request(Self.otherQuestion)), key: nil,
             availableBytes: { started.duration(to: .now) < .milliseconds(300) ? 0 : 1 << 40 },
             stopPendingWrites: { false })
         #expect(error == nil)
-        #expect(facts.holdsImageEncoder)
-        #expect(!facts.latestTokens.isEmpty)
+        #expect(!facts.holdsImageEncoder)
+        #expect(try await isLoaded() == false)
+        #expect(try await engine.performForTesting { _, cache, _ in cache.entries.count } == conversations)
+
+        // A new image needs the encoder, so it stays.
+        await engine.releaseCaches()
+        #expect(try await answer(red) == first)
         #expect(try await check(imageRequest(red: 0, blue: 1)).holdsImageEncoder)
         #expect(try await isLoaded())
         #expect(try await check(Self.request(Self.question)).holdsImageEncoder == false)

@@ -259,12 +259,13 @@ actor EngineActor {
                     room, for: prompt, key: key, readAvailable: readAvailable, mayGoOn: mayGoOn)
             }
 
-            if !room.fits, mayGoOn() {
-                let count = cache.shed(stoppingWhen: stopPendingWrites)
-                if count > 0 { room = await recheck(after: "\(count) prompt caches", room) }
-            }
+            // The encoder loads again within a second, which is less than reading a conversation again.
             if !room.fits, mayGoOn(), await evictImageEncoder(unlessNeededFor: prompt, key: key) {
                 room = await recheck(after: "the image encoder", room)
+            }
+            if !room.fits, mayGoOn() {
+                let count = cache.shed(for: prompt.cacheKeys, stoppingWhen: stopPendingWrites)
+                if count > 0 { room = await recheck(after: "\(count) prompt caches", room) }
             }
             if !room.fits, mayGoOn(),
                 memoryGovernor.shouldEvictLatest(for: room.need, available: room.available, cache: cache),

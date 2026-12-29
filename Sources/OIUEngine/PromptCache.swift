@@ -655,15 +655,19 @@ public final class PromptCache {
     /// Whether any evicted entries are waiting to be flushed to the SSD.
     var hasPendingWrites: Bool { !pending.isEmpty }
 
-    /// Moves every entry except the most recently used one out of memory, onto the SSD
-    /// when it is on, and returns how many left. The most recent entry stays, because
-    /// the next step of that conversation is the most likely next request.
+    /// Moves every entry except one out of memory, onto the SSD when it is on, and returns
+    /// how many left. The entry whose next turn `prompt` is stays. Otherwise the most recent
+    /// one does, because the next step of that conversation is the most likely next request.
     /// Like `writePending`, it writes no further entry once `stop` returns true.
     @discardableResult
-    func shed(stoppingWhen stop: () -> Bool = { false }) -> Int {
+    func shed(for prompt: [Int] = [], stoppingWhen stop: () -> Bool = { false }) -> Int {
         entries.sort { $0.lastUse > $1.lastUse }
-        let cold = Array(entries.dropFirst()) + pending
-        entries = Array(entries.prefix(1))
+        let continued = longestContinued(prompt).flatMap {
+            PromptCache.isNextTurn($0.entry, at: $0.length) ? $0.entry : nil
+        }
+        let kept = continued ?? entries.first
+        let cold = (entries + pending).filter { $0 !== kept }
+        entries = kept.map { [$0] } ?? []
         pending = []
         if let disk {
             write(cold, to: disk, stoppingWhen: stop)
