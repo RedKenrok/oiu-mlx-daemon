@@ -5,4 +5,5 @@ required reuse-buffers-beside-file-backed-tables.patch
 required zeros-for-arrays-without-a-buffer.patch
 required int8-dense-products.patch
 required int8-large-products-only.patch
+required bound-expert-matrix-columns.patch
 speed large-products-in-row-passes.patch
