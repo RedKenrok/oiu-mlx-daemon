@@ -123,11 +123,20 @@ extension EngineActor {
         // Evict cold caches to stay within calibrated token limits and 95% of the GPU working set.
         let answerReservation = AnswerReservation(
             reservedTokens: governor.reservedAnswerTokens(maxTokens: maxTokens), maxTokens: maxTokens)
+        if governor.exceedsWorkingSet(
+            prompt: prompt, key: request.promptCacheKey, answerTokens: answerReservation.reservedTokens,
+            cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval,
+            activeMemory: Memory.activeMemory),
+            await evictImageEncoder(unlessNeededFor: prompt, key: request.promptCacheKey)
+        {
+            log("moved the image encoder out of the GPU working set to fit a request")
+        }
         governor.makeRoomForRequest(
             prompt: prompt, key: request.promptCacheKey, answerTokens: answerReservation.reservedTokens,
             cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval,
             activeMemory: Memory.activeMemory)
         await shrinkExpertsForRequest()
+        let usualPrefillStepSize = self.prefillStepSize
         let prefillStepSize =
             family.promptStepMemory.map { memory in
                 governor.promptStep(
@@ -220,6 +229,7 @@ extension EngineActor {
             let imagePayloadBox = PrefillWorkBox(imagePayload)
             let requestMemoryBox = PrefillWorkBox(requestMemory)
             let cacheBudget = cache.budget
+            Memory.peakMemory = 0
             let prefillTask = Task { () throws -> PrefillWorkBox<PrefillOutcome> in
                 let localContext = contextBox.value
                 let localLease = leaseBox.value
@@ -353,6 +363,13 @@ extension EngineActor {
             }
             prefillCompleted = true
             entry.tokens = prompt.cacheKeys
+            // Longer steps than usual get their own room.
+            if prefillStepSize == usualPrefillStepSize, !requestMemory.hasFreedMemory {
+                governor.recordPromptPeak(
+                    peakMemory: Memory.peakMemory, activeMemory: Memory.activeMemory,
+                    newTokens: prompt.tokens.count - lease.reused, stepTokens: prefillStepSize,
+                    readsNewImage: imagePayload != nil)
+            }
             if Task.isCancelled {
                 cache.finish(lease, prefillCompleted: true, failure: failure)
                 throw CancellationError()

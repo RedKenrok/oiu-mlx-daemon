@@ -323,7 +323,7 @@ actor EngineActor {
     }
 
     /// Moves the image encoder out of memory, unless `prompt` holds an image that is not in the prompt cache. The next new image loads it again. Returns whether it left. Call it only inside an exclusive turn.
-    private func evictImageEncoder(unlessNeededFor prompt: RenderedPrompt, key: String?) async -> Bool {
+    func evictImageEncoder(unlessNeededFor prompt: RenderedPrompt, key: String?) async -> Bool {
         guard memoryGovernor.holdsImageEncoder else { return false }
         let reused = cache.plan(
             for: prompt, key: key, snapshotInterval: snapshotInterval,
