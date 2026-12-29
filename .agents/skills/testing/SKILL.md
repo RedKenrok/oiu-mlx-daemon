@@ -59,6 +59,7 @@ Add a line after a mistake that can happen again in other work. Write the rule f
 
 - Run a new regression test on the old code first, and read the error. A test that fails for another reason, such as a wrong setting in the test itself, proves nothing about the fix.
 - Compare the raw files of two runs that should differ, before you trust that both pass. Equal files mean that a switch did not work. In a script for `sh`, `NAME=1 some_function` keeps `NAME` set for all later commands, so call the program itself or use `env`.
+- After you stop a script that started a server, check with `pgrep -lx 'oiu|oiud'` that the server is gone too. `oiu serve` runs on as `oiud`, so a search for `oiu` alone misses it.
 
 ## Reporting
 
