@@ -196,6 +196,11 @@ extension EngineActor {
             // ever runs concurrently on the preparation queue.
             let imagePayload = try PromptImagePayload.materialize(
                 for: prompt, after: lease.reused, using: context.processor as? any ImagePromptPreparing)
+            if imagePayload != nil, !governor.holdsImageEncoder {
+                governor.holdsImageEncoder = true
+                // Requests that arrive from now on are checked with these facts.
+                onExpertsChanged(governor.facts(from: cache))
+            }
 
             // Run the entire prefill (snapshot segments and the iterator's tail prefill) inside a
             // child task so a stop request or MLX failure cancels `PrefillParameters.forEachChunk`

@@ -439,6 +439,68 @@ struct MemoryPressureTests {
         #expect(cache.entries.map(\.tokens.count) == [40])
     }
 
+    /// The next turn of an older conversation keeps that conversation, and the newer one leaves.
+    @Test func sheddingKeepsTheConversationOfTheNextTurn() {
+        let cache = PromptCache(budget: Int.max)
+        cache.store(Self.entry(tokens: Array(0..<40), lastUse: 0))
+        cache.store(Self.entry(tokens: Array(100..<140), lastUse: 1))
+        #expect(cache.shed(for: Array(0..<50)) == 1)
+        #expect(cache.entries.map(\.tokens.first) == [0])
+        cache.store(Self.entry(tokens: Array(100..<140), lastUse: 2))
+        #expect(cache.shed(for: Array(200..<250)) == 1)
+        #expect(cache.entries.map(\.tokens.first) == [100])
+    }
+
+    /// A new conversation that shares a start with the last one may push it out when it only fits that way, but the next turn of a conversation keeps its own entry, also when that entry holds a long answer.
+    @Test func aSharedStartDoesNotKeepAConversation() throws {
+        /// A cache with one conversation: a prompt of 156 tokens and an answer of 100. A cache grows in steps of 256 tokens, so it holds no unused rows.
+        func cacheWithOneConversation() -> PromptCache {
+            let cache = PromptCache(budget: Int.max)
+            let attention = KVCacheSimple()
+            // Keys and values in one buffer would count once in the bytes of the entry, but twice in the bytes per token.
+            _ = attention.update(keys: .zeros([1, 2, 256, 8]), values: .ones([1, 2, 256, 8]))
+            eval(attention.state)
+            let entry = PromptCache.Entry(layers: [attention])
+            entry.tokens = Array(0..<256)
+            entry.resumeLength = 156
+            cache.store(entry)
+            return cache
+        }
+        let few = Array(0..<2) + Array(500..<700)
+        let many = Array(0..<100) + Array(500..<700)
+        let next = Array(0..<160) + Array(500..<540)
+        let bytes = cacheWithOneConversation().entries[0].bytes
+        let perToken = bytes / 256
+
+        #expect(cacheWithOneConversation().makeRoom(for: few, bytes: bytes / 2) == 1)
+        #expect(cacheWithOneConversation().makeRoom(for: few, bytes: bytes) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: next, bytes: bytes / 8) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: few, answerTokens: 0, limit: 300) == 1)
+        #expect(cacheWithOneConversation().makeRoom(for: few, answerTokens: 0, limit: 150) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: next, answerTokens: 0, limit: 220) == 0)
+
+        /// What a prompt needs in tokens, with and without the conversation in memory, and whether the conversation should leave when `available` tokens fit next to the margin.
+        func check(_ prompt: [Int], available: Int) throws -> [Int] {
+            let cache = cacheWithOneConversation()
+            let governor = EngineMemoryGovernor(
+                backedTableBytes: 0, cacheBudgetBytes: Int.max, residentTokenLimit: nil, memoryGuard: .balanced,
+                workingSetBytes: nil)
+            let need = try #require(
+                governor.systemNeed(
+                    of: RenderedPrompt(tokens: prompt, primedReasoning: false), key: nil, cache: cache,
+                    hasDrafter: false, snapshotInterval: 0))
+            let leaves = governor.shouldEvictLatest(
+                for: need, available: MemoryBudget.margin + available * perToken, cache: cache)
+            return [need.bytes / perToken, need.bytesWithoutReuse / perToken, leaves ? 1 : 0]
+        }
+        // A copy of the shared start counts once.
+        #expect(try check(few, available: 0) == [202, 202, 1])
+        #expect(try check(many, available: 44) == [300, 300, 1])
+        // It would not fit without the conversation either.
+        #expect(try check(many, available: 43) == [300, 300, 0])
+        #expect(try check(next, available: 30) == [40, 200, 0])
+    }
+
     /// The counters of an 8 GB M1 with Qwen3.5-0.8B loaded, from `vm_stat`. With the old reserve
     /// of 3 GB, about 0.1 GB was left, so every request moved its own cache out of memory.
     @Test func leavesRoomOnAnEightGigabyteMac() {

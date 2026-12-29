@@ -210,6 +210,7 @@ extension Engine {
             current.expertMemory = facts.expertMemory
             current.releasableExpertBytes = facts.releasableExpertBytes
             current.expertsCanGrow = facts.expertsCanGrow
+            current.holdsImageEncoder = facts.holdsImageEncoder
         }
         reportExpertMemory()
     }

@@ -232,27 +232,112 @@ actor EngineActor {
         }
     }
 
-    /// Checks system memory headroom for `prompt` through `memoryGovernor`, shedding caches as
-    /// needed, and returns any `APIError` refusal alongside updated `MemoryFacts`.
+    /// How long a check waits for macOS to count memory that it just freed. The counters followed within 0.4 to 1.0 s on a Mac mini (M6, 32 GB).
+    private static let freedMemoryDelay: Duration = .seconds(2)
+
+    /// Checks that `prompt` fits in the free memory of the system. When it does not, memory leaves in steps, the cheapest to get back first, until it fits. Returns the refusal when it never fits, and the updated `MemoryFacts`. `isStopped` ends the steps early.
     func checkSystemHeadroom(
-        for prompt: RenderedPrompt, key: String?, stopPendingWrites: @escaping @Sendable () -> Bool
+        for prompt: RenderedPrompt, key: String?, availableBytes: @escaping @Sendable () -> Int? = { nil },
+        stopPendingWrites: @escaping @Sendable () -> Bool, isStopped: @escaping @Sendable () -> Bool = { false }
     ) async -> (error: APIError?, facts: MemoryFacts) {
         await withExclusiveTurn {
-            let check = {
-                self.memoryGovernor.checkSystemHeadroomAndShed(
-                    prompt: prompt, key: key, cache: self.cache, hasDrafter: self.drafter != nil,
-                    snapshotInterval: self.snapshotInterval, stopPendingWrites: stopPendingWrites)
+            let memoryGuard = memoryGovernor.memoryGuard
+            let readAvailable = { @Sendable in availableBytes() ?? MemoryBudget.availableBytes(memoryGuard: memoryGuard)
             }
-            var error = check()
-            // Other conversations have left memory by now, so only the experts can still make room. macOS can count freed memory late or in part, so this goes on until the prompt fits or no more experts may leave.
-            while error != nil, let plan = memoryGovernor.experts,
-                await resizeExperts(
-                    to: plan.shrunk(by: memoryGovernor.missingSystemBytes), because: "to fit a request")
+            guard let need = systemNeed(of: prompt, key: key), let available = readAvailable() else {
+                return (nil, memoryGovernor.facts(from: cache))
+            }
+            var room = SystemRoom(need: need, available: available)
+            let mayGoOn = { @Sendable in !Task.isCancelled && !isStopped() }
+            /// Checks again after `what` left memory for this request.
+            func recheck(after what: String, _ room: SystemRoom) async -> SystemRoom {
+                log(
+                    String(
+                        format: "moved %@ out of memory to fit a request (needed %.1f GB, available %.1f GB)", what,
+                        Double(room.need.bytes + MemoryBudget.margin) / 1e9, Double(room.available) / 1e9))
+                return await roomAfterFreeing(
+                    room, for: prompt, key: key, readAvailable: readAvailable, mayGoOn: mayGoOn)
+            }
+
+            // The encoder loads again within a second, which is less than reading a conversation again.
+            if !room.fits, mayGoOn(), await evictImageEncoder(unlessNeededFor: prompt, key: key) {
+                room = await recheck(after: "the image encoder", room)
+            }
+            if !room.fits, mayGoOn() {
+                let count = cache.shed(for: prompt.cacheKeys, stoppingWhen: stopPendingWrites)
+                if count > 0 { room = await recheck(after: "\(count) prompt caches", room) }
+            }
+            if !room.fits, mayGoOn(),
+                memoryGovernor.shouldEvictLatest(for: room.need, available: room.available, cache: cache),
+                cache.evictAll() > 0
             {
-                error = check()
+                room = await recheck(after: "the last prompt cache", room)
             }
+            // Fewer experts slow every step, so they leave last.
+            while !room.fits, mayGoOn(), let plan = memoryGovernor.experts,
+                await resizeExperts(to: plan.shrunk(by: room.missing), because: "to fit a request")
+            {
+                room = await roomAfterFreeing(
+                    room, for: prompt, key: key, readAvailable: readAvailable, mayGoOn: mayGoOn)
+            }
+            // A stopped request ends with its own error later.
+            let error: APIError? =
+                room.fits || !mayGoOn()
+                ? nil
+                : .insufficientMemory(
+                    neededMB: (room.need.bytes + MemoryBudget.margin) >> 20, availableMB: room.available >> 20)
             return (error, memoryGovernor.facts(from: cache))
         }
+    }
+
+    /// What a request needs from the system, next to the memory that is available.
+    private struct SystemRoom {
+        var need: EngineMemoryGovernor.SystemNeed
+        var available: Int
+        /// Whether the request fits.
+        var fits: Bool { missing <= 0 }
+        /// The bytes that the request is short of.
+        var missing: Int { need.bytes + MemoryBudget.margin - available }
+    }
+
+    /// Reads the counters after memory was freed, until the prompt fits or `freedMemoryDelay` is over. macOS counts freed GPU memory a moment late.
+    private func roomAfterFreeing(
+        _ room: SystemRoom, for prompt: RenderedPrompt, key: String?, readAvailable: @Sendable () -> Int?,
+        mayGoOn: @Sendable () -> Bool
+    ) async -> SystemRoom {
+        var room = room
+        room.need = systemNeed(of: prompt, key: key) ?? room.need
+        let started: ContinuousClock.Instant = .now
+        room.available = readAvailable() ?? room.available
+        while !room.fits, mayGoOn(), started.duration(to: .now) < Self.freedMemoryDelay {
+            try? await Task.sleep(for: .milliseconds(20))
+            room.available = readAvailable() ?? room.available
+        }
+        return room
+    }
+
+    /// What `prompt` needs from the system with the prompt caches that are in memory now.
+    private func systemNeed(of prompt: RenderedPrompt, key: String?) -> EngineMemoryGovernor.SystemNeed? {
+        memoryGovernor.systemNeed(
+            of: prompt, key: key, cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval)
+    }
+
+    /// Moves the image encoder out of memory, unless `prompt` holds an image that is not in the prompt cache. The next new image loads it again. Returns whether it left. Call it only inside an exclusive turn.
+    private func evictImageEncoder(unlessNeededFor prompt: RenderedPrompt, key: String?) async -> Bool {
+        guard memoryGovernor.holdsImageEncoder else { return false }
+        let reused = cache.plan(
+            for: prompt, key: key, snapshotInterval: snapshotInterval,
+            maxOptionalSnapshotBytes: cache.budget / 2, preferringDrafter: drafter != nil
+        ).reusedTokens
+        if let last = prompt.imageRanges.last, last.upperBound > reused { return false }
+        let hasLeft = await container.perform { context in
+            guard let model = context.model as? any ModelComponentsProviding else { return false }
+            return !model.evict([.vision]).isEmpty
+        }
+        memoryGovernor.holdsImageEncoder = false
+        guard hasLeft else { return false }
+        Memory.clearCache()
+        return true
     }
 
     /// Computes the cache reuse and memory plan for `prompt` without mutating cache state.
@@ -496,7 +581,8 @@ public final class Engine: Sendable {
         cancelExpertGrowth()
         defer { scheduleExpertGrowth() }
         let (error, facts) = await runtime.checkSystemHeadroom(
-            for: prompt, key: key, stopPendingWrites: { self.shouldStopPendingWrites() })
+            for: prompt, key: key, stopPendingWrites: { self.shouldStopPendingWrites() },
+            isStopped: { self.isStopRequested })
         publish(facts)
         if let error { throw error }
     }
