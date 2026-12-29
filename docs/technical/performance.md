@@ -9,13 +9,13 @@ This page says how fast oiu is, how much memory it takes, and which settings sui
 | Qwen4 decode | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 55 to 130 tok/s, level with or faster than oMLX | [Qwen4](#qwen4-on-the-mac-mini-m6-32-gb) |
 | Qwen4 long prompts (21,000 to 32,000 tokens) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1,547 to 1,584 tok/s, 2 to 5% behind oMLX without INT8 prefill | [Prompts](#tensor-unit-attention-based-on-omlx) |
 | Qwen3.8 INT8 prefill (opt-in) | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | Prompts 19 to 21% faster | [INT8 dense products](#int8-prefill-with-mlxs-dense-products) |
-| Muse Glimmer INT8 prefill (opt-in) | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | Prompts 18 to 23% faster | [INT8 prefill](#int8-prefill-on-muse-glimmer) |
+| Muse Glimmer INT8 prefill (opt-in) | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | Prompts 20 to 25% faster | [INT8 prefill](#int8-prefill-on-muse-glimmer) |
 | Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Long prompts 10 to 13% faster | [INT8 prefill](#int8-prefill-on-qwen4) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 with 25% of its experts in memory (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 9.5 instead of 22 GB, 25 to 65 tok/s | [Expert streaming](#expert-streaming-on-qwen4) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
-| Muse Glimmer decode without drafts | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.7 to 9.1 tok/s, level with oMLX, and 24 on file edits. Long prompts take 16 to 24% less time | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
+| Muse Glimmer decode without drafts | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 9.0 to 9.3 tok/s, level with oMLX, and 24 on file edits. Prompts of 4,169 to 19,000 tokens take 28 to 37% less time | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Muse Glimmer decode with Meta's draft model | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 13 to 22 tok/s on prose, 54 to 56 on file edits, about 9 without drafts | [Draft model](#muse-glimmer-with-a-draft-model) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
@@ -277,7 +277,7 @@ A dense 30B model, so every token reads all the weights:
 |---|---|---|
 | Load | 3.6 s | 3.5 s |
 | Weights without / with the vision encoder | 15.7 / 19.5 GB | 16.7 / 20.6 GB |
-| Decode | 6.5 to 9.6 tok/s | 6.8 to 9.1 tok/s |
+| Decode | 6.5 to 9.6 tok/s | 6.8 to 9.3 tok/s |
 | Next turn, 14,114 of 14,130 tokens reused | 0.60 s | 0.62 s |
 
 - **The effort decides the waiting time.** A small riddle takes about 25 s at `low`, and 75 to 107 s at `xhigh`, the default.
@@ -288,12 +288,12 @@ Against oMLX on Muse-Glimmer-1.5-30B-oQ4e, without drafts and without oMLX's ima
 
 | Request | oiu | oMLX |
 |---|---|---|
-| Story | 9.1 tok/s | 8.9 to 9.0 tok/s |
-| Paragraph | 9.0 tok/s | 8.9 tok/s |
-| Copy | 8.9 tok/s | 8.7 to 8.8 tok/s |
-| Time to the first token, prompt of 4,169 tokens | 12.6 to 12.9 s | 17.2 to 18.8 s |
-| Time to the first token, prompt of about 19,000 tokens | 64.1 to 64.7 s | 85.8 to 87.9 s |
-| Time to the first token, second turn of the agent session | 4.5 s | 4.4 to 4.5 s |
+| Story | 9.2 to 9.3 tok/s | 8.9 to 9.0 tok/s |
+| Paragraph | 9.1 tok/s | 8.9 tok/s |
+| Copy | 9.0 tok/s | 8.7 to 8.8 tok/s |
+| Time to the first token, prompt of 4,169 tokens | 11.9 to 12.3 s | 17.2 to 18.8 s |
+| Time to the first token, prompt of about 19,000 tokens | 61.2 to 62.0 s | 85.8 to 87.9 s |
+| Time to the first token, second turn of the agent session | 4.3 to 4.4 s | 4.4 to 4.5 s |
 | Footprint after the long prompt | 17 GB | 17 GB |
 
 - **Decode is level.** Memory bandwidth limits both programs.
@@ -302,7 +302,7 @@ Against oMLX on Muse-Glimmer-1.5-30B-oQ4e, without drafts and without oMLX's ima
 
 ### Prompt steps of large dense models
 
-oiu reads the prompts of dense models with a hidden size of at least 5,120 in steps of 512 tokens, also on Macs where the default is 2,048. A set `prefill_step_size` always wins. Seconds per prompt on the Mac mini (M6, 32 GB), without drafts. The rows of the dense models are one run each of oiu `4039a28` with `mlx/large-products-in-row-passes`:
+oiu reads the prompts of dense models with a hidden size of at least 5,120 in steps of 512 tokens, also on Macs where the default is 2,048. A set `prefill_step_size` always wins. Seconds per prompt on the Mac mini (M6, 32 GB), without drafts. The rows of the dense models are one run each of oiu `4039a28` with `mlx/large-products-in-row-passes`, and without `muse-glimmer/norm-kernel`, which makes steps of 512 tokens on Muse Glimmer 2 to 7% faster:
 
 | Model (hidden size) | Prompt tokens | `int8_prefill` | 512 | 1,024 | 2,048 |
 |---|---|---|---|---|---|
@@ -361,9 +361,9 @@ oiu also copies from the conversation when a model has no MTP head or draft mode
 
 | Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
 |---|---|---|---|
-| 1,400 to 1,430 | 4.16 to 4.26 s | 3.40 s | -18 to -20% |
-| 4,115 to 4,946 | 12.48 to 15.42 s | 9.83 to 11.95 s | -21 to -23% |
-| 18,976 | 60.59 s | 47.15 s | -22% |
+| 1,400 to 1,430 | 3.94 to 3.98 s | 3.15 to 3.18 s | -20% |
+| 4,115 to 4,946 | 11.95 to 14.76 s | 9.15 to 11.13 s | -23 to -25% |
+| 18,976 | 58.08 s | 44.48 s | -23% |
 
 The change in the numbers of the model, by teacher forcing over 4,000 prompt and 128 answer tokens:
 

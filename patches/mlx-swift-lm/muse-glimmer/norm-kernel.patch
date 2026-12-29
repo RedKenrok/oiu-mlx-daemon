@@ -1,0 +1,364 @@
+diff --git a/Libraries/MLXVLM/Models/MuseGlimmer.swift b/Libraries/MLXVLM/Models/MuseGlimmer.swift
+index 7ba8401..45b78dd 100644
+--- a/Libraries/MLXVLM/Models/MuseGlimmer.swift
++++ b/Libraries/MLXVLM/Models/MuseGlimmer.swift
+@@ -331,6 +331,7 @@ private class MuseRMSNormNoScale: Module, UnaryLayer {
+ /// eps:)` is equivalent: the first drifts enough to change decode choices, the second by
+ /// 1 bf16 ulp on ~every call (measured). The forward therefore runs the exact reference
+ /// arithmetic through `_centeredRMSNorm` / `_addCenteredRMSNorm`, which only fuse kernels.
++/// `museGlimmerNormAddNorm` does the same, except for the order of the sum and the rounding of the mean.
+ private class MuseCenteredRMSNorm: Module, UnaryLayer {
+     @ModuleInfo var weight: MLXArray
+     let eps: Float
+@@ -351,6 +352,20 @@ private class MuseCenteredRMSNorm: Module, UnaryLayer {
+     func addedTo(_ residual: MLXArray, _ x: MLXArray) -> MLXArray {
+         _addCenteredRMSNorm([residual, x, weight, epsArray.value])[0]
+     }
++
++    /// `residual + self(x)` and `next` of that sum, in one kernel where possible.
++    func addedTo(
++        _ residual: MLXArray, _ x: MLXArray, then next: MuseCenteredRMSNorm
++    ) -> (sum: MLXArray, normalized: MLXArray) {
++        if let result = museGlimmerNormAddNorm(
++            residual: residual, output: x, first: (weight, epsArray.value),
++            second: (next.weight, next.epsArray.value))
++        {
++            return result
++        }
++        let sum = addedTo(residual, x)
++        return (sum, next(sum))
++    }
+ }
+ 
+ // MARK: - Text tower
+@@ -509,15 +524,21 @@ private class MuseGlimmerDecoderLayer: Module {
+         super.init()
+     }
+ 
++    /// Takes `x` and its input norm, and returns the output and the input norm of `next`, the
++    /// layer after this one.
+     func callAsFunction(
+         _ x: MLXArray,
++        normalized: MLXArray,
+         mask: MLXFast.ScaledDotProductAttentionMaskMode,
+-        cache: KVCache?
+-    ) -> MLXArray {
+-        var h = postAttentionLayerNorm.addedTo(
+-            x, selfAttention(inputLayerNorm(x), mask: mask, cache: cache))
+-        h = postFeedforwardLayerNorm.addedTo(h, mlp(preFeedforwardLayerNorm(h)))
+-        return h
++        cache: KVCache?,
++        next: MuseGlimmerDecoderLayer?
++    ) -> (output: MLXArray, normalized: MLXArray?) {
++        let (h, mlpInput) = postAttentionLayerNorm.addedTo(
++            x, selfAttention(normalized, mask: mask, cache: cache), then: preFeedforwardLayerNorm)
++        guard let next else { return (postFeedforwardLayerNorm.addedTo(h, mlp(mlpInput)), nil) }
++        let result = postFeedforwardLayerNorm.addedTo(
++            h, mlp(mlpInput), then: next.inputLayerNorm)
++        return (result.sum, result.normalized)
+     }
+ }
+ 
+@@ -578,8 +599,11 @@ private class MuseGlimmerTextModel: Module {
+                 windowSize: config.slidingWindow)
+         }
+ 
++        var normalized = layers.first?.inputLayerNorm(h)
+         for (i, layer) in layers.enumerated() {
+-            h = layer(h, mask: layer.isSliding ? slidingMask : fullMask, cache: layerCache[i])
++            (h, normalized) = layer(
++                h, normalized: normalized!, mask: layer.isSliding ? slidingMask : fullMask,
++                cache: layerCache[i], next: i + 1 < layers.count ? layers[i + 1] : nil)
+             capture?(i, h)
+         }
+         return norm(h)
+diff --git a/Libraries/MLXVLM/Models/MuseGlimmerNorms.swift b/Libraries/MLXVLM/Models/MuseGlimmerNorms.swift
+new file mode 100644
+index 0000000..88d9d7e
+--- /dev/null
++++ b/Libraries/MLXVLM/Models/MuseGlimmerNorms.swift
+@@ -0,0 +1,111 @@
++// The Metal source in this file derives from oMLX (https://github.com/jundot/omlx,
++// `omlx/patches/mlx_vlm_muse_glimmer_compat/norm_kernels.py`), Copyright 2025 oMLX contributors,
++// licensed under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
++// This file is a modified version: the kernel was moved from Python into a Swift wrapper and
++// always writes both outputs.
++
++import Foundation
++import MLX
++
++/// The kernel for the two norms and the addition between two blocks of Muse Glimmer.
++private final class MuseGlimmerNormKernel: Sendable {
++    static let shared = MuseGlimmerNormKernel()
++
++    let normAddNorm: MLXFast.MLXFastKernel
++
++    private init() {
++        normAddNorm = MLXFast.metalKernel(
++            name: "muse_glimmer_norm_add_norm",
++            inputNames: ["r", "y", "w1", "eps1", "w2", "eps2"],
++            outputNames: ["h_out", "n_out"], source: normAddNormSource, header: rowScaleHeader)
++    }
++}
++
++/// Adds the partial sums of all threads of a row and returns 1 / rms to each of them.
++private let rowScaleHeader = """
++    template <int D, int GROUPS>
++    float row_scale(
++        float total,
++        float eps,
++        uint lane,
++        uint group,
++        threadgroup float* sums,
++        threadgroup float* scale) {
++        total = simd_sum(total);
++        if (lane == 0) sums[group] = total;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        if (group == 0) {
++            total = simd_sum(lane < GROUPS ? sums[lane] : 0.0f);
++            if (lane == 0) scale[0] = metal::precise::rsqrt(total / float(D) + eps);
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        return scale[0];
++    }
++    """
++
++/// One threadgroup per token: normalises y, adds the residual, and normalises the sum.
++private let normAddNormSource = """
++        using V = vec<T, 4>;
++        constexpr int CELLS = D / 4;
++        constexpr int STEPS = (CELLS + THREADS - 1) / THREADS;
++        const long row = long(threadgroup_position_in_grid.x) * CELLS;
++        const int first = int(thread_position_in_threadgroup.x);
++        const uint lane = thread_index_in_simdgroup;
++        const uint group = simdgroup_index_in_threadgroup;
++        threadgroup float sums[32];
++        threadgroup float scale[1];
++        const device V* in = (const device V*)y + row;
++        const device V* residual = (const device V*)r + row;
++        device V* hidden = (device V*)h_out + row;
++        device V* next = (device V*)n_out + row;
++        float4 held[STEPS];
++
++        float total = 0.0f;
++        for (int s = 0; s < STEPS; ++s) {
++            const int cell = s * THREADS + first;
++            held[s] = cell < CELLS ? float4(in[cell]) : float4(0.0f);
++            total += dot(held[s], held[s]);
++        }
++        float by = row_scale<D, THREADS / 32>(total, eps1, lane, group, sums, scale);
++        total = 0.0f;
++        for (int s = 0; s < STEPS; ++s) {
++            const int cell = s * THREADS + first;
++            if (cell >= CELLS) break;
++            const float4 gain = 1.0f + float4(((const device vec<W, 4>*)w1)[cell]);
++            const V value = V(float4(residual[cell]) + float4(V(held[s] * by * gain)));
++            hidden[cell] = value;
++            held[s] = float4(value);
++            total += dot(held[s], held[s]);
++        }
++        by = row_scale<D, THREADS / 32>(total, eps2, lane, group, sums, scale);
++        for (int s = 0; s < STEPS; ++s) {
++            const int cell = s * THREADS + first;
++            if (cell >= CELLS) break;
++            const float4 gain = 1.0f + float4(((const device vec<W, 4>*)w2)[cell]);
++            next[cell] = V(held[s] * by * gain);
++        }
++    """
++
++/// Returns `residual + first(output)` and `second` of that sum, where both norms scale by
++/// `1 + weight`. Returns nil when the kernel cannot run on these arrays.
++func museGlimmerNormAddNorm(
++    residual: MLXArray, output: MLXArray, first: (weight: MLXArray, eps: MLXArray),
++    second: (weight: MLXArray, eps: MLXArray)
++) -> (sum: MLXArray, normalized: MLXArray)? {
++    let dimensions = output.dim(-1)
++    // Inputs of fewer than 8 values arrive in the constant address space.
++    guard output.dtype == .bfloat16 || output.dtype == .float16, residual.dtype == output.dtype,
++        residual.shape == output.shape, first.weight.dtype == second.weight.dtype,
++        dimensions % 8 == 0, Device.defaultDevice().deviceType == .gpu
++    else { return nil }
++    let threads = 1024
++    let results = MuseGlimmerNormKernel.shared.normAddNorm(
++        [residual, output, first.weight, first.eps, second.weight, second.eps],
++        template: [
++            ("T", output.dtype), ("W", first.weight.dtype), ("D", dimensions),
++            ("THREADS", threads),
++        ],
++        grid: (threads * (output.size / dimensions), 1, 1), threadGroup: (threads, 1, 1),
++        outputShapes: [output.shape, output.shape], outputDTypes: [output.dtype, output.dtype])
++    return (results[0], results[1])
++}
+diff --git a/Tests/MLXLMTests/MuseGlimmerNormTests.swift b/Tests/MLXLMTests/MuseGlimmerNormTests.swift
+new file mode 100644
+index 0000000..fd9dd3b
+--- /dev/null
++++ b/Tests/MLXLMTests/MuseGlimmerNormTests.swift
+@@ -0,0 +1,167 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLMCommon
++@testable import MLXVLM
++
++/// The kernel for the norms between two blocks of Muse Glimmer.
++@Suite(.serialized)
++struct MuseGlimmerNormTests {
++    /// `x / rms(x) * (1 + weight)` in float32, rounded to the type of `x`.
++    private func norm(_ x: MLXArray, _ weight: MLXArray, _ eps: Float) -> MLXArray {
++        let wide = x.asType(.float32)
++        let variance = mean(wide * wide, axis: -1, keepDims: true)
++        return (wide * rsqrt(variance + eps) * (1 + weight.asType(.float32))).asType(x.dtype)
++    }
++
++    /// The largest distance between two arrays, relative to the largest value of the reference.
++    private func distance(_ a: MLXArray, _ b: MLXArray) -> Float {
++        let (a, b) = (a.asType(.float32), b.asType(.float32))
++        return (abs(a - b).max() / abs(b).max()).item(Float.self)
++    }
++
++    @Test("matches the separate norms", arguments: [(1, 32), (3, 40), (5, 6_656), (512, 6_656)])
++    func matchesSeparateNorms(rows: Int, dimensions: Int) throws {
++        for dtype in [DType.bfloat16, .float16] {
++            let residual = MLXRandom.normal([1, rows, dimensions], key: MLXRandom.key(1))
++                .asType(dtype)
++            let output = (MLXRandom.normal([1, rows, dimensions], key: MLXRandom.key(2)) * 3)
++                .asType(dtype)
++            let first = (MLXRandom.normal([dimensions], key: MLXRandom.key(3)) * 0.2)
++                .asType(.bfloat16)
++            let second = (MLXRandom.normal([dimensions], key: MLXRandom.key(4)) * 0.2)
++                .asType(.bfloat16)
++            let result = try #require(
++                museGlimmerNormAddNorm(
++                    residual: residual, output: output, first: (first, MLXArray(Float(1e-20))),
++                    second: (second, MLXArray(Float(1e-5)))))
++            let sum = residual + norm(output, first, 1e-20)
++            #expect(result.sum.dtype == dtype)
++            #expect(result.sum.shape == [1, rows, dimensions])
++            // One step of bfloat16 is 2^-7 of a value at most.
++            #expect(distance(result.sum, sum) <= 0.008)
++            #expect(distance(result.normalized, norm(sum, second, 1e-5)) <= 0.008)
++            // Different rounding is rare.
++            let same = mean(result.sum .== sum).item(Float.self)
++            #expect(same > 0.99)
++        }
++    }
++
++    @Test("reads batches and arrays that are not contiguous")
++    func batchesAndViews() throws {
++        let dimensions = 40
++        func values(_ key: UInt64) -> MLXArray {
++            MLXRandom.normal([3, 2, dimensions], key: MLXRandom.key(key)).asType(.bfloat16)
++                .transposed(1, 0, 2)
++        }
++        let (residual, output) = (values(1), values(2))
++        let weight = (MLXRandom.normal([dimensions], key: MLXRandom.key(3)) * 0.2)
++            .asType(.bfloat16)
++        let eps = MLXArray(Float(1e-5))
++        let result = try #require(
++            museGlimmerNormAddNorm(
++                residual: residual, output: output, first: (weight, eps), second: (weight, eps)))
++        let sum = residual + norm(output, weight, 1e-5)
++        #expect(result.normalized.shape == [2, 3, dimensions])
++        #expect(distance(result.sum, sum) <= 0.008)
++        #expect(distance(result.normalized, norm(sum, weight, 1e-5)) <= 0.008)
++    }
++
++    /// The kernel only runs on the GPU, so the same bfloat16 model on the CPU uses the separate
++    /// norms. The kernel may change less than bfloat16 itself does.
++    @Test("a model gives the same logits and layer outputs with the kernel")
++    func model() throws {
++        let model = try withRandomState(MLXRandom.RandomState(seed: 4)) {
++            let model = try MuseGlimmerForwardTests.model()
++            let weights = model.parameters().flattened().map { key, value in
++                (key, key.contains("layernorm") ? MLXRandom.normal(value.shape) * 0.2 : value)
++            }
++            model.update(parameters: ModuleParameters.unflattened(weights))
++            eval(model)
++            return model
++        }
++        let tokens = MLXArray((0 ..< 13).map { Int32(($0 * 7 + 3) % 60) }).reshaped([1, -1])
++        var state = LMOutput.State()
++        state[mtpEmitFlagKey] = true
++        state[mtpTargetLayerIdsKey] = [1, 3]
++        func run() throws -> [MLXArray] {
++            let output = model(
++                LMInput.Text(tokens: tokens), cache: try model.newCache(parameters: nil),
++                state: state)
++            let results = [output.logits, try #require(output.state?[mtpLastHiddenStatesKey])]
++            eval(results)
++            return results
++        }
++        let exact = try run()
++        model.update(parameters: model.parameters().mapValues { $0.asType(.bfloat16) })
++        let fused = try run()
++        let separate = try Device.withDefaultDevice(.cpu) { try run() }
++        #expect(fused[1].dtype == .bfloat16)
++        for index in 0 ..< 2 {
++            let rounding = distance(separate[index], exact[index])
++            #expect(distance(fused[index], separate[index]) < rounding)
++        }
++    }
++
++    @Test("leaves float32 to the separate norms")
++    func declinesFloat32() {
++        let x = MLXArray.ones([1, 2, 32])
++        let weight = MLXArray.zeros([32])
++        let eps = MLXArray(Float(1e-5))
++        #expect(
++            museGlimmerNormAddNorm(
++                residual: x, output: x, first: (weight, eps), second: (weight, eps)) == nil)
++    }
++
++    @Test(
++        "times the kernel",
++        .enabled(if: ProcessInfo.processInfo.environment["MUSE_NORM_BENCHMARK"] != nil))
++    func benchmark() throws {
++        let dimensions = 6_656
++        let weight = (MLXRandom.normal([dimensions]) * 0.2).asType(.bfloat16)
++        let eps = MLXArray(Float(1e-5))
++        let separate = compile(shapeless: true) { (inputs: [MLXArray]) -> [MLXArray] in
++            let wide = inputs[1].asType(.float32)
++            let scale = rsqrt(mean(wide * wide, axis: -1, keepDims: true) + inputs[3])
++            return [
++                inputs[0]
++                    + (wide * scale * (1 + inputs[2].asType(.float32))).asType(inputs[1].dtype)
++            ]
++        }
++        let single = compile(shapeless: true) { (inputs: [MLXArray]) -> [MLXArray] in
++            let wide = inputs[0].asType(.float32)
++            let scale = rsqrt(mean(wide * wide, axis: -1, keepDims: true) + inputs[2])
++            return [
++                (wide * scale * (1 + inputs[1].asType(.float32))).asType(inputs[0].dtype)
++            ]
++        }
++        for rows in [1, 16, 512, 2_048] {
++            let residual = MLXRandom.normal([1, rows, dimensions]).asType(.bfloat16)
++            let output = MLXRandom.normal([1, rows, dimensions]).asType(.bfloat16)
++            eval(residual, output, weight)
++            /// Milliseconds per pair of norms, over a chain of 40, the best of 7.
++            func time(_ step: (MLXArray, MLXArray) -> (MLXArray, MLXArray)) -> Double {
++                (0 ..< 7).map { _ in
++                    let start = Date.timeIntervalSinceReferenceDate
++                    var (h, y) = (residual, output)
++                    for _ in 0 ..< 40 { (h, y) = step(h, y) }
++                    eval(h, y)
++                    return (Date.timeIntervalSinceReferenceDate - start) * 1000 / 40
++                }.min()!
++            }
++            let before = time { h, y in
++                let sum = separate([h, y, weight, eps])[0]
++                return (sum, single([sum, weight, eps])[0])
++            }
++            let after = time { h, y in
++                museGlimmerNormAddNorm(
++                    residual: h, output: y, first: (weight, eps), second: (weight, eps))!
++            }
++            print("MUSENORM rows \(rows): separate \(before) ms, fused \(after) ms")
++        }
++    }
++}

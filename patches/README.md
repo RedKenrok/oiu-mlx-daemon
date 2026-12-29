@@ -91,6 +91,7 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [qwen4/checkpoint-names](mlx-swift-lm/qwen4/checkpoint-names.md) | [MIT](LICENSE-MIT) | Compiles no regular expression for each tensor name when Qwen4 loads, which saves about 0.2 s. |
 | [qwen4/prompt-kernels-after-image](mlx-swift-lm/qwen4/prompt-kernels-after-image.md) | [MIT](LICENSE-MIT) | Lets the prompt kernels read the text after an image, which makes such a prompt of 20,000 tokens about 5% faster. |
 | [common/qwen-vision-attention-inputs](mlx-swift-lm/common/qwen-vision-attention-inputs.md) | [MIT](LICENSE-MIT) | Prepares the attention of the vision encoder of Qwen3.5, Qwen3.8 and Qwen4 in one kernel, which makes the encoder 11 to 19% faster on an M6. |
+| [muse-glimmer/norm-kernel](mlx-swift-lm/muse-glimmer/norm-kernel.md) | [Apache-2.0](LICENSE-APACHE) | Based on oMLX: normalises an output of Muse Glimmer, adds it, and normalises the sum in one kernel. |
 
 ## mlx
 
