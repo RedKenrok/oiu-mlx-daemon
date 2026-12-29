@@ -167,6 +167,8 @@ public struct MemoryFacts: Sendable {
     public var releasableExpertBytes = 0
     /// Whether more experts may come into memory when there is room.
     var expertsCanGrow = false
+    /// Whether experts left memory only for the long steps of the last prompt, so that they can come back at once.
+    var expertsLeftForLongSteps = false
     /// Whether the image encoder may be in memory, which a request without a new image can free.
     var holdsImageEncoder = false
 
@@ -250,6 +252,8 @@ public final class EngineMemoryGovernor {
     private(set) var requestGrowth: (tokens: Int, promptTokens: Int, extraBytes: Int)?
     /// Lengths of the latest answers, oldest first, which tell how much room the next answer probably needs.
     private var recentAnswerTokens: [Int] = []
+    /// Whether experts left memory for the long steps of a prompt, and have not come back since.
+    var expertsLeftForLongSteps = false
 
     /// Creates a memory governor for one loaded model inside `EngineActor`.
     init(
@@ -366,17 +370,36 @@ public final class EngineMemoryGovernor {
         requestGrowth.map { $0.tokens * (combinedBytesPerToken ?? cacheBytesPerToken) + $0.extraBytes }
     }
 
-    /// The bytes that the experts must free for the request that `makeRoomForRequest` made room for, or 0 when it fits.
-    func missingBytesForRequest(cacheBytesPerToken: Int, activeMemory: Int, availableBytes: Int? = nil) -> Int {
+    /// The bytes that the experts must free for the request that `makeRoomForRequest` made room for, or 0 when it fits. `longStep` is the length of the prompt steps that this includes, or nil without longer steps.
+    func missingBytesForRequest(
+        cacheBytesPerToken: Int, activeMemory: Int, availableBytes: Int? = nil
+    ) -> (bytes: Int, longStep: Int?) {
         guard let experts, let requestGrowth, let growth = requestBytes(cacheBytesPerToken: cacheBytesPerToken),
             let free = freeBytes(activeMemory: activeMemory, memoryGuard: memoryGuard, availableBytes: availableBytes)
-        else { return 0 }
-        let missing = growth + max(stepReserveBytes, experts.stepBytes) - free
+        else { return (0, nil) }
+        let reserve = max(stepReserveBytes, experts.stepBytes)
+        let missing = growth + reserve - free
         // With all experts in memory, a longer step gains nothing. So a long prompt gets one only when experts are on the SSD anyway.
-        guard requestGrowth.promptTokens >= ExpertPlan.longPromptTokens, missing > 0 || experts.isStreaming else {
-            return max(0, missing)
+        guard missing > 0 || experts.isStreaming,
+            // `promptStep` counts the free memory of the system also without the memory guard.
+            let freeForSteps = memoryGuard == .off
+                ? freeBytes(activeMemory: activeMemory, memoryGuard: .aggressive, availableBytes: availableBytes) : free
+        else { return (max(0, missing), nil) }
+        var length = experts.longestStepTokens
+        while length > experts.stepTokens {
+            let needed = growth + reserve - experts.stepBytes + length * experts.bytesPerStepToken - freeForSteps
+            if needed <= 0 { break }
+            // Experts that cannot make enough room would leave for nothing.
+            if needed <= experts.releasableBytes,
+                experts.gains(
+                    fromStepsOf: length, promptTokens: requestGrowth.promptTokens,
+                    answerTokens: averageRecentAnswerTokens)
+            {
+                return (max(missing, needed), length)
+            }
+            length /= 2
         }
-        return max(0, missing + experts.longestStepBytes - experts.stepBytes)
+        return (max(0, missing), nil)
     }
 
     /// The experts per layer to grow to, or nil when there is no clear gain. Leaves more room than `missingBytesForRequest` asks for, so the next request does not shrink them again.
@@ -389,7 +412,7 @@ public final class EngineMemoryGovernor {
         let slots = experts.fitting(room: free + experts.currentBytes, cachedBytes: cachedBytes)
         let isWorthIt =
             slots == experts.largest || experts.current < experts.smallest
-            || slots - experts.current >= experts.expertsPerLayer / ExpertPlan.changeShare
+            || slots - experts.current >= experts.expertsPerLayer / ExpertPlan.growthShare
         return slots > experts.current && isWorthIt ? slots : nil
     }
 
@@ -420,6 +443,7 @@ public final class EngineMemoryGovernor {
                 otherModelBytes: max(0, residentModelBytes - experts.currentBytes))
             facts.releasableExpertBytes = experts.releasableBytes
             facts.expertsCanGrow = experts.current < experts.largest
+            facts.expertsLeftForLongSteps = expertsLeftForLongSteps
         }
         return facts
     }
@@ -494,6 +518,11 @@ public final class EngineMemoryGovernor {
     /// Keeps the length of a finished answer for the reservations of later requests.
     func recordAnswer(tokens: Int) {
         recentAnswerTokens = (recentAnswerTokens + [tokens]).suffix(Self.recentAnswerCount)
+    }
+
+    /// The average length of the recent answers, or 0 before the first one.
+    private var averageRecentAnswerTokens: Int {
+        recentAnswerTokens.reduce(0, +) / max(1, recentAnswerTokens.count)
     }
 
     /// The answer tokens to make room for before a request that may write `maxTokens` tokens.
@@ -572,7 +601,7 @@ public final class EngineMemoryGovernor {
 
     /// The prompt tokens per step for the request that `makeRoomForRequest` made room for. A longer step reads the streamed experts fewer times, but needs more memory while it runs.
     ///
-    /// Doubles `base` up to `largest` as long as the step fits next to the model, the cached prompts and the request, in the GPU working set and in the free memory of the system. Nothing leaves memory for a longer step.
+    /// Doubles `base` up to `largest` as long as the step fits next to the model, the cached prompts and the request, in the GPU working set and in the free memory of the system. This function moves nothing out of memory. `missingBytesForRequest` decides before it whether experts leave for longer steps.
     /// - Parameters:
     ///   - memory: What a prompt of this model family needs, per token.
     func promptStep(

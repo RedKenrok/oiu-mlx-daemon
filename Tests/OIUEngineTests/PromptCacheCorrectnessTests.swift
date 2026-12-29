@@ -845,6 +845,29 @@ struct PromptCacheCorrectnessTests {
         await engine.expertGrowthTask.withLockedValue { $0 }?.value
         #expect(await engine.runtime.expertPlan?.current == plan.expertsPerLayer)
         #expect(reported.withLock { $0 } == [plan.expertsPerLayer, shrunk, plan.expertsPerLayer])
+
+        // Experts that left for long prompt steps come back right after the answer, and others wait for the usual pause.
+        for leftForLongSteps in [false, true] {
+            engine.requestRelief()
+            await engine.shrinkExperts()
+            engine.expertGrowthPause.withLockedValue { $0 = nil }
+            engine.memoryFacts.withLockedValue { $0.expertsLeftForLongSteps = leftForLongSteps }
+            engine.scheduleExpertGrowth(hasAnswered: true)
+            if leftForLongSteps {
+                await engine.expertGrowthTask.withLockedValue { $0 }?.value
+            } else {
+                await engine.cancelExpertGrowth()?.value
+            }
+            #expect(await engine.runtime.expertPlan?.current == (leftForLongSteps ? plan.expertsPerLayer : shrunk))
+        }
+
+        // A growth that stops leaves the number of experts as it was, and the next answer brings them back.
+        _ = engine.takeReliefRequest()
+        engine.requestRelief()
+        await engine.shrinkExperts()
+        let facts = try #require(await engine.runtime.growExpertsWhenIdle(isStopped: { true }))
+        #expect(facts.expertMemory?.expertsInMemory == shrunk)
+        #expect(facts.expertsCanGrow)
     }
 
     /// A raw prompt with the text of the chat template gives the same tokens and answer as the chat request, and a changed last line reuses the lines before it.

@@ -226,9 +226,9 @@ extension Engine {
                 bytesPerSlot: experts.bytesPerSlot, isFixed: keepsFewestExperts,
                 promptBytes: min(configuration.contextWindow, ExpertPlan.promptTokens)
                     * (stepMemory?.cacheBytesPerToken ?? 0),
-                stepBytes: configuration.prefillStepSize * (stepMemory?.bytesPerStepToken ?? 0),
-                longestStepBytes: Engine.largestPrefillStepSize(for: configuration)
-                    * (stepMemory?.bytesPerStepToken ?? 0))
+                stepTokens: configuration.prefillStepSize,
+                longestStepTokens: Engine.largestPrefillStepSize(for: configuration),
+                bytesPerStepToken: stepMemory?.bytesPerStepToken ?? 0)
         }
         let runtime = try await EngineActor.build(
             container: container,
