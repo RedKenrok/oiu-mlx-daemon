@@ -151,7 +151,7 @@ Draft tokens with the checkpoint's MTP head when one is present. Default: true.
 Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8\-27B. Default: 1 (the whole block with a DFlash 2 draft model).
 .TP
 .B copy_drafts, \-\-copy\-drafts
-Draft tokens by copying repeated spans of the conversation when MTP is active. Default: true.
+Draft tokens by copying repeated spans of the conversation, with or without MTP. Default: true.
 .TP
 .B kv_bits, \-\-kv\-bits
 Bit width for plain attention KV caches (16 default, or opt\-in 8 for more context with small measured drift). Default: 16.

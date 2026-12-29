@@ -272,12 +272,31 @@ extension EngineActor {
                             vocabularyTable: hasOutputConstraint ? vocabularyTable : nil,
                             handoff: handoff)
                     }
-                #if !OIU_REQUIRED_PATCHES_ONLY
-                    let copies = speculative?.copyProposer
+                #if OIU_REQUIRED_PATCHES_ONLY
+                    let copying: (any TokenIteratorProtocol)? = nil
+                #else
+                    // A model without a head can still copy from the conversation.
+                    let copying =
+                        request.logprobs || !copyDrafts || localDrafter != nil
+                        ? nil
+                        : try Engine.copyIterator(
+                            input: input, entry: localEntry, targetState: targetState,
+                            model: localContext.model, promptTokens: prompt.tokens,
+                            copyContext: prompt.cacheKeys, parameters: parameters,
+                            reasoningConfig: localContext.configuration.reasoningConfig,
+                            tokenizer: localContext.tokenizer,
+                            thinkingBudgetTokens: request.thinkingBudgetTokens,
+                            constraintRequest: hasOutputConstraint ? request : nil,
+                            constraintPrompt: hasOutputConstraint ? prompt : nil,
+                            constraintFamily: hasOutputConstraint ? family : nil,
+                            vocabularyTable: hasOutputConstraint ? vocabularyTable : nil)
+                    let copies = speculative?.copyProposer ?? (copying == nil ? nil : localEntry.copyProposer)
                 #endif
                 let iterator: any TokenIteratorProtocol
                 if let speculative {
                     iterator = speculative
+                } else if let copying {
+                    iterator = copying
                 } else if request.logprobs {
                     let (iteratorParameters, components) = Engine.makeIteratorParametersAndComponents(
                         parameters: parameters,
@@ -975,22 +994,8 @@ extension Engine {
             blockSize: drafts + 1, blockSizing: drafts > 1 ? .adaptive : .fixed, components: components
         ) { handoff.continuation = $0 }
         #if !OIU_REQUIRED_PATCHES_ONLY
-            // Reuse and extend the entry's copy index instead of rebuilding every turn. A match of
-            // 6 tokens is enough because a copy also needs the head's agreement. Using `copyContext`
-            // skips negative image keys.
             if copyDrafts {
-                let proposer: ContextCopyProposer
-                if let existing = entry.copyProposer, existing.count <= copyContext.count {
-                    existing.resetRoundState()
-                    if existing.count < copyContext.count {
-                        existing.extend(copyContext[existing.count...])
-                    }
-                    proposer = existing
-                } else {
-                    proposer = ContextCopyProposer(context: copyContext, minimumMatch: 6)
-                    entry.copyProposer = proposer
-                }
-                iterator.copyProposer = proposer
+                iterator.copyProposer = copyProposer(of: entry, context: copyContext)
             }
             // A copy whose first token the head did not guess is mostly rejected, and a rejected
             // copy costs a wide step for one token.
@@ -998,6 +1003,50 @@ extension Engine {
         #endif
         return iterator
     }
+
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// The copy index of `entry` for a request with the tokens `context`. It extends the index of the last turn instead of building a new one. `context` holds negative keys for images, which the index skips.
+        private static func copyProposer(of entry: PromptCache.Entry, context: [Int]) -> ContextCopyProposer {
+            if let existing = entry.copyProposer, existing.count <= context.count {
+                existing.resetRoundState()
+                if existing.count < context.count { existing.extend(context[existing.count...]) }
+                return existing
+            }
+            // A match of 6 tokens is enough, because the head or the model must also agree with the first token of a copy.
+            let proposer = ContextCopyProposer(context: context, minimumMatch: 6)
+            entry.copyProposer = proposer
+            return proposer
+        }
+
+        /// The iterator for a model without an MTP head or draft model. It writes one token per step, and checks several at once when the answer repeats a part of the conversation.
+        static func copyIterator(
+            input: LMInput, entry: PromptCache.Entry, targetState: LMOutput.State?, model: any LanguageModel,
+            promptTokens: [Int], copyContext: [Int], parameters: GenerateParameters,
+            reasoningConfig: ReasoningConfig?, tokenizer: any Tokenizer, thinkingBudgetTokens: Int?,
+            constraintRequest: ChatRequest?, constraintPrompt: RenderedPrompt?, constraintFamily: (any ModelFamily)?,
+            vocabularyTable: VocabularyTokenTable?
+        ) throws -> PromptLookupTokenIterator {
+            var (iteratorParameters, components) = makeIteratorParametersAndComponents(
+                parameters: parameters,
+                reasoningConfig: reasoningConfig,
+                tokenizer: tokenizer,
+                thinkingBudgetTokens: thinkingBudgetTokens,
+                wholePromptTokens: promptTokens,
+                constraintRequest: constraintRequest,
+                constraintPrompt: constraintPrompt,
+                constraintFamily: constraintFamily,
+                vocabularyTable: vocabularyTable)
+            // The layers of the entry already have their number of bits.
+            iteratorParameters.kvBits = nil
+            // The proposer chooses the length of a copy and pauses by itself.
+            let proposer = copyProposer(of: entry, context: copyContext)
+            return try PromptLookupTokenIterator(
+                input: input, model: model, cache: entry.layers, state: targetState,
+                parameters: iteratorParameters, components: components,
+                configuration: PromptLookupConfiguration(maxDraftTokens: proposer.wideCopy, adaptive: false),
+                copyProposer: proposer)
+        }
+    #endif
 
     /// Keeps the MTP head's state at the end of a generation with the entry, so the next
     /// request of the conversation can draft from its start. Without a state, the head

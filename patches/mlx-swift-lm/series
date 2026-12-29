@@ -21,6 +21,7 @@ speed common/mamba-speculative-checkpoints.patch
 speed qwen35/mtp-wide-verify.patch
 speed qwen4/mtp-wide-verify.patch
 speed common/mtp-context-copy.patch
+speed common/copies-without-a-drafter.patch
 speed common/mtp-round-pipelining.patch
 speed qwen4/decode-kernels-8-bit.patch
 speed qwen4/decode-layer-groups.patch

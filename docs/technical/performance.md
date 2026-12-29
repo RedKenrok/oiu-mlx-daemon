@@ -15,7 +15,7 @@ This page says how fast oiu is, how much memory it takes, and which settings sui
 | Qwen4 with 25% of its experts in memory (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 9.5 instead of 22 GB, 25 to 65 tok/s | [Expert streaming](#expert-streaming-on-qwen4) |
 | Qwen4 resume from the SSD | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1.2 s, against 8.1 s for a fresh read of 7,239 tokens | [SSD cache](#ssd-cache) |
 | Qwen3.8 decode, `mtp_drafts` 3 | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | 14.3 to 27.7 tok/s, about 7.9 without drafts | [Drafts per step](#choosing-the-number-of-drafts-per-step) |
-| Muse Glimmer decode without drafts | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.7 to 9.1 tok/s, level with oMLX. Long prompts take 16 to 24% less time | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
+| Muse Glimmer decode without drafts | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 8.7 to 9.1 tok/s, level with oMLX, and 24 on file edits. Long prompts take 16 to 24% less time | [Muse Glimmer](#muse-glimmer-15-on-the-mac-mini-m6-32-gb) |
 | Muse Glimmer decode with Meta's draft model | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | 13 to 22 tok/s on prose, 54 to 56 on file edits, about 9 without drafts | [Draft model](#muse-glimmer-with-a-draft-model) |
 | Qwen3.5 decode with MTP | 0.8B / 4B, MacBook Air (M1, 8 GB) | 81 / 22 tok/s | [Qwen3.5](#qwen35-on-the-macbook-air-m1-8-gb) |
 | 8-bit KV cache | Qwen3.5-4B, MacBook Air (M1, 8 GB) | 46.9% smaller, context window 76,800 instead of 31,744 tokens | [8-bit caches](#long-contexts-with-16-bit-and-8-bit-caches) |
@@ -338,6 +338,20 @@ Muse-Glimmer-1.5-30B-oQ4e with Meta's draft model `Muse-Glimmer-1.5-30B-assistan
 - **The whole block is the best limit.** Each step chooses how many of the 15 drafts it checks. A lower `mtp_drafts` makes edits and copies slower, and does not make prose clearly faster.
 - **The speed and the text vary between runs,** because the choice follows measured times ([why](#choosing-the-number-of-drafts-per-step)).
 - **Prompts take as long as without drafts,** and the draft model takes about 3 GB.
+
+### Copies without a draft model
+
+oiu also copies from the conversation when a model has no MTP head or draft model, or when `mtp` is off. That costs no memory for a second model. Tokens per second with `copy_drafts` off and on, for complete answers on the Mac mini (M6, 32 GB):
+
+| Model | Story, off | on | Paragraph, off | on | Edit, off | on |
+|---|---|---|---|---|---|---|
+| Muse-Glimmer-1.5-30B-oQ4e | 9.2 | 9.2 | 9.0 | 10.5 | 8.9 | 23.8 |
+| Qwen3.5-9B-OptiQ-4bit | 24.7 | 24.9 | 24.0 | 26.2 | 24.3 | 87.1 |
+| Qwen3.8-27B-OptiQ-4bit | 7.9 | 8.1 | 7.8 | 8.7 | 7.9 | 31.7 |
+| Qwen4-35B-A3B-oQ4e-mtp, `mtp = false` | 43.2 | 43.0 | 42.2 | 44.0 | 43.4 | 90.6 |
+
+- **Only repeated text gains.** New prose keeps its speed.
+- **A head or a draft model is still faster** where one exists, because it also drafts new text.
 
 ### INT8 prefill on Muse Glimmer
 
@@ -736,6 +750,7 @@ Teacher forcing against mlx-lm, with 256 answer tokens and prompt chunks of 512 
 - **The final norms and rotary of the Qwen4 attention pass narrowly.** The largest difference for the fixed answer is 0.622 with prompt chunks of 2,048 tokens. The limit is 1.19 with the noise that [correctness](correctness.md) asks for (chunks of 512 and 4,096 tokens), but 0.575 with the noise between chunks of 512 and 2,048.
 - **Muse Glimmer checks up to 16 tokens in one step** with its [draft model](#muse-glimmer-with-a-draft-model). Steps of 2, 4, 8 and 16 tokens change no top token. With steps of 16, one answer token differs by 1.87, just above its limit of 1.84. All other differences stay within their limits.
 - **A greedy text with MTP can differ from one without it.** Every place where they part is a tie, or a lead of one bfloat16 step.
+- **Copies without a head can change a greedy text too.** A file edit is the same with and without copies on Muse Glimmer and Qwen3.8. On Qwen3.5-9B, the texts part at a tie. On Qwen4, they part where the first token leads by 0.375, which is below the noise in the first table.
 
 ### Chat templates
 

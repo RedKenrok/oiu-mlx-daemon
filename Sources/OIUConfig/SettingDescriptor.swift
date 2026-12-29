@@ -343,7 +343,7 @@ public struct SettingDescriptor: Sendable {
             key: "copy_drafts", flag: "copy-drafts", valueType: .bool, defaultDisplay: "true",
             defaultValue: { Configuration().copyDrafts }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .immediate,
-            purpose: "Draft tokens by copying repeated spans of the conversation when MTP is active."),
+            purpose: "Draft tokens by copying repeated spans of the conversation, with or without MTP."),
         SettingDescriptor(
             key: "kv_bits", flag: "kv-bits", valueType: .intSet([8, 16]), defaultDisplay: "16",
             defaultValue: { 16 }, scopes: [.global, .profile], group: .tuning,

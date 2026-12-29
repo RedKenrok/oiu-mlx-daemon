@@ -370,6 +370,96 @@ struct PromptCacheCorrectnessTests {
         print("prompt cache correctness: " + (results + diskResults).joined(separator: "; "))
     }
 
+    /// Reads `prompt` through the cache that the engine holds and from scratch, and returns the largest difference with the rounding noise of reads with other chunk sizes.
+    static func followUpDifference(of prompt: RenderedPrompt, on engine: Engine) async throws -> (Float, Float) {
+        try await engine.performForTesting { context, cache, _ -> (Float, Float) in
+            let answer = context.tokenizer.encode(text: "README.md main.go", addSpecialTokens: false)
+            let reference = try Self.answerLogProbabilities(
+                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                prompt: prompt, answer: answer, stepSize: 512)
+            let alt64 = try Self.answerLogProbabilities(
+                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                prompt: prompt, answer: answer, stepSize: 64)
+            // Also measure with a prime chunk size so non-tile-aligned bfloat16 chunking noise is captured.
+            let alt7 = try Self.answerLogProbabilities(
+                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                prompt: prompt, answer: answer, stepSize: 7)
+            let noise = max(Self.difference(reference, alt64), Self.difference(reference, alt7))
+            let lease = try cache.lease(tokens: prompt.cacheKeys, key: nil) {
+                try context.model.newCache(parameters: nil)
+            }
+            let pos = try Engine.readToSnapshots(
+                prompt, from: lease, model: context.model, stepSize: 512, snapshotInterval: 0)
+            let state = pos > 0 ? lease.entry.states[pos] : nil
+            let cached = try Self.answerLogProbabilities(
+                model: context.model, cache: lease.entry.layers, state: state, from: pos,
+                prompt: prompt, answer: answer, stepSize: 512)
+            cache.discard(lease)
+            return (Self.difference(reference, cached), noise)
+        }
+    }
+
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// Without a head, copies from the conversation keep the answer, and the cache still matches a fresh read afterwards.
+        @Test func copiesWithoutAHeadKeepTheAnswerAndTheCache() async throws {
+            let directory = try #require(TestCheckpoint.directory)
+            let (container, renderer) = try await Self.load()
+            let engine = Engine(
+                container: container, renderer: renderer, sampling: SamplingDefaults(modelDirectory: directory),
+                prefillStepSize: 512, cacheBudget: 1 << 28, snapshotInterval: 0)
+            let prompt = try renderer.render(try Self.request(Self.question))
+            let (expected, copied, accepted) = try await engine.performForTesting {
+                context, cache, _ -> ([Int], [Int], Int) in
+                let parameters = GenerateParameters(maxTokens: 40, temperature: 0)
+                /// Answers the prompt with copies from `copyContext`, or without copies when it is nil.
+                func answer(copyContext: [Int]?) throws -> (tokens: [Int], lease: PromptCache.Lease) {
+                    let lease = try cache.lease(tokens: prompt.cacheKeys, key: nil) {
+                        try context.model.newCache(parameters: nil)
+                    }
+                    let position = try Engine.readToSnapshots(
+                        prompt, from: lease, model: context.model, stepSize: 512, snapshotInterval: 0)
+                    let state = position > 0 ? lease.entry.states[position] : nil
+                    let input = LMInput(tokens: MLXArray(Array(prompt.tokens[position...])))
+                    var tokens: [Int] = []
+                    if let copyContext {
+                        var iterator = try Engine.copyIterator(
+                            input: input, entry: lease.entry, targetState: state, model: context.model,
+                            promptTokens: prompt.tokens, copyContext: copyContext, parameters: parameters,
+                            reasoningConfig: nil, tokenizer: context.tokenizer, thinkingBudgetTokens: nil,
+                            constraintRequest: nil, constraintPrompt: nil, constraintFamily: nil, vocabularyTable: nil)
+                        while let token = iterator.next() { tokens.append(token) }
+                        iterator.finish()
+                    } else {
+                        var iterator = try TokenIterator(
+                            input: input, model: context.model, cache: lease.entry.layers, state: state,
+                            parameters: parameters)
+                        while let token = iterator.next() { tokens.append(token) }
+                    }
+                    return (tokens, lease)
+                }
+                let plain = try answer(copyContext: nil)
+                cache.discard(plain.lease)
+                // The conversation holds the answer already, with one token changed, so the model accepts whole copies and a part of one.
+                var earlier = plain.tokens
+                earlier[20] = earlier[20] == 5 ? 6 : 5
+                let copies = try answer(copyContext: prompt.tokens.suffix(8) + earlier + prompt.tokens)
+                copies.lease.entry.tokens = prompt.cacheKeys
+                let accepted = copies.lease.entry.copyProposer?.acceptedCount ?? 0
+                copies.lease.entry.copyProposer = nil
+                cache.store(copies.lease.entry)
+                return (plain.tokens, copies.tokens, accepted)
+            }
+            #expect(accepted > 0)
+            // On a real model, the rounding of a wider step can change a token.
+            if TestCheckpoint.isTiny { #expect(copied == expected) }
+
+            let next = try renderer.render(try Self.request(Self.toolStep))
+            let (difference, noise) = try await Self.followUpDifference(of: next, on: engine)
+            #expect(difference <= 2 * max(noise, 1e-3), "difference \(difference), noise \(noise)")
+            print("copies without a head: accepted=\(accepted) difference=\(difference) noise=\(noise)")
+        }
+    #endif
+
     /// Exercises MTP drafting (zero, partial, and full acceptance across rewind steps) and checks
     /// that the next cached turn still matches a fresh read, plus checks that 10 MTP-rewind turns
     /// do not leak GPU active memory after the second turn.
@@ -404,31 +494,7 @@ struct PromptCacheCorrectnessTests {
         let summary1 = try await engine.generate(prompt: prompt1, request: req1, maxTokens: 8) { _ in }
         #expect(summary1.generatedTokens > 0)
 
-        let (diff, noise) = try await engine.performForTesting { context, cache, _ -> (Float, Float) in
-            let answer = context.tokenizer.encode(text: "README.md main.go", addSpecialTokens: false)
-            let reference = try Self.answerLogProbabilities(
-                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
-                prompt: prompt2, answer: answer, stepSize: 512)
-            let alt64 = try Self.answerLogProbabilities(
-                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
-                prompt: prompt2, answer: answer, stepSize: 64)
-            // Also measure with a prime chunk size so non-tile-aligned bfloat16 chunking noise is captured.
-            let alt7 = try Self.answerLogProbabilities(
-                model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
-                prompt: prompt2, answer: answer, stepSize: 7)
-            let noise = max(Self.difference(reference, alt64), Self.difference(reference, alt7))
-            let lease = try cache.lease(tokens: prompt2.cacheKeys, key: nil) {
-                try context.model.newCache(parameters: nil)
-            }
-            let pos = try Engine.readToSnapshots(
-                prompt2, from: lease, model: context.model, stepSize: 512, snapshotInterval: 0)
-            let state = pos > 0 ? lease.entry.states[pos] : nil
-            let cachedAfterMTP = try Self.answerLogProbabilities(
-                model: context.model, cache: lease.entry.layers, state: state, from: pos,
-                prompt: prompt2, answer: answer, stepSize: 512)
-            cache.discard(lease)
-            return (Self.difference(reference, cachedAfterMTP), noise)
-        }
+        let (diff, noise) = try await Self.followUpDifference(of: prompt2, on: engine)
         #expect(diff <= 2 * max(noise, 1e-3), "post-MTP cached diff \(diff) exceeded noise \(noise)")
 
         // Retained memory: 10 short turns ending after MTP verification/rewind; active memory must not grow after turn 2.
