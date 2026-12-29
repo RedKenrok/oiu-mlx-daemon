@@ -1,0 +1,79 @@
+diff --git a/mlx/backend/metal/quantized.cpp b/mlx/backend/metal/quantized.cpp
+index e17c9bbca..56a45f82e 100644
+--- a/mlx/backend/metal/quantized.cpp
++++ b/mlx/backend/metal/quantized.cpp
+@@ -987,6 +987,30 @@ bool use_qmm_t_nax_staged(
+       (x.dtype() == float16 || x.dtype() == bfloat16) && (x.offset() % 8 == 0);
+ }
+ 
++// The rows of x that one pass of a product reads. Every tile of 64 output
++// columns reads its rows of x again, and the GPU does not run the tiles row by
++// row. When x is larger than the last cache of the GPU, those reads come from
++// memory. Passes over fewer rows keep them in the cache. The tiles stay the
++// same, so the result does too.
++int qmm_rows_per_pass(const array& x, int M, int K, int bm) {
++  constexpr int64_t pass_bytes = 6 << 20;
++  int64_t rows = pass_bytes / (K * static_cast<int64_t>(x.itemsize()));
++  return std::min<int64_t>(M, std::max<int64_t>(rows / bm, 1) * bm);
++}
++
++// Binds a matrix from one of its rows on, without the bookkeeping for barriers.
++void set_row(
++    metal::CommandEncoder& compute_encoder,
++    const array& a,
++    int row,
++    int columns,
++    int index) {
++  compute_encoder.set_buffer(
++      static_cast<const MTL::Buffer*>(a.buffer().ptr()),
++      index,
++      a.offset() + static_cast<int64_t>(row) * columns * a.itemsize());
++}
++
+ void qmm_nax(
+     const array& x,
+     const array& w,
+@@ -1084,8 +1108,20 @@ void qmm_nax(
+   compute_encoder.set_bytes(M, c++);
+   add_strides_and_shapes(compute_encoder, B <= 1, x, w, scales, biases, c);
+ 
++  int pass = B > 1 ? M : qmm_rows_per_pass(x, M, K, bm);
++  compute_encoder.set_bytes(pass, 7);
+   compute_encoder.dispatch_threadgroups(
+-      MTL::Size(ceildiv(N, bn), ceildiv(M, bm), B), group_dims);
++      MTL::Size(ceildiv(N, bn), ceildiv(pass, bm), B), group_dims);
++  for (int row = pass; row < M; row += pass) {
++    int rows = std::min(pass, M - row);
++    // The first pass registered both arrays. The passes write different rows,
++    // so set_buffer leaves out the barrier that set_output_array would add.
++    set_row(compute_encoder, x, row, K, 3);
++    set_row(compute_encoder, out, row, N, 4);
++    compute_encoder.set_bytes(rows, 7);
++    compute_encoder.dispatch_threadgroups(
++        MTL::Size(ceildiv(N, bn), ceildiv(rows, bm), 1), group_dims);
++  }
+ }
+ 
+ // qmm_int_nax needs about 1.5 output tiles per GPU core (the K split fills the
+@@ -1224,9 +1260,20 @@ void qmm_int_nax(
+   compute_encoder.set_bytes(M, 8);
+   MTL::Size group_dims(128, 1, 1);
+   if (split_k == 1) {
++    int pass = qmm_rows_per_pass(x_q, M, K, bm);
+     compute_encoder.set_output_array(out, 5);
++    compute_encoder.set_bytes(pass, 8);
+     compute_encoder.dispatch_threadgroups(
+-        MTL::Size(N / 64, ceildiv(M, bm), 1), group_dims);
++        MTL::Size(N / 64, ceildiv(pass, bm), 1), group_dims);
++    for (int row = pass; row < M; row += pass) {
++      int rows = std::min(pass, M - row);
++      set_row(compute_encoder, x_q, row, K, 3);
++      set_row(compute_encoder, x_s, row, 2 * (K / group_size), 4);
++      set_row(compute_encoder, out, row, N, 5);
++      compute_encoder.set_bytes(rows, 8);
++      compute_encoder.dispatch_threadgroups(
++          MTL::Size(N / 64, ceildiv(rows, bm), 1), group_dims);
++    }
+     return;
+   }
+ 

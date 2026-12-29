@@ -17,7 +17,7 @@ There is one folder per patched source tree:
 |---|---|---|
 | `mlx-swift-lm/` | `vendor/mlx-swift-lm` (`ml-explore/mlx-swift-lm` `main` `0566fdf`) | Features, fixes and speed for the models that oiu serves. |
 | `mlx-swift/` | `vendor/mlx-swift` (0.33.1) | The generated kernel text that belongs to a kernel change in `mlx/`. |
-| `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety, and upstream's INT8 products. |
+| `mlx/` | `vendor/mlx-swift/Source/Cmlx/mlx` (`cfc675e9`) | MLX C++ fixes for file-backed tables and out-of-memory safety, upstream's INT8 products, and faster large products. |
 
 `mlx-swift-lm/` has one folder per model family (`qwen4/`, `qwen35/` for Qwen3.5 and Qwen3.8, `muse-glimmer/`), and `common/` for code that is not tied to one family. A patch has a name and no number, so two branches can each add a patch without a rename.
 
@@ -100,6 +100,7 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [zeros-for-arrays-without-a-buffer](mlx/zeros-for-arrays-without-a-buffer.md) | [MIT](LICENSE-MIT) | Returns read-only zeros from one shared mapping instead of a null pointer when a caller reads an array left without a buffer after an error. |
 | [int8-dense-products](mlx/int8-dense-products.md) | [MIT](LICENSE-MIT) | Adds upstream MLX's INT8 path for dense quantized products on M5 and newer GPUs, off by default (`int8_prefill`). |
 | [int8-large-products-only](mlx/int8-large-products-only.md) | [MIT](LICENSE-MIT) | Keeps small products out of that path, because rounding their input costs more than they gain. |
+| [large-products-in-row-passes](mlx/large-products-in-row-passes.md) | [MIT](LICENSE-MIT) | Runs large quantised products in passes of rows whose input fits in the cache of the GPU, with the same result. |
 
 
 ## mlx-swift

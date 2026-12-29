@@ -16,7 +16,7 @@ This is upstream MLX's own code, taken from [#4802](https://github.com/ml-explor
 
 ## How it was checked
 
-`FeatureSettingsTests.denseInt8ProductsFollowTheSwitch` checks that the switch works, that a product of 512 rows stays within 2% of the 16-bit product, and that a product of 16 rows does not change. [Performance](../../docs/technical/performance.md#int8-prefill-with-mlxs-dense-products) has the speed and the drift of real checkpoints.
+`Int8ProductTests.denseInt8ProductsFollowTheSwitch` checks that the switch works, that a product of 512 rows stays within 2% of the 16-bit product, and that a product of 16 rows does not change. [Performance](../../docs/technical/performance.md#int8-prefill-with-mlxs-dense-products) has the speed and the drift of real checkpoints.
 
 ## Upstream note
 

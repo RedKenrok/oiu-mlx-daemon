@@ -468,37 +468,6 @@ struct FeatureSettingsTests {
         #endif
     }
 
-    /// MLX's INT8 path follows the switch, stays close to the 16-bit product, and leaves steps of a few
-    /// tokens and small weights alone.
-    @Test func denseInt8ProductsFollowTheSwitch() {
-        defer { oiu_set_mlx_int8_products(false) }
-        /// Multiplies `rows` rows of fixed input by a fixed weight, with the INT8 path on or off.
-        func product(rows: Int, outputs: Int = 4_096, int8: Bool) -> MLXArray {
-            oiu_set_mlx_int8_products(int8)
-            let weight = MLXRandom.normal([outputs, 1_024], key: MLXRandom.key(1)).asType(.bfloat16)
-            let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)
-            let input = MLXRandom.normal([rows, 1_024], key: MLXRandom.key(2)).asType(.bfloat16)
-            let result = quantizedMM(
-                input, quantizedWeight, scales: scales, biases: biases, transpose: true, groupSize: 64, bits: 4
-            ).asType(.float32)
-            eval(result)
-            return result
-        }
-        let reference = product(rows: 512, int8: false)
-        let rounded = product(rows: 512, int8: true)
-        let error = (sqrt(square(rounded - reference).mean()) / sqrt(square(reference).mean())).item(Float.self)
-        #expect(error < 0.02)
-        #if !OIU_REQUIRED_PATCHES_ONLY
-            #expect((error > 0) == TensorUnits.isAvailable)
-        #endif
-        #expect(arrayEqual(product(rows: 16, int8: true), product(rows: 16, int8: false)).item(Bool.self))
-        // Just below the size that gains, and far above the number of rows that the path needs.
-        #expect(
-            arrayEqual(
-                product(rows: 2_048, outputs: 4_032, int8: true), product(rows: 2_048, outputs: 4_032, int8: false)
-            ).item(Bool.self))
-    }
-
     /// Verifies `PromptCache.Entry.bytes` deduplicates shared snapshot arrays and counts backing
     /// buffers, while `targetBytesPerToken` measures logical token growth without step-padding bias.
     @Test func promptCacheCountsUniqueBackingBuffersAndLogicalBytesPerToken() throws {
@@ -550,5 +519,66 @@ struct FeatureSettingsTests {
         let wideFour = EngineActor.wideVerifyWidths(widest: 16, mtpDrafts: 3)
         #expect(narrowFour == [2, 3, 4])
         #expect(wideFour == [5, 6, 7, 8, 16])
+    }
+}
+
+/// Tests of the INT8 switch of MLX. They run one after the other, because the switch holds for the whole process. They do not run beside the tests on a real model, because loading a model sets the switch too.
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] == nil))
+struct Int8ProductTests {
+    /// A product that runs in several passes of rows holds the same bits as its blocks of rows on their own.
+    @Test(arguments: [false, true]) func largeProductsInPassesEqualTheirRows(int8: Bool) {
+        defer { oiu_set_mlx_int8_products(false) }
+        // Input of 6,656 values per row fills a pass after 448 rows in 16-bit and after 896 rows with INT8, so 1,000 rows need three passes or two.
+        // MLX splits products with fewer outputs along their input, which rounds differently.
+        let weight = MLXRandom.normal([4_096, 6_656], key: MLXRandom.key(1)).asType(.bfloat16)
+        let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)
+        let input = MLXRandom.normal([1_000, 6_656], key: MLXRandom.key(2)).asType(.bfloat16)
+        /// Multiplies some rows of the input by the weight.
+        func product(_ rows: Range<Int>) -> MLXArray {
+            let result = quantizedMM(
+                input[rows], quantizedWeight, scales: scales, biases: biases, transpose: true, groupSize: 64, bits: 4)
+            eval(result)
+            return result
+        }
+        oiu_set_mlx_int8_products(false)
+        let sixteenBit = product(0..<1_000)
+        oiu_set_mlx_int8_products(int8)
+        let whole = product(0..<1_000)
+        let blocks = concatenated([product(0..<320), product(320..<640), product(640..<1_000)])
+        #expect(arrayEqual(whole, blocks).item(Bool.self))
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            #expect(arrayEqual(whole, sixteenBit).item(Bool.self) != (int8 && TensorUnits.isAvailable))
+        #endif
+    }
+
+    /// MLX's INT8 path follows the switch, stays close to the 16-bit product, and leaves steps of a few
+    /// tokens and small weights alone.
+    @Test func denseInt8ProductsFollowTheSwitch() {
+        defer { oiu_set_mlx_int8_products(false) }
+        /// Multiplies `rows` rows of fixed input by a fixed weight, with the INT8 path on or off.
+        func product(rows: Int, outputs: Int = 4_096, int8: Bool) -> MLXArray {
+            oiu_set_mlx_int8_products(int8)
+            let weight = MLXRandom.normal([outputs, 1_024], key: MLXRandom.key(1)).asType(.bfloat16)
+            let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)
+            let input = MLXRandom.normal([rows, 1_024], key: MLXRandom.key(2)).asType(.bfloat16)
+            let result = quantizedMM(
+                input, quantizedWeight, scales: scales, biases: biases, transpose: true, groupSize: 64, bits: 4
+            ).asType(.float32)
+            eval(result)
+            return result
+        }
+        let reference = product(rows: 512, int8: false)
+        let rounded = product(rows: 512, int8: true)
+        let error = (sqrt(square(rounded - reference).mean()) / sqrt(square(reference).mean())).item(Float.self)
+        #expect(error < 0.02)
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            #expect((error > 0) == TensorUnits.isAvailable)
+        #endif
+        #expect(arrayEqual(product(rows: 16, int8: true), product(rows: 16, int8: false)).item(Bool.self))
+        // Just below the size that gains, and far above the number of rows that the path needs.
+        #expect(
+            arrayEqual(
+                product(rows: 2_048, outputs: 4_032, int8: true), product(rows: 2_048, outputs: 4_032, int8: false)
+            ).item(Bool.self))
     }
 }

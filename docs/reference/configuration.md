@@ -129,7 +129,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
 
-A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts faster in steps of 512 tokens ([performance](../technical/performance.md#prompt-steps-of-large-dense-models)). `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
+A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `int8_prefill` are slower in longer steps ([performance](../technical/performance.md#prompt-steps-of-large-dense-models)). `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
 ## 8-bit KV cache (`kv_bits = 8`)
 
@@ -165,7 +165,7 @@ Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int
 - **Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and 4-bit, 6-bit or 8-bit weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
 - **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
 
-Prompts are read 25 to 29% faster on Qwen3.5, 20 to 25% faster on Qwen3.8 and 17 to 24% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
+Prompts are read 19 to 22% faster on Qwen3.5, 19 to 21% faster on Qwen3.8 and 18 to 23% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
 
 Decoding and MTP verify steps stay 16-bit.
 
@@ -177,7 +177,7 @@ It works only where all of these hold, and the daemon log says why when it does 
 
 A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
 
-On Qwen3.8-27B-OptiQ-4bit, a prompt of 20,208 tokens takes 56.5 s instead of 71.9 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
+On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,133 tokens takes 58.4 s instead of 72.0 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
 
 Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-on-qwen4)):
 
