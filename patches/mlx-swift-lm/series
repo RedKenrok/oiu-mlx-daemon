@@ -49,6 +49,7 @@ speed common/expert-streaming.patch
 speed qwen4/expert-streaming.patch
 speed common/tensor-unit-attention-over-quantized-cache.patch
 speed common/decode-attention-over-quantized-cache.patch
+speed common/fused-attention-for-short-prompt-steps.patch
 speed common/dflash2-drafts.patch
 speed muse-glimmer/dflash2-target.patch
 speed qwen4/checkpoint-names.patch
