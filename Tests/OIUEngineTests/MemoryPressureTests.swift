@@ -88,20 +88,47 @@ struct MemoryPressureTests {
         #expect(Self.expertPlan(current: 32).releasableBytes == 0)
     }
 
-    /// Long steps are worth fewer experts when they save at least two steps, and enough of them for the answers that follow.
+    /// Long steps are worth fewer experts when they save at least three steps, and enough of them for the answers that follow.
     @Test func longStepsMustGainMoreThanAnswersLose() {
         let plan = Self.expertPlan(current: 96)
-        // One step instead of two, and then one instead of three.
-        #expect(!plan.gainsFromLongSteps(promptTokens: 4096, answerTokens: 0))
-        #expect(plan.gainsFromLongSteps(promptTokens: 4097, answerTokens: 0))
-        // One step instead of four saves three.
-        #expect(plan.gainsFromLongSteps(promptTokens: 8192, answerTokens: 3 * ExpertPlan.answerTokensPerStep))
-        #expect(!plan.gainsFromLongSteps(promptTokens: 8192, answerTokens: 3 * ExpertPlan.answerTokensPerStep + 1))
-        // A step that the user chose is also the longest.
-        let fixedStep = ExpertPlan(
+        let threeSteps = 3 * ExpertPlan.answerTokensPerStep
+        // One step instead of three, and then one instead of four.
+        #expect(!plan.gains(fromStepsOf: 8192, promptTokens: 6144, answerTokens: 0))
+        #expect(plan.gains(fromStepsOf: 8192, promptTokens: 6145, answerTokens: 0))
+        #expect(plan.gains(fromStepsOf: 8192, promptTokens: 8192, answerTokens: threeSteps))
+        #expect(!plan.gains(fromStepsOf: 8192, promptTokens: 8192, answerTokens: threeSteps + 1))
+        // Two steps instead of four.
+        #expect(!plan.gains(fromStepsOf: 4096, promptTokens: 8192, answerTokens: 0))
+        // A small Mac reads in short steps, which use fewer experts each.
+        let shortSteps = ExpertPlan(
             memory: .automatic, expertsPerLayer: 128, fewest: 8, bytesPerSlot: 1 << 27, promptBytes: 1 << 30,
-            stepTokens: 2048, longestStepTokens: 2048, bytesPerStepToken: 1 << 19)
-        #expect(!fixedStep.gainsFromLongSteps(promptTokens: 1 << 20, answerTokens: 0))
+            stepTokens: 512, longestStepTokens: 8192, bytesPerStepToken: 1 << 19)
+        #expect(!shortSteps.gains(fromStepsOf: 8192, promptTokens: 6144, answerTokens: 0))
+        #expect(shortSteps.gains(fromStepsOf: 8192, promptTokens: 6145, answerTokens: 0))
+    }
+
+    /// Experts leave for the longest steps that they can make room for, and stay when that gains nothing.
+    @Test func expertsLeaveOnlyForStepsThatFit() {
+        /// What a prompt of 32,768 tokens misses, with 4 GiB of cache and a step of 512 KiB per token, when `free` GiB of the working set are free.
+        func missing(current: Int, free: Int, memoryGuard: MemoryGuard = .balanced, available: Int = 20) -> (Int, Int?)
+        {
+            let governor = EngineMemoryGovernor(
+                backedTableBytes: 0, cacheBudgetBytes: 1 << 30, residentTokenLimit: nil, memoryGuard: memoryGuard,
+                experts: Self.expertPlan(current: current), workingSetBytes: 20 << 30)
+            governor.makeRoomForRequest(
+                prompt: RenderedPrompt(tokens: Array(0..<32_768), primedReasoning: false), key: nil, answerTokens: 0,
+                cache: PromptCache(budget: 1 << 30), hasDrafter: false, snapshotInterval: 0, activeMemory: 0)
+            let missing = governor.missingBytesForRequest(
+                cacheBytesPerToken: 1 << 17, activeMemory: (19 - free) << 30, availableBytes: available << 30)
+            return (missing.bytes, missing.longStep)
+        }
+        #expect(missing(current: 96, free: 5) == (3 << 30, 8192))
+        // The experts can free 1 GiB, which is enough for steps of 4,096 tokens, and then only for the request.
+        #expect(missing(current: 40, free: 5) == (1 << 30, 4096))
+        #expect(missing(current: 40, free: 4) == (1 << 30, nil))
+        #expect(missing(current: 96, free: 8) == (0, nil))
+        // Without the memory guard, the system still decides about longer steps, because `promptStep` counts it too.
+        #expect(missing(current: 96, free: 8, memoryGuard: .off, available: 6) == (5 << 29, 8192))
     }
 
     /// After experts left memory, the step waits for the counters of macOS, but not for ever.
@@ -135,7 +162,8 @@ struct MemoryPressureTests {
             let governor = governor(current: current, prompt: prompt)
             governor.recordAnswer(tokens: answer)
             return governor.missingBytesForRequest(
-                cacheBytesPerToken: 1 << 17, activeMemory: (4 + model) << 30, availableBytes: available << 30)
+                cacheBytesPerToken: 1 << 17, activeMemory: (4 + model) << 30, availableBytes: available << 30
+            ).bytes
         }
         #expect(missing(model: 17, available: 10) == 0)
         #expect(missing(model: 18, available: 10) == 1 << 30)

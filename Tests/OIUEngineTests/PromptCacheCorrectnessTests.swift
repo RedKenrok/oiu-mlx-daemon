@@ -860,6 +860,14 @@ struct PromptCacheCorrectnessTests {
             }
             #expect(await engine.runtime.expertPlan?.current == (leftForLongSteps ? plan.expertsPerLayer : shrunk))
         }
+
+        // A growth that stops leaves the number of experts as it was, and the next answer brings them back.
+        _ = engine.takeReliefRequest()
+        engine.requestRelief()
+        await engine.shrinkExperts()
+        let facts = try #require(await engine.runtime.growExpertsWhenIdle(isStopped: { true }))
+        #expect(facts.expertMemory?.expertsInMemory == shrunk)
+        #expect(facts.expertsCanGrow)
     }
 
     /// A raw prompt with the text of the chat template gives the same tokens and answer as the chat request, and a changed last line reuses the lines before it.

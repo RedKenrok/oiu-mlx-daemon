@@ -17,8 +17,10 @@ struct ExpertPlan: Equatable, Sendable {
     ///
     /// Experts left memory for steps of 8,192 instead of 2,048 tokens on a Mac mini (M6, 32 GB). That was worth about 380 tokens per step on Mistral 5 Nano and 590 on Qwen4. The lower number here pays for the change itself.
     static let answerTokensPerStep = 256
-    /// The fewest steps that must be saved. The change itself takes about a second, which one step hardly gains.
-    static let fewestSavedSteps = 2
+    /// The fewest steps that must be saved. Experts that leave and come back take up to four seconds, and one or two steps hardly gain that.
+    static let fewestSavedSteps = 3
+    /// The step length of that measurement. Shorter steps use fewer experts each, so they count as steps of this length.
+    static let measuredStepTokens = 2_048
 
     let expertsPerLayer: Int
     /// The fewest and the most experts per layer that may be in memory.
@@ -72,10 +74,10 @@ struct ExpertPlan: Equatable, Sendable {
         return min(largest, max(smallest, forExperts / bytesPerSlot))
     }
 
-    /// Whether a prompt gains more time from the longest steps than an answer loses with fewer experts.
-    func gainsFromLongSteps(promptTokens: Int, answerTokens: Int) -> Bool {
+    /// Whether a prompt gains more time from steps of `length` tokens than an answer loses with fewer experts.
+    func gains(fromStepsOf length: Int, promptTokens: Int, answerTokens: Int) -> Bool {
         let steps = { (length: Int) in (promptTokens + length - 1) / length }
-        let savedSteps = steps(stepTokens) - steps(longestStepTokens)
+        let savedSteps = steps(max(stepTokens, Self.measuredStepTokens)) - steps(length)
         return savedSteps >= Self.fewestSavedSteps && savedSteps * Self.answerTokensPerStep >= answerTokens
     }
 
@@ -98,14 +100,13 @@ struct ExpertPlan: Equatable, Sendable {
 
 /// Changing the experts in memory between requests. `RunningRequestMemory` does it during a request.
 extension EngineActor {
-    /// Takes as many experts into memory as fit, after the load or after a pause without requests. Returns whether the number changed.
+    /// Takes as many experts into memory as fit, after the load, after a long prompt, or after a pause without requests. Returns whether the number changed. It ends early when `isStopped` turns true.
     @discardableResult
-    func growExperts(isLoading: Bool = false) async -> Bool {
+    func growExperts(isLoading: Bool = false, isStopped: @escaping @Sendable () -> Bool = { false }) async -> Bool {
         guard let plan = memoryGovernor.experts else { return false }
         let reason =
             isLoading
             ? "after the load" : memoryGovernor.expertsLeftForLongSteps ? "after a long prompt" : "after a pause"
-        memoryGovernor.expertsLeftForLongSteps = false
         // The model loads with the fewest experts that a token can use, which is too few to keep.
         guard
             let slots = memoryGovernor.expertsToGrowTo(
@@ -114,9 +115,12 @@ extension EngineActor {
         else { return false }
         // Only with a place for every expert are the missing ones read now, which can take several seconds. Otherwise a request waits for a second or two, and the turns after it gain more from the experts.
         let readsExperts = slots == plan.expertsPerLayer
-        return await resizeExperts(
+        let hasGrown = await resizeExperts(
             to: slots, because: reason,
-            isCancelled: { !isLoading && readsExperts && Task.isCancelled })
+            isCancelled: { isStopped() || (!isLoading && readsExperts && Task.isCancelled) })
+        // After a growth that was cancelled, the experts still come back right after the next answer.
+        if hasGrown { memoryGovernor.expertsLeftForLongSteps = false }
+        return hasGrown
     }
 
     /// The current plan, or nil when experts never leave memory.
@@ -125,23 +129,23 @@ extension EngineActor {
     /// The facts before the first request.
     func initialFacts() -> MemoryFacts { memoryGovernor.facts(from: cache) }
 
-    /// Frees memory of the experts for the request that `makeRoomForRequest` made room for, when moving other conversations out was not enough. Returns whether the number of experts changed.
-    @discardableResult
-    func shrinkExpertsForRequest() async -> Bool {
-        guard let plan = memoryGovernor.experts else { return false }
+    /// Frees memory of the experts for the request that `makeRoomForRequest` made room for, when moving other conversations out was not enough. Returns the length of the prompt steps that experts left for, or nil when none did.
+    func shrinkExpertsForRequest() async -> Int? {
+        guard let plan = memoryGovernor.experts else { return nil }
         let missing = memoryGovernor.missingBytesForRequest(
             cacheBytesPerToken: family.promptStepMemory?.cacheBytesPerToken ?? 0, activeMemory: Memory.activeMemory)
-        let hasShrunk = await resizeExperts(to: plan.shrunk(by: missing), because: "to fit a request")
-        if hasShrunk, memoryGovernor.gainsFromLongSteps { memoryGovernor.expertsLeftForLongSteps = true }
-        return hasShrunk
+        guard await resizeExperts(to: plan.shrunk(by: missing.bytes), because: "to fit a request"),
+            let step = missing.longStep
+        else { return nil }
+        memoryGovernor.expertsLeftForLongSteps = true
+        return step
     }
 
-    /// The prompt tokens per step for the request that `makeRoomForRequest` made room for. With `hasFreedExperts`, experts just left memory for it.
-    func promptStepForRequest(hasFreedExperts: Bool) async -> Int {
+    /// The prompt tokens per step for the request that `makeRoomForRequest` made room for. Experts just left memory for steps of `expected` tokens, unless that is nil.
+    func promptStepForRequest(expecting expected: Int?) async -> Int {
         guard let memory = family.promptStepMemory else { return prefillStepSize }
         return await Self.promptStep(
-            reaching: largestPrefillStepSize,
-            within: hasFreedExperts && memoryGovernor.gainsFromLongSteps ? Self.freedMemoryDelay : .zero
+            reaching: expected ?? largestPrefillStepSize, within: expected == nil ? .zero : Self.freedMemoryDelay
         ) {
             memoryGovernor.promptStep(
                 base: prefillStepSize, largest: largestPrefillStepSize, memory: memory,
@@ -149,14 +153,14 @@ extension EngineActor {
         }
     }
 
-    /// Reads the step that fits, until it is `largest` or `delay` is over. macOS counts freed memory a moment late, and a prompt that starts too early would take short steps with fewer experts.
+    /// Reads the step that fits, until it is at least `expected` or `delay` is over. macOS counts freed memory a moment late, and a prompt that starts too early would take short steps with fewer experts.
     static func promptStep(
-        isolation: isolated (any Actor)? = #isolation, reaching largest: Int, within delay: Duration,
+        isolation: isolated (any Actor)? = #isolation, reaching expected: Int, within delay: Duration,
         readStep: () -> Int
     ) async -> Int {
         let started: ContinuousClock.Instant = .now
         var step = readStep()
-        while step < largest, !Task.isCancelled, started.duration(to: .now) < delay {
+        while step < expected, !Task.isCancelled, started.duration(to: .now) < delay {
             try? await Task.sleep(for: .milliseconds(20))
             step = readStep()
         }
@@ -174,11 +178,11 @@ extension EngineActor {
         }
     }
 
-    /// Grows the experts in a turn of its own. Cancelling the task stops it between two layers, and the experts then keep their number.
-    func growExpertsWhenIdle() async -> MemoryFacts? {
+    /// Grows the experts in a turn of its own. When `isStopped` turns true, it stops between two layers, and the experts then keep their number. Cancelling the task does the same while all experts come back.
+    func growExpertsWhenIdle(isStopped: @escaping @Sendable () -> Bool = { false }) async -> MemoryFacts? {
         guard !isTurnActive else { return nil }
         return await withExclusiveTurn {
-            if !Task.isCancelled { await growExperts() }
+            if !Task.isCancelled { await growExperts(isStopped: isStopped) }
             return memoryGovernor.facts(from: cache)
         }
     }
@@ -211,8 +215,10 @@ extension EngineActor {
 
 /// Growing the experts again after a pause.
 extension Engine {
-    /// How long no request may have come before the experts grow. Growing reads gigabytes from the SSD, which a pause within a conversation is too short for.
+    /// How long no request may have come before the experts grow. Growing can read gigabytes from the SSD, which a pause within a conversation is too short for.
     static let expertGrowthDelay: Duration = .seconds(60)
+    /// How long the second try waits when experts could not come back right after a long prompt, because macOS had not counted the freed memory yet or another turn was running.
+    static let expertGrowthRetryDelay: Duration = .seconds(2)
     /// The same after a memory pressure warning. The counters can show free memory while macOS still warns, and the experts would then grow and shrink again and again.
     static let expertGrowthDelayAfterPressure: Duration = .seconds(600)
 
@@ -224,7 +230,8 @@ extension Engine {
         let canGrow = facts.expertsCanGrow && !isStopRequested
         let pause = expertGrowthPause.withLockedValue { $0.map { ContinuousClock.now.duration(to: $0) } } ?? .zero
         let delay = delay ?? max(Engine.expertGrowthDelay, pause)
-        let firstDelay = hasAnswered && facts.expertsLeftForLongSteps ? max(.zero, pause) : delay
+        let firstDelays =
+            hasAnswered && facts.expertsLeftForLongSteps ? [max(.zero, pause), Engine.expertGrowthRetryDelay] : []
         expertGrowthTask.withLockedValue { current in
             let previous = current
             previous?.cancel()
@@ -232,15 +239,17 @@ extension Engine {
             current = Task { [weak self] in
                 // Whoever waits for this task also waits for a growth that is still stopping.
                 await previous?.value
-                var nextDelay = firstDelay
+                var delays = firstDelays[...]
                 while true {
-                    try? await Task.sleep(for: nextDelay)
-                    nextDelay = delay
+                    try? await Task.sleep(for: delays.popFirst() ?? delay)
                     // The engine is only held while it works, so an unloaded engine can go.
                     guard let self, !Task.isCancelled, !self.isStopRequested else { return }
-                    if let facts = await self.runtime.growExpertsWhenIdle() {
+                    // A warning of macOS needs the memory that the experts would take.
+                    let isStopped = { @Sendable in self.isStopRequested || self.reliefRequested.withLockedValue { $0 } }
+                    if let facts = await self.runtime.growExpertsWhenIdle(isStopped: isStopped) {
                         self.publish(facts)
                         guard facts.expertsCanGrow else { return }
+                        if !facts.expertsLeftForLongSteps { delays = [] }
                     }
                 }
             }

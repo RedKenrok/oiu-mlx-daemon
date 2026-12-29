@@ -135,9 +135,9 @@ extension EngineActor {
             prompt: prompt, key: request.promptCacheKey, answerTokens: answerReservation.reservedTokens,
             cache: cache, hasDrafter: drafter != nil, snapshotInterval: snapshotInterval,
             activeMemory: Memory.activeMemory)
-        let hasFreedExperts = await shrinkExpertsForRequest()
+        let expectedStep = await shrinkExpertsForRequest()
         let usualPrefillStepSize = self.prefillStepSize
-        let prefillStepSize = await promptStepForRequest(hasFreedExperts: hasFreedExperts)
+        let prefillStepSize = await promptStepForRequest(expecting: expectedStep)
         let parameters = {
             var changed = parameters
             changed.prefill = PrefillParameters(stepSize: prefillStepSize)
