@@ -209,6 +209,10 @@ public final class EngineMemoryGovernor {
     let workingSetBytes: Int?
     /// Temporary peak memory a model step needs above what it leaves behind, measured at warm-up.
     private(set) var stepReserveBytes: Int = 0
+    /// The largest peak of a finished prompt above what it left behind, with the tokens per step. The warm-up reads only a few tokens, so it does not show this.
+    private var promptPeak: (bytes: Int, stepTokens: Int) = (0, 1)
+    /// The same for prompts with a new image, which also run the image encoder.
+    private var imagePromptPeak: (bytes: Int, stepTokens: Int) = (0, 1)
     /// How many experts are in memory, or nil when experts never leave memory.
     private(set) var experts: ExpertPlan?
     /// Whether a request loaded the image encoder since it last left memory.
@@ -259,6 +263,34 @@ public final class EngineMemoryGovernor {
         stepReserveBytes = max(0, peakMemory - activeMemory)
         residentModelBytes = max(0, activeMemory - backedTableBytes)
         return stepReserveBytes
+    }
+
+    /// Keeps the largest temporary peak of a prompt, so that `makeRoomForRequest` leaves room for it.
+    /// - Parameters:
+    ///   - newTokens: The tokens of the prompt that were not in the cache.
+    ///   - stepTokens: The tokens per prompt step. A prompt without one full step says too little.
+    ///   - readsNewImage: Whether the image encoder ran. Its peak must not take room from prompts of text.
+    func recordPromptPeak(
+        peakMemory: Int, activeMemory: Int, newTokens: Int, stepTokens: Int, readsNewImage: Bool = false
+    ) {
+        let bytes = peakMemory - activeMemory
+        guard newTokens >= stepTokens, bytes > (readsNewImage ? imagePromptPeak : promptPeak).bytes else { return }
+        if readsNewImage {
+            imagePromptPeak = (bytes, stepTokens)
+        } else {
+            promptPeak = (bytes, stepTokens)
+        }
+        log(
+            String(
+                format: "a prompt %@ needs up to %.1f GB above what it leaves behind",
+                readsNewImage ? "with a new image" : "of text", Double(bytes) / 1e9))
+    }
+
+    /// The room for the temporary peak of a prompt with `newTokens` tokens to read. The next turn of a conversation often reads much less than one step, and then needs less.
+    private func promptReserve(newTokens: Int, readsNewImage: Bool) -> Int {
+        let peak = readsNewImage && imagePromptPeak.bytes > promptPeak.bytes ? imagePromptPeak : promptPeak
+        let share = min(1, Double(newTokens) / Double(max(1, peak.stepTokens)))
+        return max(stepReserveBytes, Int(Double(peak.bytes) * share))
     }
 
     /// Computes MLX's buffer-pool limit (`Memory.cacheLimit`), keeping 15% of the working set free. With streamed experts, the pool stays at its smallest size, because it would otherwise fill the memory that streaming frees.
@@ -463,7 +495,7 @@ public final class EngineMemoryGovernor {
         cache: PromptCache,
         hasDrafter: Bool,
         snapshotInterval: Int,
-        activeMemory: Int
+        activeMemory: @autoclosure () -> Int
     ) -> Int {
         recordMeasurements(from: cache)
         requestGrowth = nil
@@ -472,21 +504,51 @@ public final class EngineMemoryGovernor {
             moved += makeRoomInTokenLimit(
                 limit, for: prompt.cacheKeys, answerTokens: answerTokens, cache: cache)
         }
-        if workingSetBytes != nil {
-            let plan = cache.plan(
-                for: prompt, key: key, snapshotInterval: snapshotInterval,
-                maxOptionalSnapshotBytes: cache.budget / 2, preferringDrafter: hasDrafter)
-            let targetPerToken = plan.targetBytesPerToken ?? targetBytesPerToken ?? 0
-            let drafterPerToken = hasDrafter ? (plan.drafterBytesPerToken ?? drafterBytesPerToken ?? 0) : 0
-            let growingTokens = plan.newTokens + answerTokens
-            let targetGrowth = growingTokens * targetPerToken
-            let drafterGrowth = growingTokens * drafterPerToken
-            let growth = targetGrowth + drafterGrowth + plan.extraBytes
-            requestGrowth = (growingTokens, plan.newTokens, plan.extraBytes)
-            moved += makeRoomInWorkingSet(
-                growth: growth, continuing: prompt.cacheKeys, cache: cache, activeMemory: activeMemory)
+        while workingSetBytes != nil {
+            let need = workingSetNeed(
+                of: prompt, key: key, answerTokens: answerTokens, cache: cache, hasDrafter: hasDrafter,
+                snapshotInterval: snapshotInterval)
+            // A conversation that shared its start with the prompt can leave too, and then the request needs more. So this plans again after each move.
+            let count = makeRoomInWorkingSet(
+                need: need, continuing: prompt.cacheKeys, cache: cache, activeMemory: activeMemory())
+            if count == 0 { break }
+            moved += count
         }
         return moved
+    }
+
+    /// Whether a request needs more of the GPU working set than is free, before anything leaves memory for it.
+    func exceedsWorkingSet(
+        prompt: RenderedPrompt, key: String?, answerTokens: Int, cache: PromptCache, hasDrafter: Bool,
+        snapshotInterval: Int, activeMemory: Int
+    ) -> Bool {
+        guard let free = freeBytes(activeMemory: activeMemory, memoryGuard: .off, availableBytes: nil) else {
+            return false
+        }
+        recordMeasurements(from: cache)
+        return workingSetNeed(
+            of: prompt, key: key, answerTokens: answerTokens, cache: cache, hasDrafter: hasDrafter,
+            snapshotInterval: snapshotInterval) > free
+    }
+
+    /// The bytes that a request adds to the GPU working set at most, which also sets `requestGrowth`.
+    private func workingSetNeed(
+        of prompt: RenderedPrompt, key: String?, answerTokens: Int, cache: PromptCache, hasDrafter: Bool,
+        snapshotInterval: Int
+    ) -> Int {
+        let plan = cache.plan(
+            for: prompt, key: key, snapshotInterval: snapshotInterval,
+            maxOptionalSnapshotBytes: cache.budget / 2, preferringDrafter: hasDrafter)
+        let targetPerToken = plan.targetBytesPerToken ?? targetBytesPerToken ?? 0
+        let drafterPerToken = hasDrafter ? (plan.drafterBytesPerToken ?? drafterBytesPerToken ?? 0) : 0
+        let bytesPerToken = targetPerToken + drafterPerToken
+        requestGrowth = (plan.newTokens + answerTokens, plan.newTokens, plan.extraBytes)
+        let readsNewImage = prompt.imageRanges.last.map { $0.upperBound > plan.reusedTokens } ?? false
+        // The peak of the prompt is over before the answer grows.
+        let afterThePrompt = max(
+            promptReserve(newTokens: plan.newTokens, readsNewImage: readsNewImage),
+            answerTokens * bytesPerToken + stepReserveBytes)
+        return plan.newTokens * bytesPerToken + plan.extraBytes + afterThePrompt
     }
 
     /// The prompt tokens per step for the request that `makeRoomForRequest` made room for. A longer step reads the streamed experts fewer times, but needs more memory while it runs.
@@ -528,7 +590,7 @@ public final class EngineMemoryGovernor {
         // A branch shares snapshots with the entry it came from, so that entry can free less than it holds. Memory is therefore measured again after each move.
         while true {
             let count = makeRoomInWorkingSet(
-                growth: growth, continuing: [], cache: cache, activeMemory: activeMemory())
+                need: growth + stepReserveBytes, continuing: [], cache: cache, activeMemory: activeMemory())
             if count == 0 { return moved }
             moved += count
         }
@@ -558,12 +620,12 @@ public final class EngineMemoryGovernor {
         return moved
     }
 
-    /// Moves cached prompts out until `growth` bytes and the peak of a step fit in the share of the GPU working set for requests. The entry that `prompt` continues stays.
+    /// Moves cached prompts out until `need` more bytes fit in the share of the GPU working set for requests. The entry that `prompt` continues stays.
     private func makeRoomInWorkingSet(
-        growth: Int, continuing prompt: [Int], cache: PromptCache, activeMemory: Int
+        need: Int, continuing prompt: [Int], cache: PromptCache, activeMemory: Int
     ) -> Int {
         guard let workingSetBytes else { return 0 }
-        let needed = stepReserveBytes + embeddingModelBytes + growth
+        let needed = need + embeddingModelBytes
         // MLX counts the tables that stay in the checkpoint file as active memory. Their pages are
         // file cache that macOS can drop, so they take no room from the prompt caches.
         let resident = max(0, activeMemory - backedTableBytes)

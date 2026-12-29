@@ -427,6 +427,36 @@ struct MemoryPressureTests {
         #expect(cache.entries.map(\.tokens.first) == [100])
     }
 
+    /// A request makes room for the largest peak of the prompts before it, in proportion to the part of a step that it reads.
+    @Test func makesRoomForTheMeasuredPeakOfAPrompt() {
+        /// How many of two older conversations leave for a prompt of `tokens` tokens, after a prompt with a peak of 2 GiB in steps of 1,000 tokens.
+        func moved(tokens: Int, measuredTokens: Int = 1000, readsNewImage: Bool = false) -> Int {
+            let governor = EngineMemoryGovernor(
+                backedTableBytes: 0, cacheBudgetBytes: 0, residentTokenLimit: nil, memoryGuard: .balanced,
+                workingSetBytes: 20 << 30)
+            governor.recordPromptPeak(
+                peakMemory: 12 << 30, activeMemory: 10 << 30, newTokens: measuredTokens, stepTokens: 1000,
+                readsNewImage: readsNewImage)
+            // A smaller peak changes nothing.
+            governor.recordPromptPeak(
+                peakMemory: 11 << 30, activeMemory: 10 << 30, newTokens: measuredTokens, stepTokens: 1000,
+                readsNewImage: readsNewImage)
+            let cache = PromptCache(budget: Int.max)
+            for start in [10_000, 20_000] { cache.store(Self.entry(tokens: Array(start..<start + 20), lastUse: start)) }
+            // The ceiling is 19 GiB, so 1 GiB is left.
+            return governor.makeRoomForRequest(
+                prompt: RenderedPrompt(tokens: Array(0..<tokens), primedReasoning: false), key: nil, answerTokens: 0,
+                cache: cache, hasDrafter: false, snapshotInterval: 0, activeMemory: 18 << 30)
+        }
+        #expect(moved(tokens: 5000) == 2)
+        #expect(moved(tokens: 600) == 2)
+        #expect(moved(tokens: 400) == 0)
+        // A prompt shorter than a step does not show the peak.
+        #expect(moved(tokens: 5000, measuredTokens: 999) == 0)
+        // The peak of the image encoder takes no room from text.
+        #expect(moved(tokens: 5000, readsNewImage: true) == 0)
+    }
+
     /// A new conversation that shares a start with the last one may push it out when it only fits that way, but the next turn of a conversation keeps its own entry, also when that entry holds a long answer.
     @Test func aSharedStartDoesNotKeepAConversation() throws {
         /// A cache with one conversation: a prompt of 156 tokens and an answer of 100. A cache grows in steps of 256 tokens, so it holds no unused rows.

@@ -16,6 +16,9 @@ final class RunningRequestMemory {
     /// Receives the facts after the number of experts changed.
     private let onExpertsChanged: @Sendable (MemoryFacts) -> Void
 
+    /// Whether something left memory during the request, which makes its measured peak too large.
+    private(set) var hasFreedMemory = false
+
     /// Creates the helper for one request, which may only use it on the thread that runs the model.
     init(
         cache: PromptCache, governor: EngineMemoryGovernor, settings: MLXProcessSettings, failure: MLXFailure,
@@ -40,6 +43,7 @@ final class RunningRequestMemory {
         let started: ContinuousClock.Instant = .now
         let count = cache.shed(stoppingWhen: stopChecks.isStopRequested)
         if count > 0 {
+            hasFreedMemory = true
             log(
                 String(
                     format: "moved %d prompt caches out of memory in %.1f s during a request", count,
@@ -69,6 +73,7 @@ final class RunningRequestMemory {
         let started: ContinuousClock.Instant = .now
         let count = resizeExperts(slots)
         guard count != plan.current else { return }
+        hasFreedMemory = true
         governor.recordExperts(count)
         governor.applyBufferCacheLimit(to: settings)
         plan.logChange(to: count, because: reason, seconds: started.duration(to: .now).secondsDouble)

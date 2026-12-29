@@ -180,7 +180,7 @@ Both stop at the GPU working set, not at the system memory. A prompt above the l
 
 ### Alternating Qwen4 conversations
 
-Two conversations of about 23,000 tokens stay in memory together with the default prompt cache of 2 GB, because the n-gram table does not count as GPU memory. With `cache_memory_mb` 8192, four conversations of 32,000 to 38,000 tokens stay in memory, at a footprint of 24 GB.
+Two conversations of about 23,000 tokens stay in memory together with the default prompt cache of 2 GB, because the n-gram table does not count as GPU memory. With `cache_memory_mb` 8192 and four conversations of 35,000 to 37,000 tokens, three stay in memory, and the fourth waits on the SSD, because a new long prompt needs [room for its peak](architecture.md#the-gpu-working-set). A next turn takes 0.23 s from memory and 0.4 to 0.9 s from the SSD.
 
 ### Room for the answer
 
