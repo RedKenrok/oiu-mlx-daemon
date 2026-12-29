@@ -14,7 +14,7 @@ With all experts in memory, nothing changes: the traces and the kernels are the 
 
 ## Results
 
-With half of the experts in memory, the footprint is about 8 GB smaller. Decode is about a third slower, and long prompts take 1.3 to 1.6 times as long. With the MTP head, one draft per step (`mtp_drafts = 1`) is still the best, because a rejected draft also reads experts.
+With half of the experts in memory, the footprint is about 8 GB smaller. Decode is about a third slower, and long prompts take 1.3 to 1.4 times as long. With the MTP head, one draft per step (`mtp_drafts = 1`) is still the best, because a rejected draft also reads experts.
 
 ## Checks
 

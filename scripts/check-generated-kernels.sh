@@ -1,11 +1,12 @@
 #!/bin/sh
 # Checks that the generated kernel text of mlx-swift equals the kernel headers of MLX.
 #
-# MLX compiles these kernels at run time from Source/Cmlx/mlx-generated/*.cpp, which holds a copy of
-# the headers. patches/mlx/ changes the headers and patches/mlx-swift/ changes the copy, and a build
-# does not show a difference between them. Each block of a generated file names its header, so this
-# script writes the same blocks again, as MLX's make_compiled_preamble.sh does, and compares them.
-# It does not notice a header that is missing from a generated file.
+# mlx-swift holds two copies, and patches/mlx/ changes only the original. MLX compiles the text in
+# Source/Cmlx/mlx-generated/*.cpp at run time, so a build does not show a difference. Each block of
+# such a file names its header, so this script writes the same blocks again, as MLX's
+# make_compiled_preamble.sh does, and compares them. It does not notice a header that is missing from
+# such a file. The files in mlx-generated/metal/ are compiled during the build, and differ from the
+# original only in the paths that they include.
 
 set -eu
 
@@ -51,5 +52,25 @@ done
     echo "no generated kernels found in $generated" >&2
     exit 1
 }
+
+# The headers for tensor units (nax) are not part of the build: MLX compiles them only at run time,
+# from the text that is checked above.
+find "$generated/metal" -type f ! -name '*nax*.h' >"$work/built"
+while IFS= read -r file; do
+    checked=$((checked + 1))
+    source="$sources/mlx/backend/metal/kernels/${file#"$generated"/metal/}"
+    [ -f "$source" ] || {
+        echo "$file has no original in $sources" >&2
+        status=1
+        continue
+    }
+    grep -v '#include "' "$source" >"$work/expected" || true
+    grep -v '#include "' "$file" >"$work/actual" || true
+    if ! diff -u "$work/expected" "$work/actual" >"$work/difference"; then
+        echo "$file differs from $source:" >&2
+        head -n 40 "$work/difference" >&2
+        status=1
+    fi
+done <"$work/built"
 [ "$status" -eq 0 ] || exit 1
-echo "$checked generated kernel files match the headers of MLX"
+echo "$checked generated kernel files match the kernels of MLX"

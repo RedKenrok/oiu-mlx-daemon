@@ -9,11 +9,11 @@ The defaults are a good start on every Mac. These changes are worth it in some c
 | Goal | Setting | Models | What it costs |
 | --- | --- | --- | --- |
 | Read long prompts faster on M5 and newer | [`int8_prefill = true`](../reference/configuration.md#int8-prefill-int8_prefill--true) | Qwen4, Muse Glimmer, Qwen3.5, Qwen3.8 | The answers change a little |
-| A longer context, or less memory | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) | All except Mistral 5 | The answers change a little. M1 to M4 read prompts more slowly on Qwen3.5 and Qwen3.8 |
+| A longer context, or less memory | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) | All except Mistral 5 | The answers change a little. The speed on M1 to M4 is not measured |
 | Much less memory, or a model that does not fit | [`expert_memory_gb`](../reference/configuration.md#expert-streaming-expert_memory_gb) | Qwen4, Mistral 5 Nano | Slower answers, prompts and turns |
-| Write faster on Qwen3.8 | `mtp_drafts = 3` | Qwen3.8 | A `seed` no longer repeats an answer. The default of 1 is best for Qwen4 |
+| Write 16 to 54% faster on Qwen3.8 | `mtp_drafts = 3` | Qwen3.8 | A `seed` no longer repeats an answer. The default of 1 is best for Qwen4 |
 | Write faster on Muse Glimmer | [Meta's draft model](../getting-started.md) | Muse Glimmer 1.5 | About 3 GB of memory |
-| A prompt that is just too long | [`oiu calibrate`](../reference/configuration.md#calibrating-the-context-window) | All | A few minutes, once |
+| A prompt that is just too long | [`oiu calibrate`](../reference/configuration.md#calibrating-the-context-window) | All | A few minutes to more than half an hour, and again after a change of a memory setting |
 
 For agent work, choose the largest model that fits. Smaller models are faster, but they write broken tool calls and code that does not compile more often.
 
@@ -46,7 +46,7 @@ The setup of the current table:
 | oMLX | 0.8.9, with INT8 prefill off |
 | Prompt steps of Qwen3.8 in oiu | 512 tokens. With the commits above, set `prefill_step_size = 512` to repeat them |
 
-Measure the whole table again when it is out of date, and never a single row.
+Measure the whole table again when it is out of date, with one commit for all rows of oiu.
 
 ## Slower alternatives
 

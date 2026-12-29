@@ -48,6 +48,7 @@ A change of only documentation needs `make check-docs` and nothing else.
 
 ## Adding a test
 
+- Add a test for each bug that you fix.
 - A test that cannot run must show up as skipped, with the reason in `.enabled(if:)`. A test that returns early counts as passed.
 - Do not wait for a fixed time. Wait for the event, with a generous limit, because a busy Mac can pause any test.
 - A change that can alter the model's output also needs the `correctness-checks` skill. A speed or memory claim needs the `benchmark` skill.
