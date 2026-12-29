@@ -27,7 +27,7 @@ Milliseconds per 16-bit product on the Mac mini (M6, 32 GB):
 | Qwen3.8-27B `down_proj` | 2,048 | 40.3 | 20.4 |
 | Qwen3.5-9B `down_proj` | 2,048 | 20.9 | 11.8 |
 
-[Performance](../../docs/technical/performance.md#prompt-steps-of-large-dense-models) holds the times of whole prompts.
+With the patch, the length of a prompt step matters little for these models. Only long prompts of Muse Glimmer with `int8_prefill` are still 8% slower with steps of 1,024 tokens or more than with 512.
 
 ## Upstream note
 

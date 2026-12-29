@@ -23,6 +23,8 @@ Each hyper-connection of a prompt step ran as seven passes: the previous branch'
 
 Per call at 2,039 rows, the norm went from 0.90 to 0.37 ms, and the up projection with the mix from 0.94 to 0.54 ms. Together with another prompt kernel patch, 21,077 tokens took 16.47 to 17.18 s and 31,713 tokens 26.16 to 27.15 s, against 18.02 to 18.63 s and 28.32 to 28.35 s before.
 
+On M1, kernels of this kind are 4 to 6% slower than MLX, so they run only on M5 and newer.
+
 ## Licence
 
 This patch and this note use the [MIT License](../../LICENSE-MIT).

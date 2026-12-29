@@ -23,7 +23,7 @@ Each separate call repeats activation loads and kernel launch overhead.
 
 ## What it leaves out
 
-The MTP drafters keep their separate projections. Fusing them gave the same drafts and answers but no speed on the Mac mini (M6, 32 GB) with Qwen3.5-4B, Qwen3.5-9B and Qwen3.8-27B ([performance](../../../docs/technical/performance.md#fused-projections-in-the-qwen35-drafter)).
+The MTP drafters keep their separate projections. Fusing them gave the same drafts and answers but no speed on the Mac mini (M6, 32 GB) with Qwen3.5-4B, Qwen3.5-9B and Qwen3.8-27B.
 
 ## Licence
 

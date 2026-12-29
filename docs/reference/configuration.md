@@ -129,34 +129,22 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
 
-A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `int8_prefill` are slower in longer steps ([performance](../technical/performance.md#prompt-steps-of-large-dense-models)). `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
+A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `int8_prefill` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
 ## 8-bit KV cache (`kv_bits = 8`)
 
-Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. That takes the cache from 23,200 to 13,600 bytes per token (-41.4%). A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. Mistral 5 always keeps 16 bits, also with a log line, because its attention cannot read an 8-bit cache. On Qwen4, 8 bits changed no top token with a clear lead over 128 answer tokens, and long prompts were read 5 to 13% faster ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)). On the Mac mini (M6, 32 GB), its calibrated context window is 210,944 tokens at 8 bits and 122,880 at 16 bits. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
+Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. Mistral 5 always keeps 16 bits, also with a log line, because its attention cannot read an 8-bit cache. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
 
-**Recommended for Qwen4.** On an M5 or newer Mac, set 8 bits for Qwen4 and calibrate again. The default stays 16 bits, because one setting covers all models, and the answers change a little. The speed on M1 to M4 is not measured.
+**Recommended for Qwen4.** The cache takes about 40% less memory per token, so the context window grows by about 70%. On M5 and newer, long prompts are also read 5 to 13% faster. Set 8 bits for Qwen4 there, and calibrate again. The default stays 16 bits, because one setting covers all models, and the answers change a little. The speed on M1 to M4 is not measured.
 
 ```toml
 [models."Qwen4-35B-A3B-oQ4e-mtp"]
 kv_bits = 8
 ```
 
-On an 8 GB Mac with `Qwen3.5-4B-OptiQ-4bit` (`mtp = false`), `kv_bits = 8` cuts attention KV bytes per token by 46.9% and raises the calibrated `context_window` from `31,744` tokens to **`76,800` tokens** (2.42x, enabled by 64-row query tiling in `common/tiled-quantized-prefill-attention` for `head_dim = 256` prefill).
+**Other models: for a longer context.** The attention cache of Qwen3.5, Qwen3.8 and Muse Glimmer takes 47% less memory. On a Mac with 8 GB, the context window of Qwen3.5-4B becomes about 2.4 times as large. On M5 and newer, Qwen3.5-9B keeps its speed, and Qwen3.8-27B reads prompts about 4% slower. The speed of Muse Glimmer is not measured. M1 to M4 read prompts over an 8-bit cache without MLX's fused attention, and that is not compared with 16 bits. So use it there only when you need the room.
 
-Measured drift against 16-bit KV caches (teacher forcing across agent, file-edit, and story prompts on the MacBook Air (M1, 8 GB), `mlx-swift-lm` `dd9d655b`):
-
-| Model | Bytes per token (16-bit -> 8-bit) | Mean probability drift | Worst probability drift | Leading-token flips | `tools/eval` pass rate |
-|---|---|---|---|---|---|
-| Qwen3.5-0.8B-OptiQ-4bit | 12,288 -> 6,528 (-46.9%) | 0.0020 to 0.0115 | 0.0511 | 4 of 127 | not measured |
-| Qwen3.5-4B-OptiQ-4bit | 32,768 -> 17,408 (-46.9%) | 0.0002 to 0.0084 | 0.0386 | 2 of 127 | not measured |
-| Qwen3.5-9B-OptiQ-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 32,768 -> 17,408 (-46.9%) | 0.0002 to 0.0110 | 0.0612 | 1 of 127 | 6 of 10 (16-bit: 7 of 10) |
-| Qwen3.8-27B-OptiQ-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 65,536 -> 34,816 (-46.9%) | 0.0007 to 0.0098 | 0.0611 | 0 of 127 | 8 of 10 (16-bit: 8 of 10) |
-| Muse-Glimmer-1.5-30B-MLX-4bit (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0007 to 0.0086 | 0.0488 | 0 of 125 | not measured |
-| Muse-Glimmer-1.5-30B-oQ4e (Mac mini (M6, 32 GB), `4ad9076`) | 13,312 -> 7,072 (-46.9%) | 0.0034 to 0.0118 | 0.1178 | 3 of 125 | not measured |
-| Gemma | not measured | not measured | not measured | not measured | not measured |
-
-The pass rates come from one attempt per task, so a difference of one task says little ([performance](../technical/performance.md#uios-evaluation-tasks)). On the Mac mini (M6, 32 GB), an 8-bit cache is as fast as a 16-bit cache on Qwen3.5-9B, and reads prompts 4% slower on Qwen3.8-27B. M1 to M4 read prompts over an 8-bit cache in a slower way ([performance](../technical/performance.md#long-contexts-with-16-bit-and-8-bit-caches)). So use it there when you need a longer context or more free memory.
+**The answers change a little.** With the same text before it, the probability of a token moves by about 0.01 or less on average, and by 0.12 at most. Another token comes first at up to 4 of about 125 places. In uio's evaluation tasks, Qwen3.8-27B passes as many tasks with 8 as with 16 bits, and Qwen3.5-9B one of ten fewer. That is one attempt per task, so a difference of one says little.
 
 ## INT8 prefill (`int8_prefill = true`)
 
@@ -165,7 +153,7 @@ Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int
 - **Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and 4-bit, 6-bit or 8-bit weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
 - **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
 
-Prompts are read 19 to 22% faster on Qwen3.5, 19 to 21% faster on Qwen3.8 and 20 to 25% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
+Prompts take about 19 to 22% less time on Qwen3.5 and Qwen3.8, and 20 to 25% less on Muse Glimmer. Long prompts take 10 to 13% less on Qwen4.
 
 Decoding and MTP verify steps stay 16-bit.
 
@@ -177,19 +165,7 @@ It works only where all of these hold, and the daemon log says why when it does 
 
 A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
 
-On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,133 tokens takes 58.4 s instead of 72.0 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
-
-Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-on-qwen4)):
-
-| Measure | 16-bit prefill | `int8_prefill = true` |
-|---|---|---|
-| 3,791-token prompt | 2.26 s | 2.03 s (10% faster) |
-| 22,517-token prompt | 14.54 s | 13.12 s (10% faster) |
-| 36,800-token prompt | 24.50 s | 21.63 s (12% faster) |
-| Largest answer-token log-probability change (teacher forcing, 4,000 + 128 tokens) | noise limit 1.12 | 0.39 |
-| Mean answer-token log-probability change | noise limit 0.064 | 0.026 |
-| Top tokens with a clear lead that changed, over 128 answer tokens | | 0 |
-| `tools/eval` pass rate | not measured | not measured |
+**The answers change a little.** The rounding moves the numbers of the model by less than the limit of the [correctness checks](../technical/correctness.md) on Qwen4, Muse Glimmer, Qwen3.8-27B and Qwen3.5-4B. No token with a clear lead changes. Qwen3.5-9B misses one of the limits, for tokens with a probability below 0.1%.
 
 ## Expert streaming (`expert_memory_gb`)
 
@@ -206,7 +182,7 @@ Use it for a longer context, or to leave memory for other programs. While some e
 - **All experts in memory cost no speed.** With `"auto"`, the model is as fast as with 0 for as long as they fit.
 - **Shrinking.** Before a request, oiu first moves an unused image encoder and other conversations out of memory. When the request still does not fit, experts leave. The same happens after a memory pressure warning that `memory_guard` reacts to, and when an answer gets longer than the room that oiu made for it. This also works while an answer is being written: the answer pauses for the change and then continues with the same tokens. A change frees at least an eighth of the experts and takes about a second. oiu never goes below a quarter of the experts by itself, or below your number when that is lower.
 - **Growing.** Experts come back after 60 seconds without a request, when there is room for 65,536 tokens of prompts next to them. After a memory pressure warning, that takes at least 10 minutes. When there is no room yet, oiu tries again after the same time. Growing can take several seconds. A request that comes in the meantime stops it, and finds the number of experts from before.
-- **Fewer experts make the model slower.** Performance has the speeds of [Qwen4](../technical/performance.md#expert-streaming-on-qwen4) and [Mistral 5 Nano](../technical/performance.md#mistral-5-nano-on-the-mac-mini-m6-32-gb). Free memory helps, because macOS keeps recently read experts there. Long prompts lose the most, because one prompt step uses almost every expert.
+- **Fewer experts make the model slower.** With half of the experts of Qwen4 in memory, answers are written about a third slower, and long prompts take 1.3 to 1.4 times as long. Most of that is waiting, and not reading, so even fewer experts cost only a little more. Free memory helps, because macOS keeps recently read experts there. Without it, a quarter of the experts makes answers less than half as fast, and long prompts take 1.6 times as long. On Mistral 5 Nano, keep the default: it has the shortest second turn. A smaller number costs little speed there, and leaves more memory for other programs.
 - **Prompt steps grow with the free memory.** A longer step reads the experts fewer times. So oiu reads a prompt in steps of up to 8,192 tokens as long as the memory allows it, and never moves another conversation out of memory for it. A step of 8,192 tokens needs about 4 GB more than one of 2,048 while the prompt is read. Set `prefill_step_size` to choose a fixed step, also when it is the default value; the next load of the model applies it. A request stops only between two steps, so cancelling a long prompt can take several seconds longer. The length of a step changes the rounding, so an answer at temperature 0 can differ when less memory is free.
 - **It covers only the experts.** The rest of the model, the MTP head, the prompt caches and the peak of a step need memory too. All experts of `Qwen4-35B-A3B-oQ4e-mtp` are 18.1 GB, and those of `NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (Mistral 5 Nano) are 47.9 GB. The rest of Mistral 5 Nano takes about 5 GB.
 - **Every layer keeps the same number of experts,** and the one that was used the longest ago leaves first. A token must find all of its experts in memory, so there is a lower limit: 8 per layer for Qwen4, or 0.6 GB, and 10 per layer for Mistral 5 Nano, or 0.9 GB.

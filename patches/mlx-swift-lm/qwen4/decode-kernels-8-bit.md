@@ -13,7 +13,7 @@ The kernels repeat MLX's matrix-vector arithmetic. At 8 bits, MLX reads 8 values
 ## Checks
 
 - The library's kernel tests now also cover 8 bits, a 256-value low rank and the quantisation of oQ4e. The kernels match the MLX operations bit for bit.
-- Teacher forcing with the answer read one token at a time passes against the general path (`docs/technical/performance.md`, "Qwen4 on the Mac mini (M6, 32 GB)").
+- Teacher forcing with the answer read one token at a time passes against the general path.
 
 ## Answers can change
 

@@ -10,7 +10,7 @@ Meta ships a DFlash 2 draft model for Muse Glimmer 1.5 30B. It reads the outputs
 
 ## Results
 
-With Meta's draft model, Muse-Glimmer-1.5-30B-oQ4e writes prose at 13 to 22 and file edits at 54 to 56 tokens per second instead of 9 on the Mac mini (M6, 32 GB). [Performance](../../../docs/technical/performance.md#muse-glimmer-with-a-draft-model) has the table.
+The gain is in the note of [common/dflash2-drafts](../common/dflash2-drafts.md).
 
 ## Checks
 

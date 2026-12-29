@@ -142,7 +142,7 @@ Continues a piece of raw text, without messages, roles or a chat template. Older
 
 With a `suffix`, oiu puts the model's own tokens around both texts. For Qwen these are `<|fim_prefix|>`, `<|fim_suffix|>` and `<|fim_middle|>`. The answer also ends when the model writes one of these tokens, or a token that starts another file.
 
-- **Supported:** Qwen3.5 and Qwen3.8, when the tokenizer of the checkpoint has the three tokens. `fill_in_middle` in `/v1/models` is then `true`. The quality differs much per model: Qwen3.8-27B fills gaps in code well, and Qwen3.5-4B does not ([measurements](../technical/performance.md#completing-in-the-middle-of-code)).
+- **Supported:** Qwen3.5 and Qwen3.8, when the tokenizer of the checkpoint has the three tokens. `fill_in_middle` in `/v1/models` is then `true`. The quality differs much per model: Qwen3.8-27B fills gaps in code well, and Qwen3.5-4B does not.
 - **Not supported:** all other models, including Qwen4. A request with a `suffix` then gets a 400 that names the model. Requests without a `suffix` keep working.
 - **Tokens in `prompt`:** a client can write the tokens in `prompt` itself and send no `suffix`. For the supported models this gives the same prompt and the same answer.
 - The turn cache keeps the state at the start of the line with the cursor. The text after the cursor comes later in the prompt, so the model reads it again on every request.

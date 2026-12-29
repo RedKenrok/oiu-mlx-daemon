@@ -100,7 +100,7 @@ public struct OrderedObject: Equatable, Sendable, Sequence, ExpressibleByDiction
 /// Chat templates print tool schemas with tojson, so the key order of a request
 /// ends up in the prompt. Python keeps that order, and Foundation's
 /// JSONSerialization does not. Keeping it makes the prompt identical to what
-/// transformers renders, token for token (see docs/technical/performance.md).
+/// transformers renders, token for token (docs/technical/correctness.md says how to check it).
 public enum OrderedJSON: Equatable, Sendable {
     case null
     case bool(Bool)

@@ -43,7 +43,8 @@ Each cell holds two runs on the Mac mini (M6, 32 GB) at temperature 0. Higher is
 - **Where oiu is ahead.** Qwen3.8 decodes 1.5 to 5.5 times as fast. On Qwen4, file edits are 6 to 10% faster and agent turns 11 to 24% shorter. oMLX does not load the draft head of this Qwen3.8 checkpoint.
 - **Where oMLX is ahead.** It reads long prompts faster on both models, and agent turns on Qwen3.8.
 - **Settings.** Both programs use their default model settings, except that INT8 prefill is off in oMLX.
-[Performance](docs/technical/performance.md#comparison-table-for-the-readme) has the setup and more measurements.
+
+[Performance](docs/technical/performance.md) has the setup, and says which settings suit which model.
 
 ## Learn more
 

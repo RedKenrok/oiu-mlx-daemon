@@ -32,5 +32,7 @@ comparisons/readme-bench.sh MODEL oiu|oiu-baseline|omlx [RUNS]
 ## After
 
 - Judge a run by comparing it with other runs. Do not reject it because of a limit that nobody asked for. Report gains and costs side by side, and let the user decide.
-- Put the full results, also of settings that lost, in the pull request. `docs/technical/performance.md` is not a logbook. It only gets what a reader should expect from oiu now or which setting to choose, often as one line in an existing section. Replace numbers that are out of date, and write no dates, number of tries or story of the experiment. Raw output stays in `comparisons/out/`, without prompt or answer text.
+- Put the full results, also of settings that lost, in the pull request, with the setup (Mac, commits, versions). Raw output stays in `comparisons/out/`, without prompt or answer text.
+- Update the documentation only where the advice changes. The gain of a patch goes into its note, and what a setting gains and costs goes into its section of `docs/reference/configuration.md`, both in relative terms.
+- Do not change single cells of the table in `README.md`. Measure the whole table again with one build, or leave it.
 - Check that every program that you started has exited.

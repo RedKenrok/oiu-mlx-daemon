@@ -48,10 +48,16 @@ A change of only documentation needs `make check-docs` and nothing else.
 
 ## Adding a test
 
-- Add a test for each bug that you fix, and see it fail without the fix.
+- Add a test for each bug that you fix.
 - A test that cannot run must show up as skipped, with the reason in `.enabled(if:)`. A test that returns early counts as passed.
 - Do not wait for a fixed time. Wait for the event, with a generous limit, because a busy Mac can pause any test.
 - A change that can alter the model's output also needs the `correctness-checks` skill. A speed or memory claim needs the `benchmark` skill.
+
+## Lessons from mistakes
+
+Add a line after a mistake that can happen again in other work. Write the rule first and then the reason, in one or two sentences, without dates, pull requests or the story. Improve an existing line before you add one. When a script or a test can catch the mistake, build that, and remove the line.
+
+- Run a new regression test on the old code first, and read the error. A test that fails for another reason, such as a wrong setting in the test itself, proves nothing about the fix.
 
 ## Reporting
 

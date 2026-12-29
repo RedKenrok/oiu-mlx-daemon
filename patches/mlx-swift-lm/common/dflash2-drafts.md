@@ -19,7 +19,7 @@ The layers are quantised to 4 bits at load. The target verifies every draft, so 
 
 ## Results
 
-[Performance](../../../docs/technical/performance.md#muse-glimmer-with-a-draft-model) has the speed on Muse Glimmer.
+On Muse Glimmer 1.5, prose is 1.4 to 2.4 times as fast as without drafts, and a file edit about 6 times. The whole block of 15 tokens is the best limit, because each step chooses how many of them it checks.
 
 ## Checks
 

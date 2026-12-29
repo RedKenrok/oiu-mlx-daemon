@@ -14,11 +14,11 @@ With all experts in memory, nothing changes: the traces and the kernels are the 
 
 ## Results
 
-[Performance](../../../docs/technical/performance.md#expert-streaming-on-qwen4) has the speeds and the memory.
+With half of the experts in memory, the footprint is about 8 GB smaller. Decode is about a third slower, and long prompts take 1.3 to 1.4 times as long. With the MTP head, one draft per step (`mtp_drafts = 1`) is still the best, because a rejected draft also reads experts.
 
 ## Checks
 
-`ExpertStreamingTests`, as described in [common/expert-streaming](../common/expert-streaming.md). [Performance](../../../docs/technical/performance.md#expert-streaming-on-qwen4) also has the check on the full model.
+`ExpertStreamingTests`, as described in [common/expert-streaming](../common/expert-streaming.md). On the full model, the logits with a quarter of the experts in memory are the same bit for bit as with all of them.
 
 ## Upstream note
 

@@ -18,7 +18,7 @@ Qwen4 kept rows the same way: `keepLast` in `Qwen4Exp.swift` (the conv states an
 
 - `CopyRowsTests` shows that `contiguous` of the last rows stays inside its source buffer and that `copyRows` gets a buffer of its own with the same values.
 - `Qwen4ExpTests`, `Qwen4MoETests` and `TokenSegmentableKVCacheTests` pass.
-- On Qwen4-35B-A3B, prompts of 22,000 to 31,000 tokens left the same footprint with and without the copy, and the peak was 0.15 GB lower with it (`docs/technical/performance.md`).
+- On Qwen4-35B-A3B, prompts of 22,000 to 31,000 tokens left the same footprint with and without the copy, and the peak was 0.15 GB lower with it.
 
 ## Licence
 
