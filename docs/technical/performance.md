@@ -780,6 +780,16 @@ oiu does not offer `suffix` for Qwen4 for this reason. Its model card does not d
 | Qwen3-Embedding-4B-4bit-DWQ | 0.0019 (0.0051) | 0.99979 (0.99954) |
 | Qwen3-Embedding-8B-4bit-DWQ | 0.0040 (0.0069) | 0.99988 (0.99979) |
 
+A request with many inputs, on the same Mac:
+
+| Inputs | 0.6B model | 4B model |
+|---|---|---|
+| 100 texts of 28 tokens | 0.20 s | 1.3 s |
+| 100 texts of 183 tokens | 1.2 s | 7.9 s |
+| 99 texts of 183 tokens and one of 7,400 | 2.0 s | 13 s |
+
+The peak footprint is 1.5 GB for the 0.6B model and 3.5 GB for the 4B model. oiu runs the inputs in groups of similar length with at most 1,024 tokens, and a longer input alone. Larger groups are slower: with 4,096 tokens, the 4B model needs 10 to 45% more time.
+
 ## Decision
 
 oiu is built on mlx-swift-lm because its templates and answers are correct and because it uses less memory. On the MacBook Air (M1, 8 GB), it reads 16,000 tokens with the 4B model, where oMLX runs out of memory at 8,000. Speed is not the reason: the decode speeds of the engines are within about 10% of each other.

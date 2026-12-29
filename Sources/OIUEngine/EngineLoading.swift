@@ -177,7 +177,7 @@ extension Engine {
             } else {
                 prepared?.tokenizer as? any MLXLMCommon.Tokenizer
             }
-        let container = try await withLoadErrorMapping { _ in
+        let container = try await withMLXErrorMapping { _ in
             try await loadModelContainer(
                 from: LocalFilesOnly(),
                 using: TransformersTokenizerLoader(prepared: preparedMLXTokenizer, cacheDirectory: cacheDirectory),
@@ -272,9 +272,11 @@ extension Engine {
         return engine
     }
 
-    /// Runs a model loading step under a scoped MLX error handler so any GPU memory error recorded by MLX takes precedence over secondary validation errors caused by reading zeroed arrays.
-    static func withLoadErrorMapping<Result>(
-        _ operation: (MLXFailure) async throws -> Result
+    /// Runs a model loading step or an embedding request under a scoped MLX error handler so any GPU memory error recorded by MLX takes precedence over secondary validation errors caused by reading zeroed arrays.
+    ///
+    /// - Parameter promptTokens: the size of the request, for its error message, or nil while a model loads.
+    static func withMLXErrorMapping<Result>(
+        promptTokens: Int? = nil, _ operation: (MLXFailure) async throws -> Result
     ) async throws -> Result {
         let failure = MLXFailure()
         let record: @Sendable (String) -> Void = { failure.record($0) }
@@ -285,17 +287,17 @@ extension Engine {
             }
         } catch let mlxError as MLXError {
             // Prefer an earlier MLX failure if one happened before the inner scoped error.
-            try failure.check(promptTokens: nil)
+            try failure.check(promptTokens: promptTokens)
             if case .caught(let message) = mlxError {
-                throw MLXFailure.apiError(message, promptTokens: nil)
+                throw MLXFailure.apiError(message, promptTokens: promptTokens)
             }
             throw mlxError
         } catch {
             // An earlier MLX failure leaves downstream arrays zeroed, which can trigger misleading config errors.
-            try failure.check(promptTokens: nil)
+            try failure.check(promptTokens: promptTokens)
             throw error
         }
-        try failure.check(promptTokens: nil)
+        try failure.check(promptTokens: promptTokens)
         return result
     }
 

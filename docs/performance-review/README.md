@@ -20,12 +20,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | [The chat template is rendered four to five times per request](chat-template-is-rendered-repeatedly.md) | Low on an M6, not measured on an M1 | Medium |
 | [Every image is decoded and scaled again on every turn](images-are-decoded-every-turn.md) | Medium with many screenshots, none otherwise | Medium |
 
-### Prompt caches and memory
-
-| Report | Expected impact | Change |
-| --- | --- | --- |
-| [An embedding batch runs as one padded pass without a limit](embedding-batch-without-limit.md) | High for embedding batches, none for chat | Small to medium |
-
 ### Decode
 
 | Report | Expected impact | Change |
