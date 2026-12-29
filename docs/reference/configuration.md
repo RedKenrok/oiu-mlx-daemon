@@ -177,7 +177,7 @@ It works only where all of these hold, and the daemon log says why when it does 
 
 A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
 
-On Qwen3.8-27B-OptiQ-4bit, a prompt of 20,208 tokens takes 56.5 s instead of 71.9 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
+On Qwen3.8-27B-OptiQ-4bit, a prompt of 21,133 tokens takes 58.4 s instead of 72.0 s, and the answers pass the full drift check. Qwen3.5-4B passes it too. Qwen3.5-9B stays within the limits for the answer tokens, but misses the limit for unlikely alternatives ([performance](../technical/performance.md#int8-prefill-with-mlxs-dense-products)).
 
 Measured on the Mac mini (M6, 32 GB) with `Qwen4-35B-A3B-oQ4e-mtp` ([performance](../technical/performance.md#int8-prefill-on-qwen4)):
 

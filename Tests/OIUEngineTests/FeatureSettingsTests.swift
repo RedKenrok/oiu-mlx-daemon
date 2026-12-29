@@ -522,12 +522,13 @@ struct FeatureSettingsTests {
     }
 }
 
-/// Tests of the INT8 switch of MLX. They run one after the other, because the switch holds for the whole process.
-@Suite(.serialized) struct Int8ProductTests {
+/// Tests of the INT8 switch of MLX. They run one after the other, because the switch holds for the whole process. They do not run beside the tests on a real model, because loading a model sets the switch too.
+@Suite(.serialized, .enabled(if: ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] == nil))
+struct Int8ProductTests {
     /// A product that runs in several passes of rows holds the same bits as its blocks of rows on their own.
     @Test(arguments: [false, true]) func largeProductsInPassesEqualTheirRows(int8: Bool) {
         defer { oiu_set_mlx_int8_products(false) }
-        // Input of 6,656 values per row fills a pass after 448 rows, so 1,000 rows need three.
+        // Input of 6,656 values per row fills a pass after 448 rows in 16-bit and after 896 rows with INT8, so 1,000 rows need three passes or two.
         // MLX splits products with fewer outputs along their input, which rounds differently.
         let weight = MLXRandom.normal([4_096, 6_656], key: MLXRandom.key(1)).asType(.bfloat16)
         let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 64, bits: 4)

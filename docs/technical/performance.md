@@ -8,8 +8,8 @@ This page says how fast oiu is, how much memory it takes, and which settings sui
 | --- | --- | --- | --- |
 | Qwen4 decode | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 55 to 130 tok/s, level with or faster than oMLX | [Qwen4](#qwen4-on-the-mac-mini-m6-32-gb) |
 | Qwen4 long prompts (21,000 to 32,000 tokens) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 1,547 to 1,584 tok/s, 2 to 5% behind oMLX without INT8 prefill | [Prompts](#tensor-unit-attention-based-on-omlx) |
-| Qwen3.8 INT8 prefill (opt-in) | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | Prompts 20 to 25% faster | [INT8 dense products](#int8-prefill-with-mlxs-dense-products) |
-| Muse Glimmer INT8 prefill (opt-in) | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | Prompts 17 to 24% faster | [INT8 prefill](#int8-prefill-on-muse-glimmer) |
+| Qwen3.8 INT8 prefill (opt-in) | Qwen3.8-27B-OptiQ-4bit, Mac mini (M6, 32 GB) | Prompts 19 to 21% faster | [INT8 dense products](#int8-prefill-with-mlxs-dense-products) |
+| Muse Glimmer INT8 prefill (opt-in) | Muse-Glimmer-1.5-30B-oQ4e, Mac mini (M6, 32 GB) | Prompts 18 to 23% faster | [INT8 prefill](#int8-prefill-on-muse-glimmer) |
 | Qwen4 INT8 prefill (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | Long prompts 10 to 13% faster | [INT8 prefill](#int8-prefill-on-qwen4) |
 | Qwen4 longest prompt | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 97,877 to 107,636 tokens, 27% more than oMLX | [Maximum context](#maximum-usable-context-against-omlx) |
 | Qwen4 with 25% of its experts in memory (opt-in) | Qwen4-35B-A3B-oQ4e-mtp, Mac mini (M6, 32 GB) | 9.5 instead of 22 GB, 25 to 65 tok/s | [Expert streaming](#expert-streaming-on-qwen4) |
@@ -124,12 +124,12 @@ MLX has its own INT8 path for dense products, which oiu adds to the pinned MLX w
 
 | Model | Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
 |---|---|---|---|---|
-| Qwen3.8-27B-OptiQ-4bit | 1,232 to 1,495 | 4.34 to 5.02 s | 3.39 to 3.92 s | -22% |
-| Qwen3.8-27B-OptiQ-4bit | 4,162 to 4,165 | 14.20 to 14.45 s | 10.85 s | -24 to -25% |
-| Qwen3.8-27B-OptiQ-4bit | 20,208 to 20,292 | 71.31 to 71.92 s | 56.52 to 56.83 s | -20 to -21% |
-| Qwen3.5-9B-OptiQ-4bit | 1,379 to 1,495 | 1.49 to 1.62 s | 1.09 to 1.18 s | -27% |
-| Qwen3.5-9B-OptiQ-4bit | 4,015 to 4,165 | 4.17 to 4.35 s | 3.08 to 3.11 s | -25 to -29% |
-| Qwen3.5-9B-OptiQ-4bit | 21,098 to 21,424 | 24.27 to 24.92 s | 18.10 to 18.42 s | -25 to -26% |
+| Qwen3.8-27B-OptiQ-4bit | 1,362 to 1,444 | 4.73 to 4.83 s | 3.77 to 3.84 s | -20 to -21% |
+| Qwen3.8-27B-OptiQ-4bit | 4,377 to 5,369 | 13.92 to 17.13 s | 11.03 to 13.58 s | -21% |
+| Qwen3.8-27B-OptiQ-4bit | 21,133 | 71.95 s | 58.44 s | -19% |
+| Qwen3.5-9B-OptiQ-4bit | 1,362 to 1,444 | 1.29 to 1.36 s | 1.04 to 1.08 s | -19 to -21% |
+| Qwen3.5-9B-OptiQ-4bit | 4,377 to 5,369 | 3.87 to 4.80 s | 3.03 to 3.74 s | -22% |
+| Qwen3.5-9B-OptiQ-4bit | 21,133 | 20.46 s | 16.48 s | -19% |
 
 The change in the numbers of the model, by teacher forcing over 4,000 prompt and 128 answer tokens. The limits come from the difference between chunks of 512 and 2,048 tokens:
 
@@ -286,17 +286,17 @@ Against oMLX on Muse-Glimmer-1.5-30B-oQ4e, without drafts and without oMLX's ima
 
 | Request | oiu | oMLX |
 |---|---|---|
-| Story | 9.0 to 9.1 tok/s | 8.9 to 9.0 tok/s |
-| Paragraph | 8.8 to 9.0 tok/s | 8.9 tok/s |
-| Copy | 8.7 to 8.8 tok/s | 8.7 to 8.8 tok/s |
-| Time to the first token, prompt of 4,169 tokens | 13.2 to 13.6 s | 17.2 to 18.8 s |
-| Time to the first token, prompt of 18,922 tokens | 66.8 to 72.4 s | 85.8 to 87.9 s |
-| Time to the first token, second turn of the agent session | 4.8 to 5.3 s | 4.4 to 4.5 s |
+| Story | 9.1 tok/s | 8.9 to 9.0 tok/s |
+| Paragraph | 9.0 tok/s | 8.9 tok/s |
+| Copy | 8.9 tok/s | 8.7 to 8.8 tok/s |
+| Time to the first token, prompt of 4,169 tokens | 12.6 to 12.9 s | 17.2 to 18.8 s |
+| Time to the first token, prompt of about 19,000 tokens | 64.1 to 64.7 s | 85.8 to 87.9 s |
+| Time to the first token, second turn of the agent session | 4.5 s | 4.4 to 4.5 s |
 | Footprint after the long prompt | 17 GB | 17 GB |
 
 - **Decode is level.** Memory bandwidth limits both programs.
-- **Long prompts are faster in oiu.** The speed of oMLX varies between days by about as much as this difference.
-- **The second turn is 7 to 20% slower in oiu.** oMLX has a prompt kernel for the normalisation of this model that oiu does not have.
+- **Long prompts are faster in oiu.** The speed of both programs varies between days, and their rows come from different days.
+- **The second turn is level.** It adds about 1,150 tokens to the conversation.
 
 ### Prompt steps of large dense models
 
@@ -341,13 +341,13 @@ Muse-Glimmer-1.5-30B-oQ4e with Meta's draft model `Muse-Glimmer-1.5-30B-assistan
 
 ### INT8 prefill on Muse Glimmer
 
-`int8_prefill` runs the [large dense products](#int8-prefill-with-mlxs-dense-products) of Muse Glimmer with 8-bit activations. MLX's kernel does not read 5-bit weights, so 98 products of the oQ4e checkpoint stay 16-bit. Each row covers two prompts:
+`int8_prefill` runs the [large dense products](#int8-prefill-with-mlxs-dense-products) of Muse Glimmer with 8-bit activations. MLX's kernel does not read 5-bit weights, so 98 products of the oQ4e checkpoint stay 16-bit. Each row covers one or two prompts:
 
 | Prompt tokens | 16-bit prefill | `int8_prefill` | Change |
 |---|---|---|---|
-| 1,276 to 1,542 | 4.07 to 5.45 s | 3.37 to 4.30 s | -17 to -21% |
-| 3,801 to 3,849 | 13.36 to 13.72 s | 10.38 to 10.45 s | -22 to -24% |
-| 18,319 to 18,683 | 62.24 to 62.54 s | 48.25 to 48.52 s | -22 to -23% |
+| 1,400 to 1,430 | 4.16 to 4.26 s | 3.40 s | -18 to -20% |
+| 4,115 to 4,946 | 12.48 to 15.42 s | 9.83 to 11.95 s | -21 to -23% |
+| 18,976 | 60.59 s | 47.15 s | -22% |
 
 The change in the numbers of the model, by teacher forcing over 4,000 prompt and 128 answer tokens:
 
@@ -492,16 +492,16 @@ The drafters of Qwen3.5 and Qwen3.8 keep separate projections. Fusing them, as `
 
 ## What the speed patches gain
 
-A build with only the required patches (`make PATCH_SET=required build`) against the normal build, on the Mac mini (M6, 32 GB). The long prompts are 22,358 tokens on Qwen4 and 8,450 on Qwen3.8, both in steps of 2,048 tokens. The normal build of Qwen3.8 uses 3 drafts per step:
+A build with only the required patches (`make PATCH_SET=required build`) against the normal build, on the Mac mini (M6, 32 GB). The long prompts are 22,358 tokens on Qwen4 and 21,133 on Qwen3.8, both in steps of 2,048 tokens. The normal build of Qwen3.8 uses 3 drafts per step:
 
 | Model | Build | Story | Paragraph | Copy | Story, temperature 0.7 | Long prompt |
 |---|---|---|---|---|---|---|
 | Qwen4-35B-A3B | required only | 55.5 | 53.7 | 62.6 | 50.8 | 1,186 tok/s |
 | Qwen4-35B-A3B | all patches | 55.3 | 61.0 | 129.8 | 50.8 | 1,589 tok/s |
-| Qwen3.8-27B | required only | 12.1 | 12.2 | 12.9 | 11.8 | 250 tok/s |
-| Qwen3.8-27B | all patches | 14.7 | 17.0 | 15.3 | 18.0 | 249 tok/s |
+| Qwen3.8-27B | required only | 12.1 | 12.2 | 12.9 | 11.8 | 281 tok/s |
+| Qwen3.8-27B | all patches | 14.7 | 17.0 | 15.3 | 18.0 | 296 tok/s |
 
-On Qwen4, long prompts are 34% faster and a copy decodes twice as fast. On Qwen3.8, decoding is 18 to 53% faster, mostly because more drafts per step work, and prompts do not change.
+On Qwen4, long prompts are 34% faster and a copy decodes twice as fast. On Qwen3.8, decoding is 18 to 53% faster, mostly because more drafts per step work, and long prompts are 6% faster.
 
 ## Long contexts with 16-bit and 8-bit caches
 
