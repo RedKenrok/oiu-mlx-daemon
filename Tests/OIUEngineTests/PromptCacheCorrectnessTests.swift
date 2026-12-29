@@ -309,10 +309,22 @@ struct PromptCacheCorrectnessTests {
         let red = try imageRequest(red: 1, blue: 0)
         let first = try await answer(red)
         #expect(try await isLoaded())
+
+        // macOS counts freed memory late. When the older conversation was enough, nothing else leaves.
+        _ = try await answer(Self.request(Self.question))
+        let started: ContinuousClock.Instant = .now
+        let (error, facts) = await engine.runtime.checkSystemHeadroom(
+            for: try engine.renderer.render(Self.request(Self.otherQuestion)), key: nil,
+            availableBytes: { started.duration(to: .now) < .milliseconds(300) ? 0 : 1 << 40 },
+            stopPendingWrites: { false })
+        #expect(error == nil)
+        #expect(facts.holdsImageEncoder)
+        #expect(!facts.latestTokens.isEmpty)
         #expect(try await check(imageRequest(red: 0, blue: 1)).holdsImageEncoder)
         #expect(try await isLoaded())
         #expect(try await check(Self.request(Self.question)).holdsImageEncoder == false)
         #expect(try await isLoaded() == false)
+        await engine.releaseCaches()
         #expect(try await answer(red) == first)
         #expect(try await isLoaded())
     }

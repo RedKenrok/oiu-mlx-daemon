@@ -415,9 +415,9 @@ struct MemoryPressureTests {
         #expect(cache.entries.map(\.tokens.count) == [40])
     }
 
-    /// A new conversation that shares only a few tokens with the last one may push it out, but the next turn of a conversation keeps its own entry.
-    @Test func aFewSharedTokensDoNotKeepAConversation() {
-        /// A cache with one conversation of 256 tokens, the step in which a cache grows, so that it holds no unused rows.
+    /// A new conversation that shares a start with the last one may push it out when it only fits that way, but the next turn of a conversation keeps its own entry, also when that entry holds a long answer.
+    @Test func aSharedStartDoesNotKeepAConversation() throws {
+        /// A cache with one conversation: a prompt of 156 tokens and an answer of 100. A cache grows in steps of 256 tokens, so it holds no unused rows.
         func cacheWithOneConversation() -> PromptCache {
             let cache = PromptCache(budget: Int.max)
             let attention = KVCacheSimple()
@@ -426,39 +426,43 @@ struct MemoryPressureTests {
             eval(attention.state)
             let entry = PromptCache.Entry(layers: [attention])
             entry.tokens = Array(0..<256)
+            entry.resumeLength = 156
             cache.store(entry)
             return cache
         }
-        let other = Array(0..<2) + Array(500..<700)
-        let next = Array(0..<300)
+        let few = Array(0..<2) + Array(500..<700)
+        let many = Array(0..<100) + Array(500..<700)
+        let next = Array(0..<160) + Array(500..<540)
         let bytes = cacheWithOneConversation().entries[0].bytes
+        let perToken = bytes / 256
 
-        #expect(cacheWithOneConversation().makeRoom(for: other, bytes: bytes / 2) == 1)
-        #expect(cacheWithOneConversation().makeRoom(for: other, bytes: bytes) == 0)
-        #expect(cacheWithOneConversation().makeRoom(for: next, bytes: bytes / 2) == 0)
-        #expect(cacheWithOneConversation().makeRoom(for: other, answerTokens: 0, limit: 300) == 1)
-        #expect(cacheWithOneConversation().makeRoom(for: other, answerTokens: 0, limit: 150) == 0)
-        #expect(cacheWithOneConversation().makeRoom(for: next, answerTokens: 0, limit: 280) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: few, bytes: bytes / 2) == 1)
+        #expect(cacheWithOneConversation().makeRoom(for: few, bytes: bytes) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: next, bytes: bytes / 8) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: few, answerTokens: 0, limit: 300) == 1)
+        #expect(cacheWithOneConversation().makeRoom(for: few, answerTokens: 0, limit: 150) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: next, answerTokens: 0, limit: 220) == 0)
 
-        /// Whether a prompt is refused, and how many conversations are left, when `available` bytes are free next to the margin.
-        func check(_ prompt: [Int], available: Int) -> (isRefused: Bool, left: Int) {
+        /// What a prompt needs in tokens, with and without the conversation in memory, and whether the conversation should leave when `available` tokens fit next to the margin.
+        func check(_ prompt: [Int], available: Int) throws -> [Int] {
             let cache = cacheWithOneConversation()
             let governor = EngineMemoryGovernor(
                 backedTableBytes: 0, cacheBudgetBytes: Int.max, residentTokenLimit: nil, memoryGuard: .balanced,
                 workingSetBytes: nil)
-            let error = governor.checkSystemHeadroomAndShed(
-                prompt: RenderedPrompt(tokens: prompt, primedReasoning: false), key: nil, cache: cache,
-                hasDrafter: false, snapshotInterval: 0,
-                availableBytes: {
-                    MemoryBudget.margin + available + bytes - cache.entries.reduce(0) { $0 + $1.bytes }
-                })
-            return (error != nil, cache.entries.count)
+            let need = try #require(
+                governor.systemNeed(
+                    of: RenderedPrompt(tokens: prompt, primedReasoning: false), key: nil, cache: cache,
+                    hasDrafter: false, snapshotInterval: 0))
+            let leaves = governor.shouldEvictLatest(
+                for: need, available: MemoryBudget.margin + available * perToken, cache: cache)
+            return [need.bytes / perToken, need.bytesWithoutReuse / perToken, leaves ? 1 : 0]
         }
-        let perToken = bytes / 256
-        #expect(check(other, available: 210 * perToken) == (false, 1))
-        #expect(check(other, available: 10 * perToken) == (false, 0))
-        // The next turn needs all of its own entry, so leaving it out does not help.
-        #expect(check(next, available: 20 * perToken) == (true, 1))
+        // A copy of the shared start counts once.
+        #expect(try check(few, available: 0) == [202, 202, 1])
+        #expect(try check(many, available: 44) == [300, 300, 1])
+        // It would not fit without the conversation either.
+        #expect(try check(many, available: 43) == [300, 300, 0])
+        #expect(try check(next, available: 30) == [40, 200, 0])
     }
 
     /// The counters of an 8 GB M1 with Qwen3.5-0.8B loaded, from `vm_stat`. With the old reserve

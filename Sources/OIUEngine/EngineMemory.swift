@@ -215,8 +215,6 @@ public final class EngineMemoryGovernor {
     var holdsImageEncoder = false
     /// Whether some experts of the model stay on the SSD now.
     var streamsExperts: Bool { experts?.isStreaming ?? false }
-    /// The bytes that the last request refused by `checkSystemHeadroomAndShed` was short of.
-    private(set) var missingSystemBytes = 0
     /// Current MLX buffer-pool limit computed after warm-up.
     private(set) var bufferPoolLimitBytes: Int = 0
     /// Last valid measurement of target-model KV growth per token, retained after eviction.
@@ -401,52 +399,45 @@ public final class EngineMemoryGovernor {
             neededMB: (neededBytes + MemoryBudget.margin) >> 20, availableMB: mostAvailable >> 20)
     }
 
-    /// Question 1 (exact, inside `EngineActor`): checks whether `prompt` fits in available system
-    /// headroom, moving cold caches and then the latest cache (unless continued) out of memory
-    /// before refusing with HTTP 503 `insufficient_memory`.
-    func checkSystemHeadroomAndShed(
-        prompt: RenderedPrompt,
-        key: String?,
-        cache: PromptCache,
-        hasDrafter: Bool,
-        snapshotInterval: Int,
-        availableBytes: () -> Int? = { nil },
-        stopPendingWrites: () -> Bool = { false }
-    ) -> APIError? {
+    /// The memory that a request needs from the system.
+    struct SystemNeed {
+        /// The bytes to add when the request reuses what the cache holds now.
+        var bytes: Int
+        /// The bytes to add when it reads the whole prompt.
+        var bytesWithoutReuse: Int
+        /// What the request found in the cache.
+        var decision: PromptCache.Decision
+    }
+
+    /// Question 1 (exact, inside `EngineActor`): what `prompt` needs from the system, or nil before the first request has measured the model. `EngineActor.checkSystemHeadroom` frees memory until it fits or refuses with HTTP 503 `insufficient_memory`.
+    func systemNeed(
+        of prompt: RenderedPrompt, key: String?, cache: PromptCache, hasDrafter: Bool, snapshotInterval: Int
+    ) -> SystemNeed? {
         recordMeasurements(from: cache)
-        for attempt in 0..<3 {
-            let plan = cache.plan(
-                for: prompt, key: key, snapshotInterval: snapshotInterval,
-                maxOptionalSnapshotBytes: cache.budget / 2, preferringDrafter: hasDrafter)
-            guard let bytesPerToken = plan.bytesPerToken ?? combinedBytesPerToken else { return nil }
-            guard let available = availableBytes() ?? MemoryBudget.availableBytes(memoryGuard: memoryGuard) else {
-                return nil
-            }
-            let neededBytes = plan.newTokens * bytesPerToken + plan.extraBytes
-            if MemoryBudget.fits(neededBytes: neededBytes, available: available) { return nil }
-            // Two conversations often share only the start of the chat template. Then the request may have to read those few tokens again, because a refusal is worse.
-            let reusesTheLatest = plan.decision == .hit || plan.decision == .branch
-            let fitsWithoutTheLatest = MemoryBudget.fits(
-                neededBytes: prompt.tokens.count * bytesPerToken + plan.extraBytes,
-                available: available + cache.entries.reduce(0) { $0 + $1.bytes })
-            if attempt == 0 || (attempt == 1 && (!reusesTheLatest || fitsWithoutTheLatest)) {
-                let started: ContinuousClock.Instant = .now
-                let count = attempt == 1 ? cache.evictAll() : cache.shed(stoppingWhen: stopPendingWrites)
-                if count > 0 {
-                    log(
-                        String(
-                            format:
-                                "moved %d prompt caches out of memory in %.1f s to fit a request (needed %.1f GB, available %.1f GB)",
-                            count, started.duration(to: .now).secondsDouble,
-                            Double(neededBytes + MemoryBudget.margin) / 1e9, Double(available) / 1e9))
-                }
-                continue
-            }
-            missingSystemBytes = neededBytes + MemoryBudget.margin - available
-            return .insufficientMemory(
-                neededMB: (neededBytes + MemoryBudget.margin) >> 20, availableMB: available >> 20)
+        let plan = cache.plan(
+            for: prompt, key: key, snapshotInterval: snapshotInterval,
+            maxOptionalSnapshotBytes: cache.budget / 2, preferringDrafter: hasDrafter)
+        guard let bytesPerToken = plan.bytesPerToken ?? combinedBytesPerToken else { return nil }
+        let bytesBesideTokens = cache.bytesBesideTokens(
+            for: prompt, snapshotInterval: snapshotInterval, maxOptionalSnapshotBytes: cache.budget / 2)
+        return SystemNeed(
+            bytes: plan.newTokens * bytesPerToken + plan.extraBytes,
+            bytesWithoutReuse: prompt.tokens.count * bytesPerToken + bytesBesideTokens,
+            decision: plan.decision)
+    }
+
+    /// Whether the last conversation should leave memory for a request that does not fit in `available`.
+    ///
+    /// Two conversations often share only the start of the chat template. Then the request reads that start again when it only fits that way. The next turn of the conversation itself keeps it.
+    func shouldEvictLatest(for need: SystemNeed, available: Int, cache: PromptCache) -> Bool {
+        switch need.decision {
+        case .hit: return false
+        case .miss, .disk: return true
+        case .branch:
+            let cached = cache.entries.reduce(0) { $0 + $1.bytes }
+            return MemoryBudget.fits(
+                neededBytes: need.bytesWithoutReuse, available: available + cached + (experts?.releasableBytes ?? 0))
         }
-        return nil
     }
 
     /// Keeps the length of a finished answer for the reservations of later requests.

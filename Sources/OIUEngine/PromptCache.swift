@@ -676,7 +676,7 @@ public final class PromptCache {
     /// Moves entries out of memory, least recently used first, until the tokens they hold
     /// plus the new tokens of `prompt` and its answer fit within `limit`, and returns how many
     /// left. The entry that holds the longest start of the prompt stays, because the request
-    /// continues it, unless the prompt only fits without it.
+    /// continues it. It only leaves when the prompt does not fit otherwise and shares just a start with it.
     ///
     /// The budget in bytes (`cache_memory_mb`) does not see the GPU's limit. Without this, the
     /// cache of a long conversation stays in memory, and a second long conversation then runs
@@ -695,13 +695,17 @@ public final class PromptCache {
             held -= oldest.heldPositions
             moved.append(oldest)
         }
-        if held > limit, let continued, prompt.count + answerTokens <= limit { moved.append(continued.entry) }
+        if held > limit, let (entry, length) = continued, !PromptCache.isNextTurn(entry, at: length),
+            prompt.count + answerTokens <= limit
+        {
+            moved.append(entry)
+        }
         return moveOut(moved)
     }
 
     /// Moves entries out of memory, least recently used first, until they held at least
     /// `bytes`, and returns how many left. The entry that holds the longest start of
-    /// `prompt` stays, because the request continues it, unless only its other tokens make enough room.
+    /// `prompt` stays, because the request continues it. It only leaves when its other tokens are needed to make enough room, and the prompt shares just a start with it.
     ///
     /// The byte budget (`cache_memory_mb`) leaves out the most recent entry and the one a
     /// request is using, and the token limit of a calibration leaves out the snapshots of
@@ -719,7 +723,7 @@ public final class PromptCache {
             freed += oldest.bytes
             moved.append(oldest)
         }
-        if freed < bytes, let (entry, length) = continued {
+        if freed < bytes, let (entry, length) = continued, !PromptCache.isNextTurn(entry, at: length) {
             // The request must then read the shared start again.
             let gained = entry.bytes / entry.tokens.count * (entry.tokens.count - length)
             if freed + gained >= bytes { moved.append(entry) }
@@ -951,7 +955,7 @@ public final class PromptCache {
             reusedTokens = bestDisk.length
         } else if let (entry, length) = bestMemory {
             reusedTokens = length
-            decision = length >= min(entry.resumeLength, entry.tokens.count) ? .hit : .branch
+            decision = PromptCache.isNextTurn(entry, at: length) ? .hit : .branch
         } else {
             decision = .miss
             reusedTokens = 0
@@ -970,17 +974,40 @@ public final class PromptCache {
         case .hit:
             break
         }
-        if snapshotBytes > 0 {
-            let mandatoryPoints = Set(prompt.snapshotPoints.filter { $0 > reusedTokens && $0 < prompt.tokens.count })
-            let allPoints = Engine.snapshotPoints(prompt, after: reusedTokens, interval: snapshotInterval)
-            let optionalCount = allPoints.filter { !mandatoryPoints.contains($0) }.count
-            extraBytes += mandatoryPoints.count * snapshotBytes
-            extraBytes += min(optionalCount * snapshotBytes, maxOptionalSnapshotBytes)
-        }
+        extraBytes += newSnapshotBytes(
+            for: prompt, after: reusedTokens, snapshotInterval: snapshotInterval,
+            maxOptionalSnapshotBytes: maxOptionalSnapshotBytes)
         return Plan(
             decision: decision, reusedTokens: reusedTokens, newTokens: max(prompt.tokens.count - reusedTokens, 0),
             extraBytes: extraBytes, bytesPerToken: perToken, targetBytesPerToken: targetPerToken,
             drafterBytesPerToken: drafterPerToken, snapshotBytes: snapshotBytes)
+    }
+
+    /// The bytes of the snapshots that a request takes while it reads `prompt` after its first `reusedTokens`.
+    private func newSnapshotBytes(
+        for prompt: RenderedPrompt, after reusedTokens: Int, snapshotInterval: Int, maxOptionalSnapshotBytes: Int
+    ) -> Int {
+        let snapshotBytes = recurrentSnapshotBytes
+        guard snapshotBytes > 0 else { return 0 }
+        let mandatoryPoints = Set(prompt.snapshotPoints.filter { $0 > reusedTokens && $0 < prompt.tokens.count })
+        let allPoints = Engine.snapshotPoints(prompt, after: reusedTokens, interval: snapshotInterval)
+        let optionalCount = allPoints.filter { !mandatoryPoints.contains($0) }.count
+        return mandatoryPoints.count * snapshotBytes + min(optionalCount * snapshotBytes, maxOptionalSnapshotBytes)
+    }
+
+    /// The bytes that reading the whole `prompt` takes next to its tokens: the layers that cannot be cut back, and their snapshots.
+    func bytesBesideTokens(
+        for prompt: RenderedPrompt, snapshotInterval: Int, maxOptionalSnapshotBytes: Int
+    ) -> Int {
+        recurrentSnapshotBytes
+            + newSnapshotBytes(
+                for: prompt, after: 0, snapshotInterval: snapshotInterval,
+                maxOptionalSnapshotBytes: maxOptionalSnapshotBytes)
+    }
+
+    /// Whether a request that continues `entry` at `length` takes the entry itself, as the next turn of a conversation does, instead of a copy of its start.
+    private static func isNextTurn(_ entry: Entry, at length: Int) -> Bool {
+        length >= min(entry.resumeLength, entry.tokens.count)
     }
 
     /// The size of one snapshot of the non-trimmable layers, measured from the newest entry and
