@@ -394,13 +394,14 @@ struct PromptCacheCorrectnessTests {
             let cached = try Self.answerLogProbabilities(
                 model: context.model, cache: lease.entry.layers, state: state, from: pos,
                 prompt: prompt, answer: answer, stepSize: 512)
+            #expect(lease.reused > 0, "the follow-up did not continue the cache")
             cache.discard(lease)
             return (Self.difference(reference, cached), noise)
         }
     }
 
     #if !OIU_REQUIRED_PATCHES_ONLY
-        /// Without a head, copies from the conversation keep the answer, and the cache still matches a fresh read afterwards.
+        /// Without a head, copies from the conversation keep the answer, and the next turn that continues the cache matches a fresh read.
         @Test func copiesWithoutAHeadKeepTheAnswerAndTheCache() async throws {
             let directory = try #require(TestCheckpoint.directory)
             let (container, renderer) = try await Self.load()
@@ -439,7 +440,7 @@ struct PromptCacheCorrectnessTests {
                 }
                 let plain = try answer(copyContext: nil)
                 cache.discard(plain.lease)
-                // The conversation holds the answer already, with one token changed, so the model accepts whole copies and a part of one.
+                // The conversation holds the answer already, with one token changed, so the model can also reject a part of a copy.
                 var earlier = plain.tokens
                 earlier[20] = earlier[20] == 5 ? 6 : 5
                 let copies = try answer(copyContext: prompt.tokens.suffix(8) + earlier + prompt.tokens)

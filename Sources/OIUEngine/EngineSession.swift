@@ -275,9 +275,9 @@ extension EngineActor {
                 #if OIU_REQUIRED_PATCHES_ONLY
                     let copying: (any TokenIteratorProtocol)? = nil
                 #else
-                    // A model without a head can still copy from the conversation.
+                    // Without a head, or when the head cannot continue this entry, the request can still copy from the conversation.
                     let copying =
-                        request.logprobs || !copyDrafts || localDrafter != nil
+                        request.logprobs || !copyDrafts || speculative != nil
                         ? nil
                         : try Engine.copyIterator(
                             input: input, entry: localEntry, targetState: targetState,
@@ -1012,13 +1012,13 @@ extension Engine {
                 if existing.count < context.count { existing.extend(context[existing.count...]) }
                 return existing
             }
-            // A match of 6 tokens is enough, because the head or the model must also agree with the first token of a copy.
+            // A match of 6 tokens is enough, because the first token of most copies is checked before the wide step: by the head, or without one by the model.
             let proposer = ContextCopyProposer(context: context, minimumMatch: 6)
             entry.copyProposer = proposer
             return proposer
         }
 
-        /// The iterator for a model without an MTP head or draft model. It writes one token per step, and checks several at once when the answer repeats a part of the conversation.
+        /// The iterator for a request without an MTP head or draft model. It writes one token per step, and checks several at once when the answer repeats a part of the conversation.
         static func copyIterator(
             input: LMInput, entry: PromptCache.Entry, targetState: LMOutput.State?, model: any LanguageModel,
             promptTokens: [Int], copyContext: [Int], parameters: GenerateParameters,

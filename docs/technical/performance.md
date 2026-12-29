@@ -474,7 +474,7 @@ A long run can become much slower when macOS swaps. With 16,000 tokens, the 4B m
 
 ### Checking drafts together under a penalty
 
-`generation_config.json` of Qwen3.5-4B sets a presence penalty of 1.5. oiu checks all drafts of a step with one read from the GPU, also under a penalty. Copies are 3 to 7% faster than with one read per draft, because their steps hold many tokens. The answers are the same.
+`generation_config.json` of Qwen3.5-4B sets a presence penalty of 1.5. With the MTP head, oiu checks all drafts of a step with one read from the GPU, also under a penalty. Copies are 3 to 7% faster than with one read per draft, because their steps hold many tokens. The answers are the same.
 
 ### Drafts with forced tool calls and JSON output
 

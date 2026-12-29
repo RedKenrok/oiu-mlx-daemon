@@ -22,7 +22,7 @@ extension Engine {
     /// it needs a token to predict the next one.
     ///
     /// With an MTP head, the head's cache follows: it reads each part with the model's streams.
-    /// When that fails, the entry drops the head's cache and the request generates without drafts.
+    /// When that fails, the entry drops the head's cache and the request drafts only copies.
     /// After each part it throws the MLX error in `failure`, if there is one.
     /// `betweenParts` runs before each part, when no step of the model runs, and may free memory.
     static func readToSnapshots(
