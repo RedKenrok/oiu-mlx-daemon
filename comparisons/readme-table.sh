@@ -10,6 +10,7 @@
 #
 # Environment overrides:
 #   MODELS       the rows of these models only, such as "qwen4 muse" (default "qwen4 muse mistral")
+#   ROWS         these rows only, such as "omlx omlx-optimised" (default: all rows of a model)
 #   MODELS_DIR   checkpoint parent directory (default $HOME/Code/_models)
 #   TABLE_DIR    where the results go (default comparisons/out/readme-table). Runs add to the results that are there
 set -eu
@@ -43,11 +44,12 @@ heading_of() {
     esac
 }
 
-# Prints the rows of a model. Mistral 5 Nano has one row of oiu, because INT8 prefill and the 8-bit cache do not work for it.
+# Prints the rows of a model. Mistral 5 Nano has no optimised rows, because INT8 prefill and the 8-bit cache do not work for it in either program.
 rows_of() {
+    [ -z "${ROWS:-}" ] || { echo "$ROWS"; return; }
     case $1 in
     mistral) echo "matched omlx" ;;
-    *) echo "matched optimised omlx" ;;
+    *) echo "matched optimised omlx omlx-optimised" ;;
     esac
 }
 
@@ -57,9 +59,11 @@ settings_of() {
     qwen4-matched) echo 'mtp = true' ;;
     qwen4-optimised) printf 'mtp = true\nkv_bits = 8\nint8_prefill = true\n' ;;
     qwen4-omlx) echo '{"a8_prefill_enabled": false, "mtp_enabled": true}' ;;
+    qwen4-omlx-optimised) echo '{"a8_prefill_enabled": true, "mtp_enabled": true, "turboquant_kv_enabled": true, "turboquant_kv_scheme": "affine8", "turboquant_kv_bits": 8}' ;;
     muse-matched) printf 'draft_model = "%s"\n' "$drafter" ;;
     muse-optimised) printf 'draft_model = "%s"\nkv_bits = 8\nint8_prefill = true\n' "$drafter" ;;
     muse-omlx) printf '{"a8_prefill_enabled": false, "skip_vision_encoder": true, "dflash_enabled": true, "dflash_draft_model": "%s"}\n' "$drafter" ;;
+    muse-omlx-optimised) printf '{"a8_prefill_enabled": true, "skip_vision_encoder": true, "dflash_enabled": true, "dflash_draft_model": "%s", "turboquant_kv_enabled": true, "turboquant_kv_scheme": "affine8", "turboquant_kv_bits": 8}\n' "$drafter" ;;
     mistral-matched) echo 'mtp = false' ;;
     mistral-omlx) echo '{"a8_prefill_enabled": false, "mtp_enabled": false, "skip_vision_encoder": true, "moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.35}' ;;
     esac
@@ -72,7 +76,7 @@ prefill_chars=110000
 run_row() { # MODEL ROW speed|context
     settings=$(settings_of "$1" "$2")
     program=oiu
-    [ "$2" != omlx ] || program=omlx
+    case $2 in omlx*) program=omlx ;; esac
     if [ "$3" = context ]; then
         # Longer than any prompt that is tried, so that only the memory decides.
         if [ "$program" = omlx ]; then
@@ -165,13 +169,13 @@ print_section() {
         echo "| Program | Answer | File edit | Prompt of 32k tokens | Next agent turn | Max. context | Memory |"
         echo "|---|---|---|---|---|---|---|"
         for row in $(rows_of "$model"); do
-            case $row in matched) program=oiu ;; optimised) program="oiu, optimised <sup>[1]</sup>" ;; omlx) program=oMLX ;; esac
+            case $row in matched) program=oiu ;; optimised) program="oiu, optimised <sup>[1]</sup>" ;; omlx) program=oMLX ;; omlx-optimised) program="oMLX, optimised <sup>[2]</sup>" ;; esac
             file="$out/$model-$row-speed.jsonl"
             echo "| $program | $(middle "$file" decode story decode_tps "%.1f tps") | $(middle "$file" decode edit decode_tps "%.1f tps") | $(middle "$file" prefill long prefill_seconds "%.1fs") | $(middle "$file" agent_turn 2-test prefill_seconds "%.2fs") | $(context_of "$out/$model-$row-context.jsonl") | $(memory_of "$file") |"
         done
         if [ "$model" = mistral ]; then
             echo
-            echo "Not all experts of Mistral 5 Nano fit in memory, so both programs read the others from the SSD. In oMLX, the share in memory is a fixed setting, here 35%. In oiu, it changes by itself ($(expert_shares) in these runs): oiu keeps as many experts as fit, frees some to read a long prompt in fewer steps, and takes them back after the answer. So its memory changes too."
+            echo "Not all experts of Mistral 5 Nano fit in memory, so both programs read the others from the SSD. In oMLX, the share in memory is a setting, here 35%, and oMLX only frees some of it while it reads a prompt. In oiu, the share changes by itself ($(expert_shares) in these runs): oiu keeps as many experts as fit, frees some to read a long prompt in fewer steps, and takes them back after the answer. So its memory changes too."
         fi
     done
     echo
@@ -183,6 +187,8 @@ print_section() {
         case $model in qwen4) name=Qwen4 ;; *) name="Muse Glimmer" ;; esac
         echo "- **$name** picks the same next token at $(agreement "$results/default.json" "$results/optimised.json") of the places. Only reading the prompt in shorter steps, with the default settings, gives $(agreement "$results/default.json" "$results/rounding.json")."
     done
+    echo
+    echo "<sup>[2]</sup> The same two choices in oMLX: \`a8_prefill_enabled\`, and \`turboquant_kv_enabled\` with the scheme \`affine8\` and 8 bits. oMLX keeps the last layer of the cache in 16 bits. How much its answers change was not measured."
 }
 
 # Builds oiu and oiu-compare from the current checkout.
@@ -208,5 +214,5 @@ speed)
 answers) compare_answers ;;
 context) run_rows context ;;
 table) print_section ;;
-*) sed -n '4,14p' "$0" >&2; exit 1 ;;
+*) sed -n '4,15p' "$0" >&2; exit 1 ;;
 esac

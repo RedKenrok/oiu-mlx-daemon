@@ -20,7 +20,8 @@
 #   DECODE_CHANGES      optional jq filter for the decode prompts, such as '.reasoning_effort = "low"'
 #   OMLX_PORT           TCP port for temporary oMLX server (default 8010)
 #   OMLX_MODEL_SETTINGS JSON object of oMLX model settings (default {"a8_prefill_enabled": false}, which
-#                       keeps INT8 activation prefill off)
+#                       keeps INT8 activation prefill off). Everything else has the default of oMLX, also when the
+#                       user saved other settings for this model
 #   SERVER_LOG_FILE     when set, the log lines about memory, experts and errors are added to this file
 #   TOKENIZER_FILE      when set, the tokenizer.json that oiu derives for the checkpoint is copied to this file
 #   MEASURE             speed (default), or context for the longest prompt that gets an answer. The program must accept
@@ -102,7 +103,7 @@ omlx_backup="$HOME/.omlx/oiu-bench-backup"
 # Keeps the lines that explain a run. The whole server log goes away with the temporary folder.
 save_server_log() {
     [ -n "${SERVER_LOG_FILE:-}" ] && [ -f "$work/server-$run.log" ] || return 0
-    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "experts per layer|expert offload|MoE offload|memory guard|forced to SSD|error" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
+    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "experts per layer|expert offload|MoE offload|memory guard|forced to SSD|error|A8 |KV cache compression|cache layers" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
 }
 
 stop_server() {
@@ -185,9 +186,9 @@ if [ "$program" = "omlx" ]; then
     touch "$HOME/.omlx/oiu-run.lock"
     omlx_backed_up=1
     ln -s "$model_path" "$work/models/$model"
-    # INT8 activation prefill is off by default, so the comparison uses exact prompt math.
+    # Only these settings count. The ones that the user saved for this model, such as a compressed cache, must not change the comparison.
     jq --arg model "$model" --argjson settings "$omlx_model_settings" \
-        '.models[$model] = ((.models[$model] // {}) + $settings)' \
+        '.models[$model] = $settings' \
         "$omlx_backup/model_settings.json" > "$HOME/.omlx/model_settings.json"
     program_version=$(omlx --version 2>&1 | tail -1)
 else
