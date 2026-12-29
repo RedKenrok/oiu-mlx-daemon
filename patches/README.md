@@ -100,6 +100,7 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [mistral/index-key-token-ranges](mlx-swift-lm/mistral/index-key-token-ranges.md) | [MIT](LICENSE-MIT) | Lets the SSD cache store the index keys of Mistral 5 Nano in blocks of tokens. |
 | [mistral/reasoning-tags](mlx-swift-lm/mistral/reasoning-tags.md) | [MIT](LICENSE-MIT) | Splits the reasoning of Mistral 5 Nano from its answer. |
 | [mistral/convolution-history-copy](mlx-swift-lm/mistral/convolution-history-copy.md) | [MIT](LICENSE-MIT) | Frees the input of a prompt step after each recurrent layer of Mistral 5 Nano, about 2 MB per token. |
+| [qwen35/symbolic-causal-mask](mlx-swift-lm/qwen35/symbolic-causal-mask.md) | [MIT](LICENSE-MIT) | Passes the causal mask of the vision versions of Qwen3.5 and Qwen3.8 by name, so the attention kernel does not read an array. |
 
 ## mlx
 
