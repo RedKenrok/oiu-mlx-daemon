@@ -496,9 +496,7 @@ public actor OpenAIResponsesResponse: GenerationResponse {
 
     /// Sends SSE headers, `response.created`, and `response.in_progress` immediately after admission.
     public func start() async {
-        await writer.head(
-            status: 200,
-            headers: [("content-type", "text/event-stream"), ("cache-control", "no-cache")])
+        await writer.startEventStream()
         let initial = responseObject(
             status: "in_progress", output: [], incompleteDetails: .null, usage: .null, error: .null)
         await sendEvent("response.created", fields: ["response": initial])
@@ -507,13 +505,7 @@ public actor OpenAIResponsesResponse: GenerationResponse {
 
     /// Sends SSE keep-alive comments every `interval` while the request waits in the queue or reads a long prompt.
     public func keepAlive(interval: Duration = .seconds(15), pollInterval: Duration = .seconds(5)) async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: pollInterval)
-            if Task.isCancelled { return }
-            if await writer.lastWrite.duration(to: .now) >= interval {
-                await writer.body(": waiting\n\n")
-            }
-        }
+        await writer.keepAliveWithComments(interval: interval, pollInterval: pollInterval)
     }
 
     /// Converts one engine event into Responses output items or streaming deltas.
@@ -740,13 +732,7 @@ public actor OpenAIResponsesResponse: GenerationResponse {
             openItemText = piece
             openItemLogprobs = includeLogprobs ? logprobs : []
             if stream {
-                let initialItem: OrderedJSON = .object([
-                    "id": .string(itemID),
-                    "type": "message",
-                    "role": "assistant",
-                    "status": "in_progress",
-                    "content": .array([]),
-                ])
+                let initialItem = messageItem(id: itemID, status: "in_progress", content: [])
                 var initialPart: OrderedObject = ["type": "output_text", "text": "", "annotations": .array([])]
                 if includeLogprobs {
                     initialPart["logprobs"] = .array([])
@@ -831,13 +817,7 @@ public actor OpenAIResponsesResponse: GenerationResponse {
                 partObject["logprobs"] = .array(logprobs.map(\.json))
             }
             let part: OrderedJSON = .object(partObject)
-            let completedItem: OrderedJSON = .object([
-                "id": .string(itemID),
-                "type": "message",
-                "role": "assistant",
-                "status": "completed",
-                "content": .array([part]),
-            ])
+            let completedItem = messageItem(id: itemID, status: "completed", content: [part])
             if stream {
                 var doneFields: OrderedObject = [
                     "item_id": .string(itemID),
@@ -895,21 +875,9 @@ public actor OpenAIResponsesResponse: GenerationResponse {
         nextOutputIndex += 1
         let itemID = "msg_" + randomHex(24)
         let part: OrderedJSON = .object(["type": "output_text", "text": "", "annotations": .array([])])
-        let completedItem: OrderedJSON = .object([
-            "id": .string(itemID),
-            "type": "message",
-            "role": "assistant",
-            "status": "completed",
-            "content": .array([part]),
-        ])
+        let completedItem = messageItem(id: itemID, status: "completed", content: [part])
         if stream {
-            let initialItem: OrderedJSON = .object([
-                "id": .string(itemID),
-                "type": "message",
-                "role": "assistant",
-                "status": "in_progress",
-                "content": .array([]),
-            ])
+            let initialItem = messageItem(id: itemID, status: "in_progress", content: [])
             await sendEvent(
                 "response.output_item.added",
                 fields: ["output_index": .int(outputIndex), "item": initialItem])
@@ -918,6 +886,17 @@ public actor OpenAIResponsesResponse: GenerationResponse {
                 fields: ["output_index": .int(outputIndex), "item": completedItem])
         }
         finishedOutput.append(completedItem)
+    }
+
+    /// Builds an assistant `message` output item.
+    private func messageItem(id: String, status: String, content: [OrderedJSON]) -> OrderedJSON {
+        .object([
+            "id": .string(id),
+            "type": "message",
+            "role": "assistant",
+            "status": .string(status),
+            "content": .array(content),
+        ])
     }
 
     /// Builds a top-level OpenAI `response` JSON object with consistent fields.

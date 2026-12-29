@@ -1,47 +1,98 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 6098fda..5af2666 100644
+index fb0a6bc..8f2e36c 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -803,11 +803,19 @@ private final class Qwen4ExpQSAIndexer: Module {
+@@ -417,11 +417,15 @@ private enum Qwen4ExpRotary {
+ }
+ 
+ private final class Qwen4ExpRotaryEmbedding {
++    let dimensions: Int
++    let base: Float
+     let rope: RoPE
+     let mrope: Qwen4ExpMRoPE
+ 
+     init(_ args: Qwen4ExpTextConfiguration) {
+         let dimensions = Int(Float(args.headDim) * args.partialRotaryFactor)
++        self.dimensions = dimensions
++        self.base = args.ropeTheta
+         rope = RoPE(dimensions: dimensions, base: args.ropeTheta)
+         mrope = Qwen4ExpMRoPE(
+             dimensions: dimensions, base: args.ropeTheta, sections: args.mropeSection)
+@@ -799,6 +803,52 @@ private final class Qwen4ExpQSAIndexer: Module {
          return (queries, pooled, offset, kvLength)
      }
  
--    /// The top-k blocks a prompt step reads, for ``qwen4ExpBlockSparseAttention``, or `nil` when
--    /// every visible token fits in the budget (or the prompt attention kernel is unavailable).
 +    /// Which prompt-step block-selection kernel layout `promptBlocks` produces.
 +    enum PromptBlockMode {
-+        case portable
 +        case simdgroup
 +    }
 +
 +    /// The top-k blocks a prompt step reads, or `nil` when every visible token fits in the
-+    /// budget (or the prompt attention kernel is unavailable). With `.simdgroup`, they are the
-+    /// sorted blocks ``qwen4ExpSimdgroupBlockAttention`` reads; otherwise the blocks of
-+    /// ``qwen4ExpBlockSparseAttention``.
-     func promptBlocks(
-         _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
--        rotary position: Qwen4ExpRotary
-+        rotary position: Qwen4ExpRotary, mode: PromptBlockMode = .portable
-     ) -> (topBlocks: MLXArray, offset: Int)? {
-         guard case .cacheOffset = position else { return nil }
-         let B = x.dim(0)
-@@ -837,6 +845,12 @@ private final class Qwen4ExpQSAIndexer: Module {
-             queries = rotary(
-                 qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
-         }
-+        if mode == .simdgroup {
-+            let scores = qwen4ExpSimdgroupBlockScores(queries: queries[0], keys: pooled[0])
-+            let top = qwen4ExpSimdgroupBlockTopK(
-+                scores, picks: Swift.min(blockTopK, kvLength / r), first: offset, ratio: r)
-+            return (stopGradient(top), offset)
++    /// budget. The blocks
++    /// are sorted, for ``qwen4ExpSimdgroupBlockAttention``.
++    func promptBlocks(
++        _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
++        rotary position: Qwen4ExpRotary, mode: PromptBlockMode
++    ) -> (topBlocks: MLXArray, offset: Int)? {
++        guard case .cacheOffset = position else { return nil }
++        let B = x.dim(0)
++        let S = x.dim(1)
++        let r = compressRatio
++        let qk = projected ?? indexQKProj(x)
++        let split = heads * headDim
++        var rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
++        let offset = cache.offset
++        rawK = cache.append(rawK, positions: nil)
++        let kvLength = rawK.dim(1)
++        if kvLength <= tokenBudget {
++            return nil
 +        }
-         guard
-             qwen4ExpSupportsPromptIndexerTopK(
-                 queries: queries[0], pooled: pooled[0], topK: blockTopK)
-@@ -1032,6 +1046,25 @@ private final class Qwen4ExpAttention: Module {
-         var queries: MLXArray
-         var keys: MLXArray
-         if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
++        let pooled = cache.pooledBlocks(ratio: r) { pool($0, first: $1, starts: $2) }
++        let rotaryDim = rotary.dimensions
++        let queries: MLXArray
++        if qwen4ExpSupportsPromptAttentionPrep(
++            dtype: qk.dtype, headDim: headDim, rotaryDim: rotaryDim, normWeight: qLayerNorm.weight)
++        {
++            queries = qwen4ExpPromptAttentionPrepK(
++                qk[.ellipsis, ..<split], normWeight: qLayerNorm.weight, eps: qLayerNorm.eps,
++                heads: heads, headDim: headDim, rotaryDim: rotaryDim, ropeBase: rotary.base,
++                offset: offset)
++        } else {
++            let q = qk[.ellipsis, ..<split].reshaped(B, S, heads, headDim)
++            queries = rotary(
++                qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
++        }
++        let scores = qwen4ExpSimdgroupBlockScores(queries: queries[0], keys: pooled[0])
++        let top = qwen4ExpSimdgroupBlockTopK(
++            scores, picks: Swift.min(blockTopK, kvLength / r), first: offset, ratio: r)
++        return (stopGradient(top), offset)
++    }
++
+     /// The blocks a few decoded tokens of one row read, for ``qwen4ExpQSADecodeAttention``, or
+     /// `nil` when the causal mask is enough.
+     func decodeBlocks(
+@@ -972,18 +1022,74 @@ private final class Qwen4ExpAttention: Module {
+         }
+ 
+         let projected = inputProjection(x, projections)
+-        let qSplit = (projected?[0] ?? qProj(x)).reshaped(B, S, heads, -1)
+-            .split(parts: 2, axis: -1)
+-        let gate = qSplit[1].reshaped(B, S, -1)
+-        var queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
+-        var keys = kNorm((projected?[1] ?? kProj(x)).reshaped(B, S, kvHeads, -1))
+-            .transposed(0, 2, 1, 3)
++        let qRaw = projected?[0] ?? qProj(x)
++        let kRaw = projected?[1] ?? kProj(x)
+         let values = (projected?[2] ?? vProj(x)).reshaped(B, S, kvHeads, -1)
+             .transposed(0, 2, 1, 3)
+ 
+         let offset = kvCache?.ropeOffset
+-        queries = rotary(queries, position, offset: offset)
+-        keys = rotary(keys, position, offset: offset)
++        let gate: MLXArray
++        var queries: MLXArray
++        var keys: MLXArray
++        if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
 +            case .scalar(let scalarOffset) = offset ?? .scalar(0),
 +            Qwen4PromptKernels.enabled.contains(.attention),
 +            qNorm.groupSize == nil, kNorm.groupSize == nil,
@@ -60,16 +111,18 @@ index 6098fda..5af2666 100644
 +            queries = prepared.queries
 +            keys = prepared.keys
 +            gate = qRaw.reshaped(B, S, heads, -1)[.ellipsis, headDim...].reshaped(B, S, -1)
-+        } else if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
-             case .scalar(let scalarOffset) = offset ?? .scalar(0),
-             qwen4ExpSupportsPromptAttentionPrep(
-                 dtype: qRaw.dtype, headDim: headDim, rotaryDim: rotary.dimensions,
-@@ -1058,6 +1091,36 @@ private final class Qwen4ExpAttention: Module {
-         }
- 
-         let futureBlockCount = ((kvCache?.offset ?? 0) + S) / indexer.compressRatio
-+        // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than both MLX
-+        // and the generic portable kernels below.
++        } else {
++            let qSplit = qRaw.reshaped(B, S, heads, -1).split(parts: 2, axis: -1)
++            gate = qSplit[1].reshaped(B, S, -1)
++            queries = qNorm(qSplit[0]).transposed(0, 2, 1, 3)
++            keys = kNorm(kRaw.reshaped(B, S, kvHeads, -1)).transposed(0, 2, 1, 3)
++            queries = rotary(queries, position, offset: offset)
++            keys = rotary(keys, position, offset: offset)
++        }
++
++        let futureBlockCount = ((kvCache?.offset ?? 0) + S) / indexer.compressRatio
++        // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than MLX.
++        // A longer cache uses ``Qwen4ExpSparseAttention`` below.
 +        let useSimdgroupAttention =
 +            S > qwen4ExpKernelRows && B == 1 && Qwen4PromptKernels.enabled.contains(.attention)
 +            && indexer.headDim % 16 == 0
@@ -98,9 +151,121 @@ index 6098fda..5af2666 100644
 +                blocks: picked.topBlocks, first: picked.offset, scale: scale)
 +            return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
 +        }
-         if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
-             let indexerCache,
+ 
+         if S <= qwen4ExpKernelRows, B == 1, let indexerCache,
              let cache = kvCache as? KVCacheSimple,
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttention.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttention.swift
+new file mode 100644
+index 0000000..f4ae901
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttention.swift
+@@ -0,0 +1,106 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++
++/// The kernel that prepares the queries of the Qwen4 indexer in a prompt step: RMSNorm, partial
++/// RoPE and the transpose of the heads.
++private final class AttentionPromptKernels: Sendable {
++    static let shared = AttentionPromptKernels()
++
++    let attentionPrep: MLXFast.MLXFastKernel
++
++    private init() {
++        attentionPrep = MLXFast.metalKernel(
++            name: "qwen4_exp_prompt_attn_prep_k",
++            inputNames: ["k_in", "norm_w", "params", "fparams"],
++            outputNames: ["k_out"],
++            source: attentionPrepKSource,
++            header: mlxOperationsHeader)
++    }
++}
++
++/// One simdgroup (32 threads) per (token, head) for the indexer queries:
++/// reads `[S, H, D]`, applies RMSNorm + non-traditional half-split partial RoPE, and writes
++/// transposed `[H, S, D]`.
++private let attentionPrepKSource = """
++        constexpr int HALF_ROPE = RD / 2;
++        constexpr int N = D / 32;
++        const uint lane = thread_index_in_simdgroup;
++        const int h = thread_position_in_grid.x / 32;
++        const int t = thread_position_in_grid.y;
++        const int S = params[0];
++        const int offset = params[1];
++        const float eps = fparams[0];
++        const float log2_base = fparams[1];
++
++        const device T* src = k_in + ((long)t * H + h) * D;
++        device T* dst = k_out + ((long)h * S + t) * D;
++
++        float vals[N];
++        float ss = 0.0f;
++        for (int i = 0; i < N; i++) {
++            const int d = lane + i * 32;
++            float x = static_cast<float>(src[d]);
++            vals[i] = x;
++            ss += x * x;
++        }
++        ss = simd_sum(ss);
++        const float inv_rms = metal::precise::rsqrt(ss / float(D) + eps);
++
++        threadgroup float normed[D];
++        for (int i = 0; i < N; i++) {
++            const int d = lane + i * 32;
++            normed[d] = static_cast<float>(
++                static_cast<T>(vals[i] * inv_rms * static_cast<float>(norm_w[d])));
++        }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++
++        const float pos = float(offset + t);
++        for (int i = 0; i < N; i++) {
++            const int d = lane + i * 32;
++            if (d < HALF_ROPE) {
++                const float inv_freq = metal::fast::exp2(-log2_base * (float(2 * d) / float(RD)));
++                const float angle = pos * inv_freq;
++                const float c = metal::cos(angle);
++                const float s = metal::sin(angle);
++                const float x1 = normed[d];
++                const float x2 = normed[d + HALF_ROPE];
++                dst[d] = static_cast<T>(x1 * c - x2 * s);
++                dst[d + HALF_ROPE] = static_cast<T>(x2 * c + x1 * s);
++            } else if (d >= RD) {
++                dst[d] = static_cast<T>(normed[d]);
++            }
++        }
++    """
++
++/// Whether ``qwen4ExpPromptAttentionPrepK(_:normWeight:eps:heads:headDim:rotaryDim:ropeBase:offset:)``
++/// supports these dimensions.
++func qwen4ExpSupportsPromptAttentionPrep(
++    dtype: DType, headDim: Int, rotaryDim: Int, normWeight: MLXArray
++) -> Bool {
++    guard Qwen4PromptKernels.enabled.contains(.attention) else { return false }
++    return runsDecodeKernels(dtype) && normWeight.dtype == dtype && normWeight.size == headDim
++        && headDim >= 32 && headDim % 32 == 0 && headDim <= 512
++        && rotaryDim >= 2 && rotaryDim <= headDim && rotaryDim % 2 == 0
++}
++
++/// Fused RMSNorm + partial RoPE + transpose for a prompt step `[1, S, H * D]`.
++/// Returns `[1, H, S, D]`.
++func qwen4ExpPromptAttentionPrepK(
++    _ input: MLXArray, normWeight: MLXArray, eps: Float, heads: Int, headDim: Int,
++    rotaryDim: Int, ropeBase: Float, offset: Int
++) -> MLXArray {
++    let tokens = input.dim(1)
++    return AttentionPromptKernels.shared.attentionPrep(
++        [
++            input, normWeight, MLXArray([Int32(tokens), Int32(offset)]),
++            MLXArray([eps, log2(ropeBase)]),
++        ],
++        template: [("T", input.dtype), ("H", heads), ("D", headDim), ("RD", rotaryDim)],
++        grid: (32 * heads, tokens, 1),
++        threadGroup: (32, 1, 1),
++        outputShapes: [[1, heads, tokens, headDim]],
++        outputDTypes: [input.dtype])[0]
++}
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionSimdgroup.swift
 new file mode 100644
 index 0000000..5443a6e
@@ -896,10 +1061,10 @@ index 93b354d..a7aff0b 100644
          var result: [String] = []
 diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
 new file mode 100644
-index 0000000..90e8181
+index 0000000..556a095
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
-@@ -0,0 +1,241 @@
+@@ -0,0 +1,206 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -908,8 +1073,8 @@ index 0000000..90e8181
 +
 +@testable import MLXLMCommon
 +
-+/// Times each part of a Qwen4 prompt step's attention at the model's shapes: the portable
-+/// kernels, the `simdgroup_matrix` kernels and MLX's own path. It runs only with
++/// Times each part of a Qwen4 prompt step's attention at the model's shapes: the
++/// `simdgroup_matrix` kernels and MLX's own path. It runs only with
 +/// `QWEN4_ATTENTION_BENCHMARK=1` and prints milliseconds per call. Random picks spread over the
 +/// whole cache, so the block attention then takes more than twice as long as with the clustered
 +/// picks of a real prompt. "Shared picks" shows the other end, where every query reads the same
@@ -953,15 +1118,6 @@ index 0000000..90e8181
 +                let kRaw = (MLXRandom.normal([1, rows, kvHeads * dims]) * 0.5).asType(.bfloat16)
 +                let weight = (MLXRandom.uniform(low: 0.5, high: 1.5, [dims])).asType(.bfloat16)
 +                eval(qGate, kRaw, weight)
-+                let prepKernel = milliseconds {
-+                    let q = qwen4ExpPromptAttentionPrepQ(
-+                        qGate, normWeight: weight, eps: 1e-6, heads: heads, headDim: dims,
-+                        rotaryDim: rotaryDims, ropeBase: 1e7, offset: cached)
-+                    let k = qwen4ExpPromptAttentionPrepK(
-+                        kRaw, normWeight: weight, eps: 1e-6, heads: kvHeads, headDim: dims,
-+                        rotaryDim: rotaryDims, ropeBase: 1e7, offset: cached)
-+                    return [q.queries, q.gate, k]
-+                }
 +                let prepMLX = milliseconds {
 +                    let split = qGate.reshaped(1, rows, heads, -1).split(parts: 2, axis: -1)
 +                    let gate = split[1].reshaped(1, rows, -1)
@@ -986,20 +1142,14 @@ index 0000000..90e8181
 +                    return [prepared.queries, prepared.keys]
 +                }
 +                line += String(
-+                    format: " prep portable %.3f mlx-matching %.3f mlx %.3f;",
-+                    prepKernel, prepMatching, prepMLX)
++                    format: " prep mlx-matching %.3f mlx %.3f;",
++                    prepMatching, prepMLX)
 +
 +                let indexQueries = (MLXRandom.normal([indexHeads, rows, indexDims]) * 0.5).asType(
 +                    .bfloat16)
 +                let pooled = (MLXRandom.normal([blockCount, indexDims]) * 0.5).asType(.bfloat16)
 +                eval(indexQueries, pooled)
 +                let topCount = Swift.min(picks, blockCount)
-+                let portableIndex = milliseconds {
-+                    let (scores, top) = qwen4ExpPromptIndexerTopK(
-+                        queries: indexQueries, pooled: pooled, offset: cached, compressRatio: ratio,
-+                        topK: picks)
-+                    return [scores, top]
-+                }
 +                let sgScores = milliseconds {
 +                    [qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)]
 +                }
@@ -1022,8 +1172,8 @@ index 0000000..90e8181
 +                    return [argPartition(-s, kth: topCount - 1, axis: -1)[0..., ..<topCount]]
 +                }
 +                line += String(
-+                    format: " index portable %.3f simdgroup scores %.3f simdgroup top-k %.3f mlx %.3f;",
-+                    portableIndex, sgScores, sgTop, mlxIndex)
++                    format: " index simdgroup scores %.3f simdgroup top-k %.3f mlx %.3f;",
++                    sgScores, sgTop, mlxIndex)
 +
 +                let queries = (MLXRandom.normal([1, heads, rows, dims]) * 0.4).asType(.bfloat16)
 +                let keys = (MLXRandom.normal([1, kvHeads, kvLength, dims]) * 0.4).asType(.bfloat16)
@@ -1031,10 +1181,8 @@ index 0000000..90e8181
 +                    .bfloat16)
 +                let blocks = qwen4ExpSimdgroupBlockTopK(
 +                    scores, picks: topCount, first: cached, ratio: ratio)
-+                let (_, portableBlocks) = qwen4ExpPromptIndexerTopK(
-+                    queries: indexQueries, pooled: pooled, offset: cached, compressRatio: ratio,
-+                    topK: picks)
-+                eval(queries, keys, values, blocks, portableBlocks)
++                let maskedBlocks = MLX.where(blocks .< Int32(blockCount), blocks, Int32(-1))
++                eval(queries, keys, values, blocks, maskedBlocks)
 +
 +                func expandBlocksToIndices(_ pickedBlocks: MLXArray) -> MLXArray {
 +                    let positions = MLXArray(Int32(cached)) + MLXArray.arange(0, rows, dtype: .int32)
@@ -1058,20 +1206,14 @@ index 0000000..90e8181
 +                        queries: queries, keys: keys, values: values, blocks: blocks, first: cached,
 +                        scale: scale)]
 +                }
-+                let portableAttention = milliseconds {
-+                    [qwen4ExpBlockSparseAttention(
-+                        queries: queries[0], keys: keys[0], values: values[0], kvLength: kvLength,
-+                        topBlocks: portableBlocks, offset: cached, compressRatio: ratio,
-+                        scale: scale)]
-+                }
-+                let mlxSparseIndices = expandBlocksToIndices(portableBlocks)
++                let mlxSparseIndices = expandBlocksToIndices(maskedBlocks)
 +                eval(mlxSparseIndices)
 +                let mlxSparseAttention = milliseconds {
 +                    [Qwen4ExpSparseAttention.attention(
 +                        queries: queries[0], keys: keys[0], values: values[0],
 +                        indices: mlxSparseIndices, scale: scale)]
 +                }
-+                let mlxExpandTime = milliseconds { [expandBlocksToIndices(portableBlocks)] }
++                let mlxExpandTime = milliseconds { [expandBlocksToIndices(maskedBlocks)] }
 +                let dense = milliseconds {
 +                    [MLXFast.scaledDotProductAttention(
 +                        queries: queries, keys: keys, values: values, scale: scale, mask: .causal)]
@@ -1079,20 +1221,14 @@ index 0000000..90e8181
 +                // Picks shared by every query: the time when neighbouring queries read the same keys.
 +                // A broadcast has a zero row stride, which the kernel does not read, so copy it.
 +                let sharedBlocks = broadcast(blocks[0 ..< 1], to: blocks.shape) + MLXArray(Int32(0))
-+                let sharedPortableBlocks =
-+                    broadcast(portableBlocks[0 ..< 1], to: portableBlocks.shape) + MLXArray(Int32(0))
-+                let sharedMlxIndices = expandBlocksToIndices(sharedPortableBlocks)
-+                eval(sharedBlocks, sharedPortableBlocks, sharedMlxIndices)
++                let sharedMaskedBlocks =
++                    broadcast(maskedBlocks[0 ..< 1], to: maskedBlocks.shape) + MLXArray(Int32(0))
++                let sharedMlxIndices = expandBlocksToIndices(sharedMaskedBlocks)
++                eval(sharedBlocks, sharedMaskedBlocks, sharedMlxIndices)
 +                let sharedAttention = milliseconds {
 +                    [qwen4ExpSimdgroupBlockAttention(
 +                        queries: queries, keys: keys, values: values, blocks: sharedBlocks,
 +                        first: cached, scale: scale)]
-+                }
-+                let sharedPortableAttention = milliseconds {
-+                    [qwen4ExpBlockSparseAttention(
-+                        queries: queries[0], keys: keys[0], values: values[0], kvLength: kvLength,
-+                        topBlocks: sharedPortableBlocks, offset: cached, compressRatio: ratio,
-+                        scale: scale)]
 +                }
 +                let sharedMlxSparseAttention = milliseconds {
 +                    [Qwen4ExpSparseAttention.attention(
@@ -1100,8 +1236,8 @@ index 0000000..90e8181
 +                        indices: sharedMlxIndices, scale: scale)]
 +                }
 +                line += String(
-+                    format: " attention simdgroup %.3f shared %.3f portable %.3f (shared %.3f) mlxSparse %.3f (shared %.3f, expand %.3f) dense %.3f",
-+                    sgAttention, sharedAttention, portableAttention, sharedPortableAttention,
++                    format: " attention simdgroup %.3f shared %.3f mlxSparse %.3f (shared %.3f, expand %.3f) dense %.3f",
++                    sgAttention, sharedAttention,
 +                    mlxSparseAttention, sharedMlxSparseAttention, mlxExpandTime, dense)
 +                // Real picks lie between the random and the shared ones: block scores shared by all
 +                // queries plus noise of their own give neighbours that share most picks. Noise 0.1
@@ -1112,20 +1248,14 @@ index 0000000..90e8181
 +                    let clusteredScores = base + noise * MLXRandom.normal([rows, blockCount])
 +                    let clustered = qwen4ExpSimdgroupBlockTopK(
 +                        clusteredScores, picks: topCount, first: cached, ratio: ratio)
-+                    let clusteredPortable = MLX.where(
++                    let clusteredMasked = MLX.where(
 +                        clustered .< Int32(blockCount), clustered, Int32(-1))
-+                    let clusteredMlxIndices = expandBlocksToIndices(clusteredPortable)
-+                    eval(clustered, clusteredPortable, clusteredMlxIndices)
++                    let clusteredMlxIndices = expandBlocksToIndices(clusteredMasked)
++                    eval(clustered, clusteredMasked, clusteredMlxIndices)
 +                    let timeSg = milliseconds {
 +                        [qwen4ExpSimdgroupBlockAttention(
 +                            queries: queries, keys: keys, values: values, blocks: clustered,
 +                            first: cached, scale: scale)]
-+                    }
-+                    let timePortable = milliseconds {
-+                        [qwen4ExpBlockSparseAttention(
-+                            queries: queries[0], keys: keys[0], values: values[0],
-+                            kvLength: kvLength, topBlocks: clusteredPortable, offset: cached,
-+                            compressRatio: ratio, scale: scale)]
 +                    }
 +                    let timeMlxSparse = milliseconds {
 +                        [Qwen4ExpSparseAttention.attention(
@@ -1133,8 +1263,8 @@ index 0000000..90e8181
 +                            indices: clusteredMlxIndices, scale: scale)]
 +                    }
 +                    line += String(
-+                        format: "; clustered(%.1f) simdgroup %.3f portable %.3f mlxSparse %.3f",
-+                        noise, timeSg, timePortable, timeMlxSparse)
++                        format: "; clustered(%.1f) simdgroup %.3f mlxSparse %.3f",
++                        noise, timeSg, timeMlxSparse)
 +                }
 +                print(line)
 +            }
@@ -1557,5 +1687,136 @@ index 0000000..3e4344e
 +                    format: "PLAN1 rows %d: gateUp sg %.3f mlx %.3f; down sg %.3f mlx %.3f",
 +                    rows, guSg, guMlx, dnSg, dnMlx))
 +        }
++    }
++}
+diff --git a/Tests/MLXLMTests/Qwen4ExpPromptKernelTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptKernelTests.swift
+new file mode 100644
+index 0000000..567b409
+--- /dev/null
++++ b/Tests/MLXLMTests/Qwen4ExpPromptKernelTests.swift
+@@ -0,0 +1,125 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXNN
++import Testing
++
++@testable import MLXLMCommon
++
++/// Compares small prompt kernels of Qwen4 with the MLX operations that they replace.
++@Suite(.serialized) struct Qwen4ExpPromptKernelTests {
++
++    /// The norm and the rotary of the indexer queries, also with a warm cache.
++    @Test func indexerQueryPrepMatchesRMSNormAndRoPE() throws {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++
++        for dtype in [DType.bfloat16, .float16] {
++            let heads = 4
++            let headDim = 128
++            let rotaryDim = 64
++            let ropeBase: Float = 1_000_000
++            let eps: Float = 1e-6
++            let tokens = 25
++            let offset = 13
++
++            MLXRandom.seed(71)
++            let input = (MLXRandom.normal([1, tokens, heads * headDim]) * 0.5).asType(dtype)
++            let weight = MLXRandom.uniform(low: 0.5, high: 1.5, [headDim]).asType(dtype)
++
++            let actual = qwen4ExpPromptAttentionPrepK(
++                input, normWeight: weight, eps: eps, heads: heads, headDim: headDim,
++                rotaryDim: rotaryDim, ropeBase: ropeBase, offset: offset)
++            let rope = RoPE(dimensions: rotaryDim, base: ropeBase)
++            let expected = rope(
++                MLXFast.rmsNorm(
++                    input.reshaped(1, tokens, heads, headDim), weight: weight, eps: eps
++                ).transposed(0, 2, 1, 3),
++                offset: offset)
++
++            let tol: Double = dtype == .bfloat16 ? 2e-2 : 3e-3
++            #expect(allClose(actual, expected, rtol: tol, atol: tol).item(Bool.self))
++        }
++    }
++
++    /// The hyper-connections, the order of the expert routes, and Gated DeltaNet.
++    @Test func promptHyperConnectionAndGatedDeltaNetAndRouteSortMatchReference() {
++        guard Device.defaultDevice().deviceType == .gpu else { return }
++
++        // 1. Hyper-connection prompt norm + mix (with and without inject).
++        let streams = 4
++        let d = 128
++        let tokens = 20
++        MLXRandom.seed(83)
++        let hyper = (MLXRandom.normal([1, tokens, streams * d]) * 0.5).asType(.bfloat16)
++        let normWeight = MLXRandom.uniform(low: 0.5, high: 1.5, [streams * d]).asType(.bfloat16)
++        let y = (MLXRandom.normal([1, tokens, d]) * 0.5).asType(.bfloat16)
++        let inject = (MLXRandom.normal([1, tokens, streams]) * 0.5).asType(.bfloat16)
++        let up = (MLXRandom.normal([1, tokens, streams * d]) * 0.5).asType(.bfloat16)
++
++        let (normed, updated) = qwen4ExpHyperConnectionNorm(
++            hyper, injecting: (y, inject), normWeight: normWeight, eps: 1e-6, streams: streams)
++        let expectedUpdated =
++            (hyper.reshaped(1, tokens, streams, d)
++                + expandedDimensions(y, axis: -2)
++                * expandedDimensions(
++                    MLXArray(2, dtype: .bfloat16) * sigmoid(inject / Float(streams)), axis: -1))
++            .reshaped(1, tokens, streams * d)
++        let expectedNormed =
++            MLXFast.rmsNorm(
++                expectedUpdated.reshaped(1, tokens, streams, d), weight: .mlxNone, eps: 1e-6
++            ).reshaped(tokens, streams * d) * normWeight
++        #expect(allClose(updated!, expectedUpdated, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++        #expect(allClose(normed, expectedNormed, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++
++        let mixed = qwen4ExpHyperConnectionMix(up, normed: normed, streams: streams)
++        let expectedMixed =
++            (sigmoid(up.reshaped(tokens, streams, d)) * normed.reshaped(tokens, streams, d))
++            .mean(axis: -2)
++        #expect(allClose(mixed, expectedMixed, rtol: 2e-2, atol: 2e-2).item(Bool.self))
++
++        // 2. Route sort produces valid sorted expert partitions and inverse permutation.
++        let experts = 16
++        let indices = MLXRandom.randInt(low: 0, high: experts, [24, 4]).asType(.uint32)
++        let routes = qwen4ExpRouteSort(indices, experts: experts)
++        let flatIndices = indices.flattened().asArray(UInt32.self)
++        let sorted = routes.sorted.asArray(UInt32.self)
++        let inverse = routes.inverse.asArray(UInt32.self)
++        let rowMap = routes.rowMap.asArray(Int32.self)
++        #expect(sorted == flatIndices.sorted())
++        for r in 0 ..< flatIndices.count {
++            let place = Int(inverse[r])
++            #expect(sorted[place] == flatIndices[r])
++            #expect(Int(rowMap[place]) == r / 4)
++        }
++
++        // 3. Gated DeltaNet prompt prework and normGate match unfused operations.
++        let keyHeads = 2
++        let valueHeads = 4
++        let headDim = 64
++        let convKS = 4
++        let channels = 2 * keyHeads * headDim + valueHeads * headDim
++        let qkv = (MLXRandom.normal([1, tokens, channels]) * 0.3).asType(.bfloat16)
++        let z = (MLXRandom.normal([1, tokens, valueHeads * headDim]) * 0.3).asType(.bfloat16)
++        let convState = (MLXRandom.normal([1, convKS - 1, channels]) * 0.3).asType(.bfloat16)
++        let convWeight = (MLXRandom.normal([channels, convKS, 1]) * 0.2).asType(.bfloat16)
++        let gdnNormW = MLXRandom.uniform(low: 0.5, high: 1.5, [headDim]).asType(.bfloat16)
++
++        let (q, k, v) = gatedDeltaNetPromptPrework(
++            qkv: qkv, convState: convState, convWeight: convWeight,
++            keyHeads: keyHeads, valueHeads: valueHeads, keyHeadDim: headDim, valueHeadDim: headDim)
++        #expect(q.shape == [1, tokens, keyHeads, headDim])
++        #expect(k.shape == [1, tokens, keyHeads, headDim])
++        #expect(v.shape == [1, tokens, valueHeads, headDim])
++
++        let recOut = MLXRandom.normal([1, tokens, valueHeads, headDim])
++        let gatedActual = gatedDeltaNetPromptNormGate(
++            recOut, z: z, normWeight: gdnNormW, eps: 1e-6,
++            valueHeads: valueHeads, valueHeadDim: headDim, sigmoidGate: true)
++        let gatedExpected =
++            (MLXFast.rmsNorm(recOut.asType(.bfloat16), weight: gdnNormW, eps: 1e-6)
++                .asType(.float32) * sigmoid(z.reshaped(1, tokens, valueHeads, headDim).asType(.float32)))
++            .asType(.bfloat16).reshaped(1, tokens, valueHeads * headDim)
++        #expect(allClose(gatedActual, gatedExpected, rtol: 2e-2, atol: 2e-2).item(Bool.self))
 +    }
 +}

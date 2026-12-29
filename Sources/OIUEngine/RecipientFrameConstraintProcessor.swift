@@ -81,14 +81,15 @@ struct RecipientFrameConstraintProcessor: LogitProcessor {
     func process(logits: MLXArray) -> MLXArray {
         switch phase {
         case .header(let text, let allowsReasoning):
-            return keepOnly(headerTokenIDs(after: text, allowsReasoning: allowsReasoning, logits: logits), in: logits)
+            return logits.keepingOnly(
+                tokenIDs: headerTokenIDs(after: text, allowsReasoning: allowsReasoning, logits: logits))
         case .reasoning:
             // Ending the turn here would leave the client without the forced output.
             return remove([tokens.start, tokens.message, tokens.endOfTurn, tokens.endOfText], from: logits)
         case .nextHeader(let index):
-            return keepOnly([tokens.nextHeader[index]], in: logits)
+            return logits.keepingOnly(tokenIDs: [tokens.nextHeader[index]])
         case .toolCallOpening(let opening, let index):
-            return keepOnly([opening[index]], in: logits)
+            return logits.keepingOnly(tokenIDs: [opening[index]])
         case .json(let processor):
             // Only `<|eot|>` closes the frame. The decoder would report any other end as a broken message.
             return remove(
@@ -168,13 +169,6 @@ struct RecipientFrameConstraintProcessor: LogitProcessor {
         }
         if headers.contains(text) { allowed.append(tokens.message) }
         return allowed
-    }
-
-    /// Masks every token except `tokenIDs`.
-    private func keepOnly(_ tokenIDs: [Int], in logits: MLXArray) -> MLXArray {
-        guard !tokenIDs.isEmpty else { return logits }
-        return JSONConstrainedLogitProcessor.keepOnly(
-            tokenIDs: tokenIDs, in: logits, shape: logits.shape, dtype: logits.dtype)
     }
 
     /// Masks `tokenIDs`.

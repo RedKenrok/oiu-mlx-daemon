@@ -1,25 +1,22 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 5af2666..0aab97a 100644
+index 8f2e36c..11f41da 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -807,12 +807,13 @@ private final class Qwen4ExpQSAIndexer: Module {
+@@ -806,11 +806,12 @@ private final class Qwen4ExpQSAIndexer: Module {
+     /// Which prompt-step block-selection kernel layout `promptBlocks` produces.
      enum PromptBlockMode {
-         case portable
          case simdgroup
 +        case nax
      }
  
      /// The top-k blocks a prompt step reads, or `nil` when every visible token fits in the
--    /// budget (or the prompt attention kernel is unavailable). With `.simdgroup`, they are the
--    /// sorted blocks ``qwen4ExpSimdgroupBlockAttention`` reads; otherwise the blocks of
--    /// ``qwen4ExpBlockSparseAttention``.
-+    /// budget (or the prompt attention kernel is unavailable). With `.nax` or `.simdgroup`, they
-+    /// are the sorted blocks ``qwen4ExpBlockAttention`` or ``qwen4ExpSimdgroupBlockAttention``
-+    /// read; otherwise the blocks of ``qwen4ExpBlockSparseAttention``.
+     /// budget. The blocks
+-    /// are sorted, for ``qwen4ExpSimdgroupBlockAttention``.
++    /// are sorted, for ``qwen4ExpBlockAttention`` or ``qwen4ExpSimdgroupBlockAttention``.
      func promptBlocks(
          _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
-         rotary position: Qwen4ExpRotary, mode: PromptBlockMode = .portable
-@@ -845,6 +846,13 @@ private final class Qwen4ExpQSAIndexer: Module {
+         rotary position: Qwen4ExpRotary, mode: PromptBlockMode
+@@ -843,6 +844,13 @@ private final class Qwen4ExpQSAIndexer: Module {
              queries = rotary(
                  qLayerNorm(q).transposed(0, 2, 1, 3), position, offset: .scalar(offset))
          }
@@ -30,10 +27,10 @@ index 5af2666..0aab97a 100644
 +                scores, picks: Swift.min(blockTopK, kvLength / r), first: offset, ratio: r)
 +            return (stopGradient(top), offset)
 +        }
-         if mode == .simdgroup {
-             let scores = qwen4ExpSimdgroupBlockScores(queries: queries[0], keys: pooled[0])
-             let top = qwen4ExpSimdgroupBlockTopK(
-@@ -1091,6 +1099,34 @@ private final class Qwen4ExpAttention: Module {
+         let scores = qwen4ExpSimdgroupBlockScores(queries: queries[0], keys: pooled[0])
+         let top = qwen4ExpSimdgroupBlockTopK(
+             scores, picks: Swift.min(blockTopK, kvLength / r), first: offset, ratio: r)
+@@ -1060,6 +1068,34 @@ private final class Qwen4ExpAttention: Module {
          }
  
          let futureBlockCount = ((kvCache?.offset ?? 0) + S) / indexer.compressRatio
@@ -65,8 +62,8 @@ index 5af2666..0aab97a 100644
 +                blocks: picked.topBlocks, first: picked.offset, scale: scale)
 +            return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
 +        }
-         // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than both MLX
-         // and the generic portable kernels below.
+         // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than MLX.
+         // A longer cache uses ``Qwen4ExpSparseAttention`` below.
          let useSimdgroupAttention =
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift b/Libraries/MLXLMCommon/Models/Qwen4ExpPromptAttentionNAX.swift
 new file mode 100644
@@ -732,19 +729,19 @@ index a7aff0b..8564e4f 100644
      /// Thread-safe holder for the active prompt-kernel mask.
      private final class Box: @unchecked Sendable {
 diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
-index 90e8181..04dd83a 100644
+index 556a095..2dbc5e7 100644
 --- a/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
 +++ b/Tests/MLXLMTests/Qwen4ExpPromptAttentionBenchmarkTests.swift
 @@ -7,11 +7,11 @@ import Testing
  @testable import MLXLMCommon
  
- /// Times each part of a Qwen4 prompt step's attention at the model's shapes: the portable
--/// kernels, the `simdgroup_matrix` kernels and MLX's own path. It runs only with
+ /// Times each part of a Qwen4 prompt step's attention at the model's shapes: the
+-/// `simdgroup_matrix` kernels and MLX's own path. It runs only with
 -/// `QWEN4_ATTENTION_BENCHMARK=1` and prints milliseconds per call. Random picks spread over the
 -/// whole cache, so the block attention then takes more than twice as long as with the clustered
 -/// picks of a real prompt. "Shared picks" shows the other end, where every query reads the same
 -/// keys.
-+/// kernels, the `simdgroup_matrix` kernels, the tensor-unit (NAX) kernels on M5+, and MLX's own
++/// `simdgroup_matrix` kernels, the tensor-unit (NAX) kernels on M5+, and MLX's own
 +/// path. It runs only with `QWEN4_ATTENTION_BENCHMARK=1` and prints milliseconds per call. Random
 +/// picks spread over the whole cache, so the block attention then takes more than twice as long as
 +/// with the clustered picks of a real prompt. "Shared picks" shows the other end, where every
@@ -765,10 +762,10 @@ index 90e8181..04dd83a 100644
          for rows in [512, 2048] {
              for cached in [0, 20000] {
                  MLXRandom.seed(7)
-@@ -98,13 +96,21 @@ import Testing
-                         topK: picks)
-                     return [scores, top]
-                 }
+@@ -83,13 +81,21 @@ import Testing
+                 let pooled = (MLXRandom.normal([blockCount, indexDims]) * 0.5).asType(.bfloat16)
+                 eval(indexQueries, pooled)
+                 let topCount = Swift.min(picks, blockCount)
 -                let sgScores = milliseconds {
 -                    [qwen4ExpSimdgroupBlockScores(queries: indexQueries, keys: pooled)]
 +                let fastScores = milliseconds {
@@ -792,14 +789,14 @@ index 90e8181..04dd83a 100644
                  }
                  let mlxIndex = milliseconds {
                      let dot = matmul(
-@@ -120,15 +126,18 @@ import Testing
+@@ -105,15 +111,18 @@ import Testing
                      return [argPartition(-s, kth: topCount - 1, axis: -1)[0..., ..<topCount]]
                  }
                  line += String(
--                    format: " index portable %.3f simdgroup scores %.3f simdgroup top-k %.3f mlx %.3f;",
--                    portableIndex, sgScores, sgTop, mlxIndex)
-+                    format: " index portable %.3f %@ scores %.3f %@ top-k %.3f mlx %.3f;",
-+                    portableIndex, backend, fastScores, backend, fastTop, mlxIndex)
+-                    format: " index simdgroup scores %.3f simdgroup top-k %.3f mlx %.3f;",
+-                    sgScores, sgTop, mlxIndex)
++                    format: " index %@ scores %.3f %@ top-k %.3f mlx %.3f;",
++                    backend, fastScores, backend, fastTop, mlxIndex)
  
                  let queries = (MLXRandom.normal([1, heads, rows, dims]) * 0.4).asType(.bfloat16)
                  let keys = (MLXRandom.normal([1, kvHeads, kvLength, dims]) * 0.4).asType(.bfloat16)
@@ -812,10 +809,10 @@ index 90e8181..04dd83a 100644
 +                    ? qwen4ExpBlockTopK(scores, picks: topCount, first: cached, ratio: ratio)
 +                    : qwen4ExpSimdgroupBlockTopK(
 +                        scores, picks: topCount, first: cached, ratio: ratio)
-                 let (_, portableBlocks) = qwen4ExpPromptIndexerTopK(
-                     queries: indexQueries, pooled: pooled, offset: cached, compressRatio: ratio,
-                     topK: picks)
-@@ -151,11 +160,17 @@ import Testing
+                 let maskedBlocks = MLX.where(blocks .< Int32(blockCount), blocks, Int32(-1))
+                 eval(queries, keys, values, blocks, maskedBlocks)
+ 
+@@ -134,11 +143,17 @@ import Testing
                      return MLX.where(valid, tokens, Int32(-1))
                  }
  
@@ -834,37 +831,35 @@ index 90e8181..04dd83a 100644
                  }
 +
 +                let fastAttention = milliseconds { [runFastAttention(blocks)] }
-                 let portableAttention = milliseconds {
-                     [qwen4ExpBlockSparseAttention(
-                         queries: queries[0], keys: keys[0], values: values[0], kvLength: kvLength,
-@@ -181,11 +196,7 @@ import Testing
-                     broadcast(portableBlocks[0 ..< 1], to: portableBlocks.shape) + MLXArray(Int32(0))
-                 let sharedMlxIndices = expandBlocksToIndices(sharedPortableBlocks)
-                 eval(sharedBlocks, sharedPortableBlocks, sharedMlxIndices)
+                 let mlxSparseIndices = expandBlocksToIndices(maskedBlocks)
+                 eval(mlxSparseIndices)
+                 let mlxSparseAttention = milliseconds {
+@@ -158,20 +173,16 @@ import Testing
+                     broadcast(maskedBlocks[0 ..< 1], to: maskedBlocks.shape) + MLXArray(Int32(0))
+                 let sharedMlxIndices = expandBlocksToIndices(sharedMaskedBlocks)
+                 eval(sharedBlocks, sharedMaskedBlocks, sharedMlxIndices)
 -                let sharedAttention = milliseconds {
 -                    [qwen4ExpSimdgroupBlockAttention(
 -                        queries: queries, keys: keys, values: values, blocks: sharedBlocks,
 -                        first: cached, scale: scale)]
 -                }
 +                let sharedAttention = milliseconds { [runFastAttention(sharedBlocks)] }
-                 let sharedPortableAttention = milliseconds {
-                     [qwen4ExpBlockSparseAttention(
-                         queries: queries[0], keys: keys[0], values: values[0], kvLength: kvLength,
-@@ -198,9 +209,10 @@ import Testing
+                 let sharedMlxSparseAttention = milliseconds {
+                     [Qwen4ExpSparseAttention.attention(
+                         queries: queries[0], keys: keys[0], values: values[0],
                          indices: sharedMlxIndices, scale: scale)]
                  }
                  line += String(
--                    format: " attention simdgroup %.3f shared %.3f portable %.3f (shared %.3f) mlxSparse %.3f (shared %.3f, expand %.3f) dense %.3f",
--                    sgAttention, sharedAttention, portableAttention, sharedPortableAttention,
+-                    format: " attention simdgroup %.3f shared %.3f mlxSparse %.3f (shared %.3f, expand %.3f) dense %.3f",
+-                    sgAttention, sharedAttention,
 -                    mlxSparseAttention, sharedMlxSparseAttention, mlxExpandTime, dense)
-+                    format: " attention %@ %.3f shared %.3f portable %.3f (shared %.3f) mlxSparse %.3f (shared %.3f, expand %.3f) dense %.3f",
-+                    backend, fastAttention, sharedAttention, portableAttention,
-+                    sharedPortableAttention, mlxSparseAttention, sharedMlxSparseAttention,
++                    format: " attention %@ %.3f shared %.3f mlxSparse %.3f (shared %.3f, expand %.3f) dense %.3f",
++                    backend, fastAttention, sharedAttention, mlxSparseAttention, sharedMlxSparseAttention,
 +                    mlxExpandTime, dense)
                  // Real picks lie between the random and the shared ones: block scores shared by all
                  // queries plus noise of their own give neighbours that share most picks. Noise 0.1
                  // and 0.3 give pairs of neighbours whose union is 1.10 and 1.28 times one query's
-@@ -208,17 +220,17 @@ import Testing
+@@ -179,25 +190,25 @@ import Testing
                  for noise: Float in [0.1, 0.3] {
                      let base = MLXRandom.normal([1, blockCount])
                      let clusteredScores = base + noise * MLXRandom.normal([rows, blockCount])
@@ -876,35 +871,29 @@ index 90e8181..04dd83a 100644
 +                            clusteredScores, picks: topCount, first: cached, ratio: ratio)
 +                        : qwen4ExpSimdgroupBlockTopK(
 +                            clusteredScores, picks: topCount, first: cached, ratio: ratio)
-                     let clusteredPortable = MLX.where(
+                     let clusteredMasked = MLX.where(
                          clustered .< Int32(blockCount), clustered, Int32(-1))
-                     let clusteredMlxIndices = expandBlocksToIndices(clusteredPortable)
-                     eval(clustered, clusteredPortable, clusteredMlxIndices)
+                     let clusteredMlxIndices = expandBlocksToIndices(clusteredMasked)
+                     eval(clustered, clusteredMasked, clusteredMlxIndices)
 -                    let timeSg = milliseconds {
 -                        [qwen4ExpSimdgroupBlockAttention(
 -                            queries: queries, keys: keys, values: values, blocks: clustered,
 -                            first: cached, scale: scale)]
 -                    }
 +                    let timeFast = milliseconds { [runFastAttention(clustered)] }
-                     let timePortable = milliseconds {
-                         [qwen4ExpBlockSparseAttention(
+                     let timeMlxSparse = milliseconds {
+                         [Qwen4ExpSparseAttention.attention(
                              queries: queries[0], keys: keys[0], values: values[0],
-@@ -231,11 +243,11 @@ import Testing
                              indices: clusteredMlxIndices, scale: scale)]
                      }
                      line += String(
--                        format: "; clustered(%.1f) simdgroup %.3f portable %.3f mlxSparse %.3f",
--                        noise, timeSg, timePortable, timeMlxSparse)
-+                        format: "; clustered(%.1f) %@ %.3f portable %.3f mlxSparse %.3f",
-+                        noise, backend, timeFast, timePortable, timeMlxSparse)
+-                        format: "; clustered(%.1f) simdgroup %.3f mlxSparse %.3f",
+-                        noise, timeSg, timeMlxSparse)
++                        format: "; clustered(%.1f) %@ %.3f mlxSparse %.3f",
++                        noise, backend, timeFast, timeMlxSparse)
                  }
                  print(line)
              }
-         }
-     }
--}
-+}
-\ No newline at end of file
 diff --git a/Tests/MLXLMTests/Qwen4ExpPromptAttentionNAXTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptAttentionNAXTests.swift
 new file mode 100644
 index 0000000..f283969

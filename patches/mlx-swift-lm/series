@@ -32,7 +32,6 @@ speed qwen4/prompt-hyper-connection-kernels.patch
 speed qwen4/prompt-expert-kernels.patch
 speed common/gated-delta-net-prompt-kernels.patch
 speed qwen4/prompt-gated-delta-net-kernels.patch
-speed qwen4/prompt-attention-kernels.patch
 speed qwen4/prompt-attention-simdgroup.patch
 speed qwen35/vlm-verify-rope-and-kv8.patch
 speed qwen35/fused-projections.patch
