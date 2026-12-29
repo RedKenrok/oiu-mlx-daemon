@@ -129,7 +129,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
 
-A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts faster in steps of 512 tokens ([performance](../technical/performance.md#prompt-steps-of-large-dense-models)). `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
+A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `int8_prefill` are slower in longer steps ([performance](../technical/performance.md#prompt-steps-of-large-dense-models)). `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
 ## 8-bit KV cache (`kv_bits = 8`)
 

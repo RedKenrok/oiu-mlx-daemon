@@ -295,28 +295,30 @@ Against oMLX on Muse-Glimmer-1.5-30B-oQ4e, without drafts and without oMLX's ima
 | Footprint after the long prompt | 17 GB | 17 GB |
 
 - **Decode is level.** Memory bandwidth limits both programs.
-- **Long prompts are faster in oiu**, because it reads them in [steps of 512 tokens](#prompt-steps-of-large-dense-models). The speed of oMLX varies between days by about as much as this difference.
-- **The second turn is 7 to 20% slower in oiu.** oMLX has prompt kernels for this model that oiu does not have: for quantised products, for the sliding window, and for normalisation.
+- **Long prompts are faster in oiu.** The speed of oMLX varies between days by about as much as this difference.
+- **The second turn is 7 to 20% slower in oiu.** oMLX has a prompt kernel for the normalisation of this model that oiu does not have.
 
 ### Prompt steps of large dense models
 
-oiu reads the prompts of dense models with a hidden size of at least 5,120 in steps of 512 tokens, also on Macs where the default is 2,048. A set `prefill_step_size` always wins. Seconds per prompt:
+oiu reads the prompts of dense models with a hidden size of at least 5,120 in steps of 512 tokens, also on Macs where the default is 2,048. A set `prefill_step_size` always wins. Seconds per prompt on the Mac mini (M6, 32 GB), without drafts. The rows of the dense models are one run each of oiu `4039a28` with `mlx/large-products-in-row-passes`:
 
-| Model (hidden size) | Prompt tokens | `int8_prefill` | 256 | 512 | 1,024 | 2,048 |
-|---|---|---|---|---|---|---|
-| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 19,617 | off | | 66.2 | 75.7 | 98.0 |
-| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 19,617 | on | | 51.3 | 56.4 | 64.9 |
-| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 22,729 | off | 73.9 | 75.8 | | |
-| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 22,729 | on | 58.6 | 58.8 | | |
-| Qwen3.8-27B-OptiQ-4bit (5,120) | 11,430 | off | 40.1 | 39.7 | | 47.5 |
-| Qwen3.8-27B-OptiQ-4bit (5,120) | 11,430 | on | 30.8 | 30.9 | | 31.6 |
-| Qwen3.8-27B-OptiQ-4bit (5,120) | 13,300 | off | | 45.5 | 50.6 | 54.5 |
-| Qwen3.5-9B-OptiQ-4bit (4,096) | 11,430 | off | 12.7 | 12.7 | 12.1 | 12.7 |
-| Qwen3.5-9B-OptiQ-4bit (4,096) | 11,430 | on | 9.9 | 9.8 | 9.2 | 9.3 |
-| Qwen4-35B-A3B-oQ4e-mtp (2,048, with experts) | 25,672 | off | 26.0 | 21.1 | 17.1 | 16.9 |
-| Qwen4-35B-A3B-oQ4e-mtp (2,048, with experts) | 25,672 | on | 25.2 | 19.6 | 15.5 | 15.0 |
+| Model (hidden size) | Prompt tokens | `int8_prefill` | 512 | 1,024 | 2,048 |
+|---|---|---|---|---|---|
+| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 4,946 | off | 15.4 | 14.7 | 14.7 |
+| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 18,976 | off | 60.6 | 60.0 | 60.6 |
+| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 4,946 | on | 12.0 | 12.3 | 12.0 |
+| Muse-Glimmer-1.5-30B-oQ4e (6,656) | 18,976 | on | 47.2 | 51.0 | 50.9 |
+| Qwen3.8-27B-OptiQ-4bit (5,120) | 5,369 | off | 17.1 | 17.3 | 16.6 |
+| Qwen3.8-27B-OptiQ-4bit (5,120) | 21,133 | off | 72.0 | 72.9 | 71.3 |
+| Qwen3.8-27B-OptiQ-4bit (5,120) | 5,369 | on | 13.6 | 13.2 | 13.4 |
+| Qwen3.8-27B-OptiQ-4bit (5,120) | 21,133 | on | 58.4 | 57.5 | 58.9 |
+| Qwen3.5-9B-OptiQ-4bit (4,096) | 21,133 | off | | | 20.5 |
+| Qwen3.5-9B-OptiQ-4bit (4,096) | 21,133 | on | | | 16.5 |
+| Qwen4-35B-A3B-oQ4e-mtp (2,048, with experts) | 25,672 | off | 21.1 | 17.1 | 16.9 |
+| Qwen4-35B-A3B-oQ4e-mtp (2,048, with experts) | 25,672 | on | 19.6 | 15.5 | 15.0 |
 
-- **Large products lose speed with many rows.** One product of 2,048 rows takes up to 6.5 times as long as one of 512 rows on Muse Glimmer, where equal speed would be 4 times. The cause is not known.
+- **On M5 and newer, the step matters little for dense models.** oiu runs a large product in [passes of rows](../../patches/mlx/large-products-in-row-passes.md) whose input fits in the cache of the GPU, so a long step does not read its input from memory again for every tile. Only long prompts of Muse Glimmer with INT8 are 8% slower with longer steps.
+- **On M1 to M4, a product still runs in one pass.** The step of 512 tokens keeps its input small there too. Its gain on those Macs is not measured.
 - **Experts need long steps.** Each expert gets only a few rows of a short step, so Qwen4 needs 25 to 31% more time with 512 than with 2,048.
 - **The step size can change an answer,** because it changes the rounding, as another chunk size does in the [correctness](correctness.md) checks.
 

@@ -12,7 +12,7 @@ MLX compiles these kernels at run time, from source text inside the program. mlx
 
 ## How it was checked
 
-Before the change, the text in the generated file was equal to the header at the pinned commits. The new text is the patched header. `FeatureSettingsTests.denseInt8ProductsFollowTheSwitch` compiles and runs the kernels.
+Before the change, the text in the generated file was equal to the header at the pinned commits. The new text is the patched header. `Int8ProductTests.denseInt8ProductsFollowTheSwitch` compiles and runs the kernels.
 
 ## Licence
 

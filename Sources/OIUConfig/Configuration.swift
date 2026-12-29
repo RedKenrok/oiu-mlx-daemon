@@ -76,7 +76,7 @@ public struct Configuration: Sendable {
         }
         return (32_768, 512, 512)
     }
-    /// The prompt step for large dense models, which read prompts slower in longer steps. `ModelCatalog` applies it to models that `isLargeDenseModel` recognises.
+    /// The prompt step for large dense models, which gain little from longer steps and can lose speed with INT8. `ModelCatalog` applies it to models that `isLargeDenseModel` recognises.
     static let largeDensePrefillStepSize = 512
     /// The longest prompt step that the daemon chooses itself with `expert_memory_gb`. Longer steps gain little more and need much more memory.
     public static let largestStreamingPrefillStepSize = 8192
