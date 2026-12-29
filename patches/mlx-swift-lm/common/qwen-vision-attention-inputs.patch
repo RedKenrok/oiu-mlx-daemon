@@ -1,0 +1,312 @@
+diff --git a/Libraries/MLXVLM/Models/Qwen3VL.swift b/Libraries/MLXVLM/Models/Qwen3VL.swift
+index a30321b..a0f5b1f 100644
+--- a/Libraries/MLXVLM/Models/Qwen3VL.swift
++++ b/Libraries/MLXVLM/Models/Qwen3VL.swift
+@@ -573,47 +573,91 @@ enum Qwen3VLVision {
+         return concatenated([-second, first], axis: -1)
+     }
+ 
+-    static func applyRotary(_ tensor: MLXArray, freqs: MLXArray) -> MLXArray {
+-        var cosVals = cos(freqs)
+-        var sinVals = sin(freqs)
++    /// The cosines and sines of the patch positions, `[patches, headDim / 2]`, for every block.
++    struct RotaryTables {
++        let cosines: MLXArray
++        let sines: MLXArray
+ 
+-        cosVals = expandedDimensions(cosVals, axis: 1)
+-        cosVals = tiled(cosVals, repetitions: [1, 1, 2])
+-        cosVals = expandedDimensions(cosVals, axis: 0)
++        init(_ freqs: MLXArray) {
++            cosines = cos(freqs)
++            sines = sin(freqs)
++        }
++    }
+ 
+-        sinVals = expandedDimensions(sinVals, axis: 1)
+-        sinVals = tiled(sinVals, repetitions: [1, 1, 2])
+-        sinVals = expandedDimensions(sinVals, axis: 0)
++    /// Rotates `[patches, heads, headDim]` with MLX operations.
++    static func applyRotary(_ tensor: MLXArray, _ tables: RotaryTables) -> MLXArray {
++        let cosines = tiled(expandedDimensions(tables.cosines, axis: 1), repetitions: [1, 1, 2])
++        let sines = tiled(expandedDimensions(tables.sines, axis: 1), repetitions: [1, 1, 2])
++        return (tensor * cosines + rotateHalf(tensor) * sines).asType(tensor.dtype)
++    }
+ 
+-        let rotated = (tensor * cosVals) + (rotateHalf(tensor) * sinVals)
+-        return rotated.asType(tensor.dtype)
++    /// Splits `qkv` into queries, keys and values per head, rotates the first two, and pads each
++    /// head with zeros. One pass writes the layout that the attention reads.
++    private static let attentionInputsKernel = MLXFast.metalKernel(
++        name: "qwen_vision_attention_inputs",
++        inputNames: ["qkv", "cosines", "sines"],
++        outputNames: ["queries", "keys", "values"],
++        source: """
++            constexpr int half_dim = D / 2;
++            const int head = thread_position_in_grid.x;
++            const int patch = thread_position_in_grid.y;
++            const int patches = threads_per_grid.y;
++            const device T* q = qkv + (patch * 3 * H + head) * D;
++            const device T* k = q + H * D;
++            const device T* v = k + H * D;
++            const int out = (head * patches + patch) * W;
++            for (int i = 0; i < half_dim; i++) {
++                const float c = cosines[patch * half_dim + i];
++                const float s = sines[patch * half_dim + i];
++                const float q0 = q[i], q1 = q[i + half_dim];
++                const float k0 = k[i], k1 = k[i + half_dim];
++                queries[out + i] = T(q0 * c - q1 * s);
++                queries[out + i + half_dim] = T(q1 * c + q0 * s);
++                keys[out + i] = T(k0 * c - k1 * s);
++                keys[out + i + half_dim] = T(k1 * c + k0 * s);
++                values[out + i] = v[i];
++                values[out + i + half_dim] = v[i + half_dim];
++            }
++            for (int i = D; i < W; i++) {
++                queries[out + i] = T(0);
++                keys[out + i] = T(0);
++                values[out + i] = T(0);
++            }
++            """)
++
++    /// The queries, keys and values of all patches, each `[1, heads, patches, width]`.
++    /// `usesKernel` is false for the CPU, which runs the same steps as MLX operations.
++    static func attentionInputs(
++        qkv: MLXArray, heads: Int, headDim: Int, width: Int, tables: RotaryTables,
++        usesKernel: Bool = Device.defaultDevice().deviceType == .gpu
++    ) -> (queries: MLXArray, keys: MLXArray, values: MLXArray) {
++        let patches = qkv.dim(0)
++        if usesKernel {
++            let outputs = attentionInputsKernel(
++                [qkv, tables.cosines, tables.sines],
++                template: [("T", qkv.dtype), ("H", heads), ("D", headDim), ("W", width)],
++                grid: (heads, patches, 1), threadGroup: (heads, 16, 1),
++                outputShapes: Array(repeating: [1, heads, patches, width], count: 3),
++                outputDTypes: Array(repeating: qkv.dtype, count: 3))
++            return (outputs[0], outputs[1], outputs[2])
++        }
++        let parts = split(qkv.reshaped(patches, 3, heads, headDim), parts: 3, axis: 1)
++            .map { $0.squeezed(axis: 1) }
++        let inputs = [applyRotary(parts[0], tables), applyRotary(parts[1], tables), parts[2]].map {
++            let states = $0.transposed(1, 0, 2).expandedDimensions(axis: 0)
++            return width == headDim
++                ? states : padded(states, widths: [0, 0, 0, .init((0, width - headDim))])
++        }
++        return (inputs[0], inputs[1], inputs[2])
+     }
+ 
+-    /// The fused SDPA Metal kernel supports head dims 64/80/128; the vision tower's is 72
+-    /// (1152/16), which otherwise falls back to composed ops that materialize the
+-    /// [L, L] score matrix per head. Zero-padding Q/K/V to 80 preserves the math exactly
+-    /// (padded dims contribute nothing to the dot products; `scale` is passed explicitly)
+-    /// and dispatches the O(L)-memory fused kernel. Same trick as `gemma4EnsureFusedSDPA`
+-    /// and mlx-vlm's Python `ensure_fused_sdpa`.
+-    fileprivate static func ensureFusedSDPA(
+-        queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float
+-    ) -> MLXArray {
+-        let fusedDims = [64, 80, 128]
+-        let headDim = queries.dim(queries.ndim - 1)
+-        let target = fusedDims.first(where: { headDim <= $0 }) ?? headDim
+-
+-        if target == headDim {
+-            return MLXFast.scaledDotProductAttention(
+-                queries: queries, keys: keys, values: values, scale: scale, mask: .none)
+-        }
+-
+-        let widths: [IntOrPair] = [0, 0, 0, .init((0, target - headDim))]
+-        return MLXFast.scaledDotProductAttention(
+-            queries: MLX.padded(queries, widths: widths),
+-            keys: MLX.padded(keys, widths: widths),
+-            values: MLX.padded(values, widths: widths),
+-            scale: scale, mask: .none
+-        )[.ellipsis, ..<headDim]
++    /// The width that each head is padded to, so that MLX attends with a fused kernel instead of a
++    /// score matrix. Zeros at the end change nothing, because `scale` is passed explicitly.
++    ///
++    /// The tensor units take 64, 96 and 128. Without them, MLX has a kernel for 72 too.
++    static func attentionWidth(headDim: Int, usesTensorUnits: Bool = TensorUnits.isAvailable) -> Int {
++        let widths = usesTensorUnits ? [64, 96, 128] : [64, 72, 80, 96, 128]
++        return widths.first { headDim <= $0 } ?? headDim
+     }
+ 
+     final class VisionRotaryEmbedding {
+@@ -737,25 +781,13 @@ enum Qwen3VLVision {
+         func callAsFunction(
+             _ x: MLXArray,
+             cuSeqlens: MLXArray,
+-            rotaryPosEmb: MLXArray
++            rotaryTables: RotaryTables
+         ) -> MLXArray {
+             let sequenceLength = x.dim(0)
+ 
+-            var qkvStates = qkv(x)
+-            qkvStates = qkvStates.reshaped(sequenceLength, 3, numHeads, headDim)
+-            qkvStates = qkvStates.transposed(1, 0, 2, 3)
+-
+-            let parts = split(qkvStates, parts: 3, axis: 0)
+-            var queries = parts[0][0, 0..., 0..., 0...]
+-            var keys = parts[1][0, 0..., 0..., 0...]
+-            var values = parts[2][0, 0..., 0..., 0...]
+-
+-            queries = applyRotary(queries, freqs: rotaryPosEmb)
+-            keys = applyRotary(keys, freqs: rotaryPosEmb)
+-
+-            queries = queries.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
+-            keys = keys.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
+-            values = values.reshaped(1, sequenceLength, numHeads, headDim).transposed(0, 2, 1, 3)
++            let width = attentionWidth(headDim: headDim)
++            let (queries, keys, values) = attentionInputs(
++                qkv: qkv(x), heads: numHeads, headDim: headDim, width: width, tables: rotaryTables)
+ 
+             // Attention is block-diagonal over the images in `cuSeqlens`, so each image is
+             // attended independently instead of materializing a dense [L, L] additive mask
+@@ -768,13 +800,13 @@ enum Qwen3VLVision {
+                 let end = seqlens[idx]
+                 guard end > start else { continue }
+                 attendedParts.append(
+-                    Qwen3VLVision.ensureFusedSDPA(
++                    MLXFast.scaledDotProductAttention(
+                         queries: queries[0..., 0..., start ..< end, 0...],
+                         keys: keys[0..., 0..., start ..< end, 0...],
+                         values: values[0..., 0..., start ..< end, 0...],
+-                        scale: scale))
++                        scale: scale, mask: .none))
+             }
+-            let attended = concatenated(attendedParts, axis: 2)
++            let attended = concatenated(attendedParts, axis: 2)[.ellipsis, ..<headDim]
+                 .transposed(0, 2, 1, 3)
+                 .reshaped(sequenceLength, -1)
+ 
+@@ -818,11 +850,11 @@ enum Qwen3VLVision {
+         func callAsFunction(
+             _ hiddenStates: MLXArray,
+             cuSeqlens: MLXArray,
+-            rotaryPosEmb: MLXArray
++            rotaryTables: RotaryTables
+         ) -> MLXArray {
+             var states = hiddenStates
+             states =
+-                states + attention(norm1(states), cuSeqlens: cuSeqlens, rotaryPosEmb: rotaryPosEmb)
++                states + attention(norm1(states), cuSeqlens: cuSeqlens, rotaryTables: rotaryTables)
+             states = states + mlp(norm2(states))
+             return states
+         }
+@@ -1084,13 +1116,13 @@ enum Qwen3VLVision {
+             let posEmbeds = positionalEmbeddings(gridTHW)
+             hiddenStates = hiddenStates + posEmbeds
+ 
+-            let rotaryEmbeds = rotaryPositionEmbedding(gridTHW)
++            let rotaryTables = RotaryTables(rotaryPositionEmbedding(gridTHW))
+             let cuSeqlens = cumulativeSequenceLengths(gridTHW)
+ 
+             var deepstackOutputs: [MLXArray] = []
+ 
+             for (index, block) in blocks.enumerated() {
+-                hiddenStates = block(hiddenStates, cuSeqlens: cuSeqlens, rotaryPosEmb: rotaryEmbeds)
++                hiddenStates = block(hiddenStates, cuSeqlens: cuSeqlens, rotaryTables: rotaryTables)
+                 if let dsIndex = deepstackVisualIndexes.firstIndex(of: index) {
+                     let feature = deepstackMergers[dsIndex](hiddenStates)
+                     deepstackOutputs.append(feature)
+diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
+index dbb9aa7..126ddf1 100644
+--- a/Tests/MLXLMTests/Qwen4MoETests.swift
++++ b/Tests/MLXLMTests/Qwen4MoETests.swift
+@@ -288,6 +288,98 @@ final class Qwen4MoETests: XCTestCase {
+         }
+     }
+ 
++    /// The vision tower with the weights of the reference checkpoint.
++    private func referenceTower() throws -> Qwen3VLVision.VisionModel {
++        let configuration = try configuration()
++        let weights = try Qwen4MoE(configuration).sanitize(weights: referenceCheckpoint())
++        let tower = Qwen3VLVision.VisionModel(configuration.vision)
++        try load(
++            tower,
++            weights.filter { $0.key.hasPrefix("vision_tower.") }
++                .reduce(into: [:]) {
++                    $0[String($1.key.dropFirst("vision_tower.".count))] = $1.value
++                })
++        return tower
++    }
++
++    /// The reference also holds on the GPU, where a kernel prepares the attention.
++    func testVisionTowerOnTheGPUMatchesPythonReference() throws {
++        guard Device.defaultDevice().deviceType == .gpu else {
++            throw XCTSkip("The attention kernel needs a Metal GPU")
++        }
++        let tower = try referenceTower()
++        let expected = try XCTUnwrap(Qwen4MoEReferenceValues.outputs["vision"])
++        let (features, _) = tower(image.pixels, gridTHW: try XCTUnwrap(image.frames))
++        // Matrix products on the tensor units are less precise than on the CPU.
++        let difference = abs(features - MLXArray(expected, features.shape)).max()
++        XCTAssertLessThan(difference.item(Float.self), 2e-3)
++    }
++
++    /// Images and video frames that are encoded together do not affect each other.
++    func testVisionTowerEncodesEachImageAndFrameSeparately() throws {
++        guard Device.defaultDevice().deviceType == .gpu else {
++            throw XCTSkip("The attention kernel needs a Metal GPU")
++        }
++        let tower = try referenceTower()
++        MLXRandom.seed(5)
++        let video = MLXRandom.normal([32, image.pixels.dim(1)])
++        let frames = try XCTUnwrap(image.frames)
++        let (together, _) = tower(
++            concatenated([image.pixels, video]), gridTHW: frames + [THW(2, 4, 4)])
++        let separate = [
++            tower(image.pixels, gridTHW: frames).0,
++            tower(video[..<16], gridTHW: [THW(1, 4, 4)]).0,
++            tower(video[16...], gridTHW: [THW(1, 4, 4)]).0,
++        ]
++        let difference = abs(together - concatenated(separate)).max()
++        XCTAssertLessThan(difference.item(Float.self), 2e-3)
++    }
++
++    /// The kernel that rotates, splits and pads the attention inputs matches the operations.
++    func testVisionAttentionInputsMatchTheOperations() throws {
++        guard Device.defaultDevice().deviceType == .gpu else {
++            throw XCTSkip("The attention kernel needs a Metal GPU")
++        }
++        MLXRandom.seed(3)
++        for (heads, headDim, width) in [(16, 72, 96), (16, 72, 72), (12, 64, 64), (2, 20, 64)] {
++            let tables = Qwen3VLVision.RotaryTables(MLXRandom.normal([40, headDim / 2]))
++            for dtype in [DType.bfloat16, .float32] {
++                let qkv = MLXRandom.normal([40, 3 * heads * headDim]).asType(dtype)
++                let kernel = Qwen3VLVision.attentionInputs(
++                    qkv: qkv, heads: heads, headDim: headDim, width: width, tables: tables,
++                    usesKernel: true)
++                let operations = Qwen3VLVision.attentionInputs(
++                    qkv: qkv, heads: heads, headDim: headDim, width: width, tables: tables,
++                    usesKernel: false)
++                // One rounding step of a sum of two products.
++                let tolerance: Double = dtype == .bfloat16 ? 0.008 : 1e-6
++                for (actual, expected) in [
++                    (kernel.queries, operations.queries), (kernel.keys, operations.keys),
++                    (kernel.values, operations.values),
++                ] {
++                    XCTAssertEqual(actual.shape, [1, heads, 40, width])
++                    XCTAssertTrue(
++                        allClose(
++                            actual.asType(.float32), expected.asType(.float32), rtol: tolerance,
++                            atol: 1e-6
++                        ).item(Bool.self), "\(heads) x \(headDim) in \(width), \(dtype)")
++                }
++            }
++        }
++    }
++
++    /// Picks the next fused width, and leaves a head wider than 128 as it is.
++    func testVisionAttentionWidths() {
++        for (headDim, tensorUnits, others) in [
++            (64, 64, 64), (72, 96, 72), (80, 96, 80), (100, 128, 128), (200, 200, 200),
++        ] {
++            XCTAssertEqual(
++                Qwen3VLVision.attentionWidth(headDim: headDim, usesTensorUnits: true), tensorUnits)
++            XCTAssertEqual(
++                Qwen3VLVision.attentionWidth(headDim: headDim, usesTensorUnits: false), others)
++        }
++    }
++
+     /// A text prefix prefilled first, then the image and the rest, matches one prefill:
+     /// the image positions continue from the cache.
+     func testWarmImagePromptMatchesCold() throws {

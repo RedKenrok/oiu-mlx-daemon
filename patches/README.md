@@ -89,6 +89,7 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [muse-glimmer/dflash2-target](mlx-swift-lm/muse-glimmer/dflash2-target.md) | [MIT](LICENSE-MIT) | Returns the layer outputs of Muse Glimmer that its DFlash 2 draft model reads. |
 | [qwen4/checkpoint-names](mlx-swift-lm/qwen4/checkpoint-names.md) | [MIT](LICENSE-MIT) | Compiles no regular expression for each tensor name when Qwen4 loads, which saves about 0.2 s. |
 | [qwen4/prompt-kernels-after-image](mlx-swift-lm/qwen4/prompt-kernels-after-image.md) | [MIT](LICENSE-MIT) | Lets the prompt kernels read the text after an image, which makes such a prompt of 20,000 tokens about 5% faster. |
+| [common/qwen-vision-attention-inputs](mlx-swift-lm/common/qwen-vision-attention-inputs.md) | [MIT](LICENSE-MIT) | Prepares the attention of the vision encoder of Qwen3.5, Qwen3.8 and Qwen4 in one kernel, which makes the encoder 11 to 19% faster on an M6. |
 
 ## mlx
 
