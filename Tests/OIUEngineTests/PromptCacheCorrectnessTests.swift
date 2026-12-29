@@ -3,6 +3,7 @@ import Foundation
 import ImageIO
 import MLX
 import MLXLMCommon
+import NIOConcurrencyHelpers
 import Testing
 import UniformTypeIdentifiers
 import os
@@ -249,6 +250,71 @@ struct PromptCacheCorrectnessTests {
         let results = try await Self.compare(
             in: container, first: redTurn1, cases: [("image-hit", redTurn2, .hit), ("image-diff", blueTurn1, .branch)])
         print("image prompt cache correctness: " + results.joined(separator: "; "))
+    }
+
+    /// A request that does not fit frees the image encoder, unless it holds a new image. The next image loads the encoder again, and the answer stays the same.
+    @Test(.enabled(if: TestCheckpoint.hasVision, "The checkpoint reads no images."))
+    func imageEncoderLeavesMemoryForAText() async throws {
+        var configuration = Configuration()
+        configuration.model = Configuration.expand(ProcessInfo.processInfo.environment["OIU_TEST_MODEL"] ?? "")
+        configuration.chatTemplate = Self.testChatTemplate
+        configuration.expertMemory = Self.testExpertMemory
+        configuration.cacheDirectory =
+            FileManager.default.temporaryDirectory
+            .appendingPathComponent("oiu-image-encoder-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+        configuration.ssdCacheGB = 0
+        configuration.keepWarmSeconds = 0
+        let engine = try await Engine.load(configuration)
+
+        /// A request with one image of a single color.
+        func imageRequest(red: CGFloat, blue: CGFloat) throws -> ChatRequest {
+            let data = try Self.solidPNG(red: red, green: 0, blue: blue).base64EncodedString()
+            var request = try Self.request([
+                [
+                    "role": "user",
+                    "content": [
+                        ["type": "image_url", "image_url": ["url": "data:image/png;base64," + data]],
+                        ["type": "text", "text": "What solid color is this image?"],
+                    ],
+                ]
+            ])
+            request.temperature = 0
+            return request
+        }
+        /// Whether the encoder is in memory.
+        func isLoaded() async throws -> Bool {
+            try await engine.performForTesting { context, _, _ in
+                (context.model as? any ModelComponentsProviding)?.onDemandComponents.contains { $0.isLoaded } ?? false
+            }
+        }
+        /// Checks a request while no memory is free.
+        func check(_ request: ChatRequest) async throws -> MemoryFacts {
+            let (error, facts) = await engine.runtime.checkSystemHeadroom(
+                for: try engine.renderer.render(request), key: nil, availableBytes: { 0 }, stopPendingWrites: { false })
+            #expect(error != nil)
+            return facts
+        }
+        /// The events of an answer as text.
+        func answer(_ request: ChatRequest) async throws -> String {
+            let text = NIOLockedValueBox("")
+            _ = try await engine.generate(
+                prompt: try engine.renderer.render(request), request: request, maxTokens: 8
+            ) { event in
+                text.withLockedValue { $0 += "\(event)" }
+            }
+            return text.withLockedValue { $0 }
+        }
+
+        let red = try imageRequest(red: 1, blue: 0)
+        let first = try await answer(red)
+        #expect(try await isLoaded())
+        #expect(try await check(imageRequest(red: 0, blue: 1)).holdsImageEncoder)
+        #expect(try await isLoaded())
+        #expect(try await check(Self.request(Self.question)).holdsImageEncoder == false)
+        #expect(try await isLoaded() == false)
+        #expect(try await answer(red) == first)
+        #expect(try await isLoaded())
     }
 
     @Test func cachedPromptsMatchFreshPrompts() async throws {

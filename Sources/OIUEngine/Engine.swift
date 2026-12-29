@@ -232,19 +232,30 @@ actor EngineActor {
         }
     }
 
+    /// How long a check waits for macOS to count memory that it just freed. The counters followed within 0.4 to 1.0 s on a Mac mini (M6, 32 GB).
+    private static let freedMemoryDelay: Duration = .seconds(2)
+
     /// Checks system memory headroom for `prompt` through `memoryGovernor`, shedding caches as
     /// needed, and returns any `APIError` refusal alongside updated `MemoryFacts`.
     func checkSystemHeadroom(
-        for prompt: RenderedPrompt, key: String?, stopPendingWrites: @escaping @Sendable () -> Bool
+        for prompt: RenderedPrompt, key: String?, availableBytes: @escaping @Sendable () -> Int? = { nil },
+        stopPendingWrites: @escaping @Sendable () -> Bool
     ) async -> (error: APIError?, facts: MemoryFacts) {
         await withExclusiveTurn {
             let check = {
                 self.memoryGovernor.checkSystemHeadroomAndShed(
                     prompt: prompt, key: key, cache: self.cache, hasDrafter: self.drafter != nil,
-                    snapshotInterval: self.snapshotInterval, stopPendingWrites: stopPendingWrites)
+                    snapshotInterval: self.snapshotInterval, availableBytes: availableBytes,
+                    stopPendingWrites: stopPendingWrites)
             }
+            let conversations = cache.entries.count
             var error = check()
-            // Other conversations have left memory by now, so only the experts can still make room. macOS can count freed memory late or in part, so this goes on until the prompt fits or no more experts may leave.
+            if error != nil, cache.entries.count < conversations { error = await recheckFreedMemory(check) }
+            // Loading the image encoder again happens once, but fewer experts slow every step, so the encoder leaves first.
+            if error != nil, await evictImageEncoder(unlessNeededFor: prompt, key: key) {
+                error = await recheckFreedMemory(check)
+            }
+            // Only the experts can still make room now. macOS can count freed memory late or in part, so this goes on until the prompt fits or no more experts may leave.
             while error != nil, let plan = memoryGovernor.experts,
                 await resizeExperts(
                     to: plan.shrunk(by: memoryGovernor.missingSystemBytes), because: "to fit a request")
@@ -253,6 +264,39 @@ actor EngineActor {
             }
             return (error, memoryGovernor.facts(from: cache))
         }
+    }
+
+    /// Repeats `check` until it passes or `freedMemoryDelay` is over, and returns its last answer. macOS counts freed GPU memory a moment late, and a refusal makes the client wait much longer.
+    private func recheckFreedMemory(_ check: () -> APIError?) async -> APIError? {
+        let started: ContinuousClock.Instant = .now
+        var error = check()
+        while error != nil, !Task.isCancelled, started.duration(to: .now) < Self.freedMemoryDelay {
+            try? await Task.sleep(for: .milliseconds(20))
+            error = check()
+        }
+        if error == nil {
+            log(String(format: "macOS counted the freed memory after %.2f s", started.duration(to: .now).secondsDouble))
+        }
+        return error
+    }
+
+    /// Moves the image encoder out of memory, unless `prompt` holds an image that is not in the prompt cache. The next new image loads it again. Returns whether it left. Call it only inside an exclusive turn.
+    private func evictImageEncoder(unlessNeededFor prompt: RenderedPrompt, key: String?) async -> Bool {
+        guard memoryGovernor.holdsImageEncoder else { return false }
+        let reused = cache.plan(
+            for: prompt, key: key, snapshotInterval: snapshotInterval,
+            maxOptionalSnapshotBytes: cache.budget / 2, preferringDrafter: drafter != nil
+        ).reusedTokens
+        if let last = prompt.imageRanges.last, last.upperBound > reused { return false }
+        let hasLeft = await container.perform { context in
+            guard let model = context.model as? any ModelComponentsProviding else { return false }
+            return !model.evict([.vision]).isEmpty
+        }
+        memoryGovernor.holdsImageEncoder = false
+        guard hasLeft else { return false }
+        Memory.clearCache()
+        log("moved the image encoder out of memory to fit a request")
+        return true
     }
 
     /// Computes the cache reuse and memory plan for `prompt` without mutating cache state.

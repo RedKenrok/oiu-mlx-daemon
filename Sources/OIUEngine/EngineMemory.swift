@@ -148,6 +148,8 @@ public struct MemoryFacts: Sendable {
     public var releasableExpertBytes = 0
     /// Whether more experts may come into memory when there is room.
     var expertsCanGrow = false
+    /// Whether the image encoder may be in memory, which a request without a new image can free.
+    var holdsImageEncoder = false
 
     /// Creates a `MemoryFacts` snapshot, defaulting split measurements for tests.
     public init(
@@ -209,6 +211,8 @@ public final class EngineMemoryGovernor {
     private(set) var stepReserveBytes: Int = 0
     /// How many experts are in memory, or nil when experts never leave memory.
     private(set) var experts: ExpertPlan?
+    /// Whether a request loaded the image encoder since it last left memory.
+    var holdsImageEncoder = false
     /// Whether some experts of the model stay on the SSD now.
     var streamsExperts: Bool { experts?.isStreaming ?? false }
     /// The bytes that the last request refused by `checkSystemHeadroomAndShed` was short of.
@@ -359,6 +363,7 @@ public final class EngineMemoryGovernor {
             snapshotBytes: snapshotBytes,
             latestTokens: cache.latestTokens,
             cachedBytes: cache.entries.reduce(0) { $0 + $1.bytes })
+        facts.holdsImageEncoder = holdsImageEncoder
         if let experts {
             facts.expertMemory = ExpertMemoryStatus(
                 expertsInMemory: experts.current, expertsPerLayer: experts.expertsPerLayer,
@@ -383,7 +388,8 @@ public final class EngineMemoryGovernor {
         prompt: RenderedPrompt, facts: MemoryFacts, memoryGuard: MemoryGuard,
         availableBytes: Int? = nil
     ) -> APIError? {
-        guard let bytesPerToken = facts.bytesPerToken else { return nil }
+        // The size of the image encoder is not known here, so the exact check decides.
+        guard let bytesPerToken = facts.bytesPerToken, !facts.holdsImageEncoder else { return nil }
         guard let available = availableBytes ?? MemoryBudget.availableBytes(memoryGuard: memoryGuard) else {
             return nil
         }
@@ -418,8 +424,12 @@ public final class EngineMemoryGovernor {
             }
             let neededBytes = plan.newTokens * bytesPerToken + plan.extraBytes
             if MemoryBudget.fits(neededBytes: neededBytes, available: available) { return nil }
+            // Two conversations often share only the start of the chat template. Then the request may have to read those few tokens again, because a refusal is worse.
             let reusesTheLatest = plan.decision == .hit || plan.decision == .branch
-            if attempt == 0 || (attempt == 1 && !reusesTheLatest) {
+            let fitsWithoutTheLatest = MemoryBudget.fits(
+                neededBytes: prompt.tokens.count * bytesPerToken + plan.extraBytes,
+                available: available + cache.entries.reduce(0) { $0 + $1.bytes })
+            if attempt == 0 || (attempt == 1 && (!reusesTheLatest || fitsWithoutTheLatest)) {
                 let started: ContinuousClock.Instant = .now
                 let count = attempt == 1 ? cache.evictAll() : cache.shed(stoppingWhen: stopPendingWrites)
                 if count > 0 {

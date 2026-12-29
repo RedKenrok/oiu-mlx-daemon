@@ -676,7 +676,7 @@ public final class PromptCache {
     /// Moves entries out of memory, least recently used first, until the tokens they hold
     /// plus the new tokens of `prompt` and its answer fit within `limit`, and returns how many
     /// left. The entry that holds the longest start of the prompt stays, because the request
-    /// continues it.
+    /// continues it, unless the prompt only fits without it.
     ///
     /// The budget in bytes (`cache_memory_mb`) does not see the GPU's limit. Without this, the
     /// cache of a long conversation stays in memory, and a second long conversation then runs
@@ -695,12 +695,13 @@ public final class PromptCache {
             held -= oldest.heldPositions
             moved.append(oldest)
         }
+        if held > limit, let continued, prompt.count + answerTokens <= limit { moved.append(continued.entry) }
         return moveOut(moved)
     }
 
     /// Moves entries out of memory, least recently used first, until they held at least
     /// `bytes`, and returns how many left. The entry that holds the longest start of
-    /// `prompt` stays, because the request continues it.
+    /// `prompt` stays, because the request continues it, unless only its other tokens make enough room.
     ///
     /// The byte budget (`cache_memory_mb`) leaves out the most recent entry and the one a
     /// request is using, and the token limit of a calibration leaves out the snapshots of
@@ -709,14 +710,19 @@ public final class PromptCache {
     @discardableResult
     func makeRoom(for prompt: [Int], bytes: Int) -> Int {
         guard bytes > 0 else { return 0 }
-        let continued = longestContinued(prompt)?.entry
-        var candidates = evictionOrder(keeping: continued)
+        let continued = longestContinued(prompt)
+        var candidates = evictionOrder(keeping: continued?.entry)
         var freed = 0
         var moved: [Entry] = []
         while freed < bytes, !candidates.isEmpty {
             let oldest = candidates.removeFirst()
             freed += oldest.bytes
             moved.append(oldest)
+        }
+        if freed < bytes, let (entry, length) = continued {
+            // The request must then read the shared start again.
+            let gained = entry.bytes / entry.tokens.count * (entry.tokens.count - length)
+            if freed + gained >= bytes { moved.append(entry) }
         }
         return moveOut(moved)
     }

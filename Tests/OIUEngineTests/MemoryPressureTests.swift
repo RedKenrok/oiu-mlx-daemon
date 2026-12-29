@@ -415,6 +415,52 @@ struct MemoryPressureTests {
         #expect(cache.entries.map(\.tokens.count) == [40])
     }
 
+    /// A new conversation that shares only a few tokens with the last one may push it out, but the next turn of a conversation keeps its own entry.
+    @Test func aFewSharedTokensDoNotKeepAConversation() {
+        /// A cache with one conversation of 256 tokens, the step in which a cache grows, so that it holds no unused rows.
+        func cacheWithOneConversation() -> PromptCache {
+            let cache = PromptCache(budget: Int.max)
+            let attention = KVCacheSimple()
+            // Keys and values in one buffer would count once in the bytes of the entry, but twice in the bytes per token.
+            _ = attention.update(keys: .zeros([1, 2, 256, 8]), values: .ones([1, 2, 256, 8]))
+            eval(attention.state)
+            let entry = PromptCache.Entry(layers: [attention])
+            entry.tokens = Array(0..<256)
+            cache.store(entry)
+            return cache
+        }
+        let other = Array(0..<2) + Array(500..<700)
+        let next = Array(0..<300)
+        let bytes = cacheWithOneConversation().entries[0].bytes
+
+        #expect(cacheWithOneConversation().makeRoom(for: other, bytes: bytes / 2) == 1)
+        #expect(cacheWithOneConversation().makeRoom(for: other, bytes: bytes) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: next, bytes: bytes / 2) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: other, answerTokens: 0, limit: 300) == 1)
+        #expect(cacheWithOneConversation().makeRoom(for: other, answerTokens: 0, limit: 150) == 0)
+        #expect(cacheWithOneConversation().makeRoom(for: next, answerTokens: 0, limit: 280) == 0)
+
+        /// Whether a prompt is refused, and how many conversations are left, when `available` bytes are free next to the margin.
+        func check(_ prompt: [Int], available: Int) -> (isRefused: Bool, left: Int) {
+            let cache = cacheWithOneConversation()
+            let governor = EngineMemoryGovernor(
+                backedTableBytes: 0, cacheBudgetBytes: Int.max, residentTokenLimit: nil, memoryGuard: .balanced,
+                workingSetBytes: nil)
+            let error = governor.checkSystemHeadroomAndShed(
+                prompt: RenderedPrompt(tokens: prompt, primedReasoning: false), key: nil, cache: cache,
+                hasDrafter: false, snapshotInterval: 0,
+                availableBytes: {
+                    MemoryBudget.margin + available + bytes - cache.entries.reduce(0) { $0 + $1.bytes }
+                })
+            return (error != nil, cache.entries.count)
+        }
+        let perToken = bytes / 256
+        #expect(check(other, available: 210 * perToken) == (false, 1))
+        #expect(check(other, available: 10 * perToken) == (false, 0))
+        // The next turn needs all of its own entry, so leaving it out does not help.
+        #expect(check(next, available: 20 * perToken) == (true, 1))
+    }
+
     /// The counters of an 8 GB M1 with Qwen3.5-0.8B loaded, from `vm_stat`. With the old reserve
     /// of 3 GB, about 0.1 GB was left, so every request moved its own cache out of memory.
     @Test func leavesRoomOnAnEightGigabyteMac() {

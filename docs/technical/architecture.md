@@ -167,13 +167,17 @@ The SSD cache stores the layers that need snapshots whole, through each cache ty
 
 ### The memory check of a request
 
-The check runs twice. Before a request takes a place in the queue, `Server.refuseWhatCanNeverFit` refuses only a prompt that would not fit even if every cached prompt left memory. It uses a copy of the cache facts (`MemoryFacts`), because the model lock may be held for minutes. Once the request has its turn, the exact check runs under the lock. A refusal there can come after the stream started.
+The check runs twice. Before a request takes a place in the queue, `Server.refuseWhatCanNeverFit` refuses only a prompt that would not fit even if every cached prompt left memory. It uses a copy of the cache facts (`MemoryFacts`), because the model lock may be held for minutes. While the image encoder is in memory it refuses nothing, because it does not know the size of the encoder. Once the request has its turn, the exact check runs under the lock. A refusal there can come after the stream started.
 
 The exact check compares what the new tokens need with what is left. The need follows from the attention layers of the most recent entry, so the check starts after the first request of a model. What is left is the free, inactive, purgeable and speculative pages, a share of other programs' memory, and MLX's buffer cache, minus the reserve of the tier and 512 MiB for temporary arrays. When the tokens do not fit, the daemon:
 
 1. moves the cold entries out of memory and checks again;
-2. moves the most recent entry out too, unless the request continues it, and checks again;
-3. refuses with 503 `insufficient_memory` and `Retry-After: 30`.
+2. moves the most recent entry out too, unless the request continues it, and checks again. A request that shares only a few tokens with that entry reads them again when it fits only that way;
+3. moves the image encoder out, unless the request holds an image that is not in the prompt cache, and checks again. The next new image loads it again;
+4. shrinks the experts of a model with expert streaming, and checks again;
+5. refuses with 503 `insufficient_memory` and `Retry-After: 30`.
+
+macOS counts freed GPU memory late, 0.4 to 1.0 s on a Mac mini (M6, 32 GB). So after conversations or the image encoder left, the check repeats for up to 2 s (`EngineActor.freedMemoryDelay`) before it goes on to the next step.
 
 ### The GPU working set
 
