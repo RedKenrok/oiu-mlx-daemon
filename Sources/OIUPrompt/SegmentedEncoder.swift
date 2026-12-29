@@ -28,6 +28,7 @@ final class SegmentedEncoder: Sendable {
     }
 
     private let plainTokenizerState = PlainTokenizerState()
+    private let dataTokens = PieceTokenCache()
     /// Loader used to build the plain tokenizer on demand, injectable for tests.
     let plainTokenizerLoader: @Sendable (URL) -> (any PromptTokenizer)?
 
@@ -92,7 +93,9 @@ final class SegmentedEncoder: Sendable {
         for segment in segments {
             let piece = String(text[segment.range])
             tokens +=
-                segment.control ? tokenizer.encode(text: piece, addSpecialTokens: false) : try encodeData(piece)
+                segment.control
+                ? tokenizer.encode(text: piece, addSpecialTokens: false)
+                : try dataTokens.tokens(of: piece, encode: encodeData)
             boundaries[text.utf8.distance(from: text.startIndex, to: segment.range.upperBound)] = tokens.count
         }
         return (tokens, boundaries)
