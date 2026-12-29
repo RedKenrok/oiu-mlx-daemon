@@ -43,7 +43,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | [Short prompt steps write the full score matrix on Qwen3.5 and Qwen3.8](short-prompt-steps-write-score-matrix.md) | Medium for memory, low for speed | Small to medium |
 | [A faster Gated DeltaNet kernel exists upstream](gated-delta-kernel-is-outdated.md) | Low, about 1 to 2% of prefill | Medium |
 | [MLX frees all pooled buffers after every prompt chunk](buffer-pool-cleared-per-chunk.md) | Low, at most about 2% of prefill | Small |
-| [The vision encoder pads each block, and MLX pads again](vision-encoder-pads-twice.md) | Low to medium for requests with new images | Small |
 
 ## Left out
 
