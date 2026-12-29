@@ -468,6 +468,46 @@ struct FeatureSettingsTests {
         #endif
     }
 
+    /// MLX's kernel for sorted experts reads no scale past the end of a matrix, whose width need not be a multiple of 64.
+    @Test func sortedExpertsReadNoScalePastTheEnd() {
+        let (experts, rows, width) = (8, 194, 96)
+        let weight = MLXRandom.normal([experts, 64, width], key: MLXRandom.key(1)).asType(.bfloat16)
+        let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 32, bits: 4)
+        let input = MLXRandom.normal([rows, 1, width], key: MLXRandom.key(2)).asType(.bfloat16)
+        let routes = sorted(MLXRandom.randInt(0..<experts, [rows], key: MLXRandom.key(3)).asType(.uint32))
+        // The scales are followed by NaN in the same buffer, as other memory can hold after a real matrix.
+        func followedByNaN(_ values: MLXArray) -> MLXArray {
+            let tail = MLXArray.full([1, 64, 3], values: MLXArray(Float.nan), dtype: .bfloat16)
+            let padded = concatenated([values, tail], axis: 0)
+            eval(padded)
+            return padded[..<experts]
+        }
+        let product = gatherQuantizedMM(
+            input, quantizedWeight, scales: followedByNaN(scales), biases: biases.map(followedByNaN),
+            rhsIndices: routes,
+            transpose: true, groupSize: 32, bits: 4, sortedIndices: true)
+        #expect(!isNaN(product).any().item(Bool.self))
+    }
+
+    /// The same kernel for floating-point weights compiles, and gives the product with the plain matrix of each expert.
+    @Test func sortedExpertsWithFloatingPointWeightsMatchThePlainProduct() {
+        let (experts, rows, width) = (8, 194, 96)
+        let weight = MLXRandom.normal([experts, 64, width], key: MLXRandom.key(1)).asType(.bfloat16)
+        let (quantizedWeight, scales, biases) = MLX.quantized(weight, groupSize: 16, bits: 4, mode: .nvfp4)
+        let input = MLXRandom.normal([rows, 1, width], key: MLXRandom.key(2)).asType(.bfloat16)
+        let routes = sorted(MLXRandom.randInt(0..<experts, [rows], key: MLXRandom.key(3)).asType(.uint32))
+        let product = gatherQuantizedMM(
+            input, quantizedWeight, scales: scales, biases: biases, rhsIndices: routes,
+            transpose: true, groupSize: 16, bits: 4, mode: .nvfp4, sortedIndices: true
+        ).asType(.float32)
+        let plainWeight = dequantized(
+            quantizedWeight, scales: scales, biases: biases, groupSize: 16, bits: 4, mode: .nvfp4)
+        let reference = matmul(
+            input.asType(.float32), plainWeight.asType(.float32)[routes].transposed(0, 2, 1))
+        let error = (sqrt(square(product - reference).mean()) / sqrt(square(reference).mean())).item(Float.self)
+        #expect(error < 0.02)
+    }
+
     /// Verifies `PromptCache.Entry.bytes` deduplicates shared snapshot arrays and counts backing
     /// buffers, while `targetBytesPerToken` measures logical token growth without step-padding bias.
     @Test func promptCacheCountsUniqueBackingBuffersAndLogicalBytesPerToken() throws {

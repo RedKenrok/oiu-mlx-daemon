@@ -2,3 +2,4 @@
 # Each line holds the set and the file. `make PATCH_SET=required` leaves out the `speed` patches.
 
 required int8-dense-products.patch
+required bound-expert-matrix-columns.patch
