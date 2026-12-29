@@ -1,0 +1,64 @@
+diff --git a/Libraries/MLXLMCommon/Models/NemoChonk.swift b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+index a128f27..83d2223 100644
+--- a/Libraries/MLXLMCommon/Models/NemoChonk.swift
++++ b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+@@ -317,7 +317,9 @@ final class NemoGDP: Module {
+             cache?[0]
+             ?? MLXArray.zeros([b, gdp.convKernelSize - 1, qkv.dim(-1)], dtype: qkv.dtype)
+         let input = concatenated([history, qkv], axis: 1)
+-        cache?[0] = input[0..., t..., 0...]
++        // A view of the last rows would keep the whole prompt chunk in memory.
++        let tail = t > 2 ? copyRows(input, t ..< input.dim(1)) : input[0..., t..., 0...]
++        cache?[0] = tail
+         let state = cache?[1] ?? MLXArray.zeros([b, h, dv, dk], dtype: .float32)
+         if !training, t == 1 || (t == 2 && checkpoint && cache != nil), b == 1, dk == 128, dv == 64,
+             r == 3, h > 1,
+@@ -357,7 +359,7 @@ final class NemoGDP: Module {
+         var decay = computeDecay(aLog, decayInput, dtBias)
+         if let lower = gdp.decay?.lowerBound { decay = maximum(decay, exp(lower)) }
+         let beta = sigmoid(betaInput.asType(.float32)).reshaped(b, t * r, h)
+-        let (y, next): (MLXArray, MLXArray)
++        var (y, next): (MLXArray, MLXArray)
+         if checkpoint, t == 2, let cache {
+             // Only the second row is speculative. Keep both states after the first.
+             func step(_ i: Int, _ previous: MLXArray) -> (MLXArray, MLXArray) {
+@@ -381,6 +383,8 @@ final class NemoGDP: Module {
+                 beta: beta.asType(q.dtype), state: state)
+         }
+         cache?[1] = next
++        // The copy runs with this layer, so the chunk's input is free before the next one.
++        if t > 2, cache != nil { y = depends(input: y, dependencies: [tail]) }
+         let gated = y * silu(gate).reshaped(b, t, h, dv)
+         return projectRows(
+             oProj, MLXFast.rmsNorm(gated, weight: .mlxNone, eps: eps).reshaped(b, t, h * dv) * oNorm
+diff --git a/Tests/MLXLMTests/NemoChonkTests.swift b/Tests/MLXLMTests/NemoChonkTests.swift
+index 9dac6be..5aa163f 100644
+--- a/Tests/MLXLMTests/NemoChonkTests.swift
++++ b/Tests/MLXLMTests/NemoChonkTests.swift
+@@ -19,6 +19,26 @@ struct NemoChonkTests {
+         return model
+     }
+ 
++    @Test("The recurrent state does not hold the prompt chunk it came from")
++    func convolutionHistoryHasItsOwnBuffer() throws {
++        // With this width, the last rows of the chunk do not start where a buffer can start.
++        let json = Self.configJSON
++            .replacingOccurrences(of: "\"v_head_dim\": 32", with: "\"v_head_dim\": 33")
++        let model = NemoChonkModel(
++            try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8)))
++        let cache = try model.newCache(parameters: nil)
++        eval(model(Self.tokens[0..., ..<9], cache: cache))
++        let histories = cache.compactMap { ($0 as? MambaCache)?[0] }
++        #expect(!histories.isEmpty)
++        for history in histories {
++            eval(history)
++            let start = history.asData(access: .noCopy).data.withUnsafeBytes {
++                UInt(bitPattern: $0.baseAddress)
++            }
++            #expect(start.isMultiple(of: 256))
++        }
++    }
++
+     @Test func declaresItsReasoningTags() throws {
+         let reasoning = try #require(try Self.makeModel().reasoningConfig)
+         #expect(reasoning.startDelimiter == "[THINK]" && reasoning.endDelimiter == "[/THINK]")

@@ -168,8 +168,12 @@ extension Engine {
     ) async throws -> Engine {
         let directory = URL(fileURLWithPath: configuration.model)
         let started: ContinuousClock.Instant = .now
-        await settings.applyWiring(enabled: configuration.wireMemory)
+        // A calibration stores the settings as the user wrote them, so it is compared with those.
         Calibration.checkRecord(for: configuration)
+        let residentTokenLimit = Calibration.residentTokenLimit(for: configuration)
+        var configuration = configuration
+        configuration.expertMemory = expertMemory(for: configuration)
+        await settings.applyWiring(enabled: configuration.wireMemory)
         let cacheDirectory = URL(fileURLWithPath: configuration.cacheDirectory)
         let preparedMLXTokenizer: (any MLXLMCommon.Tokenizer)? =
             if let upstream = (prepared?.tokenizer as? UpstreamPromptTokenizer)?.upstream {
@@ -233,7 +237,7 @@ extension Engine {
             modelDirectory: directory,
             cacheBudget: cacheBudget,
             backedTableBytes: backedTableBytes,
-            residentTokenLimit: Calibration.residentTokenLimit(for: configuration),
+            residentTokenLimit: residentTokenLimit,
             hasDrafter: hasDrafter,
             effectiveKVBits: effectiveKVBits,
             int8Prefill: int8Prefill,
@@ -419,6 +423,36 @@ extension Engine {
         return policy
     }
 
+    /// The memory for the routed experts: `expert_memory_gb`, or `auto` when that setting asks for all experts and the weights are larger than the GPU working set.
+    ///
+    /// Loading such a model whole can use up the memory of the Mac.
+    static func expertMemory(
+        for configuration: Configuration, workingSetBytes: Int? = GPU.maxRecommendedWorkingSetBytes()
+    ) -> ExpertMemory {
+        #if OIU_REQUIRED_PATCHES_ONLY
+            return configuration.expertMemory
+        #else
+            let directory = URL(fileURLWithPath: configuration.model)
+            let family = ModelFamilyRegistry.detect(in: directory)
+            guard configuration.expertMemory == .all, family.streamsExperts, let workingSetBytes else {
+                return configuration.expertMemory
+            }
+            var unloaded = family.unusedWeightNames
+            // `embeddingStorage` keeps the tables of a model of this size in the file, unless the setting says otherwise.
+            if configuration.embeddingStorage != .resident, let table = family.lookupTableName {
+                unloaded.append(table)
+            }
+            let bytes = ModelCatalog.weightBytes(in: directory, excluding: unloaded)
+            guard bytes > workingSetBytes else { return .all }
+            log(
+                String(
+                    format:
+                        "the weights take %.1f GB and the GPU working set is %.1f GB, so some experts stay on the SSD, as with expert_memory_gb = \"auto\"",
+                    Double(bytes) / 1e9, Double(workingSetBytes) / 1e9), category: .engine)
+            return .automatic
+        #endif
+    }
+
     /// What mlx-swift-lm needs to load `directory`: where its lookup tables stay, and how much memory its
     /// routed experts may take (`expertMemoryBytes`, nil when they never leave memory).
     static func modelConfiguration(
@@ -523,6 +557,10 @@ extension Engine {
     /// only in the kernels of the speed patches keeps 16 bits in a build without them.
     static func resolveKVBits(requested: Int?, family: any ModelFamily) -> Int? {
         guard let requested, requested == 8 else { return nil }
+        guard family.supportsEightBitCache else {
+            log("kv_bits = 8 does not work for \(family.displayName); using a 16-bit KV cache", category: .engine)
+            return nil
+        }
         #if OIU_REQUIRED_PATCHES_ONLY
             if family.eightBitCacheNeedsSpeedPatches {
                 log(

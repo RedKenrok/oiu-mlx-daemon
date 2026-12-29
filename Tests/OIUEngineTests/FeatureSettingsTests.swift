@@ -208,6 +208,57 @@ struct FeatureSettingsTests {
         #expect(Engine.embeddingStorage(for: root, mode: .resident, workingSetBytes: 100) == .resident)
     }
 
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// A model whose weights do not fit streams its experts, also when the setting asks for all of them.
+        @Test func streamsExpertsWhenTheWeightsDoNotFit() throws {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            let header = Data(
+                #"{"__metadata__":{"format":"mlx"},"a.switch_mlp":{"data_offsets":[0,1000]},"b.ngram_embedding":{"data_offsets":[1000,1800]}}"#
+                    .utf8)
+            var length = UInt64(header.count).littleEndian
+            try (Data(bytes: &length, count: 8) + header).write(to: root.appendingPathComponent("model.safetensors"))
+            var configuration = Configuration()
+            configuration.model = root.path
+            for (type, workingSet, expected) in [
+                ("qwen4_moe", 1_000, ExpertMemory.all), ("qwen4_moe", 999, .automatic),
+                ("mistral_large5", 1_500, .automatic), ("qwen3_5", 10, .all),
+            ] {
+                try Data(#"{"model_type":"\#(type)"}"#.utf8).write(to: root.appendingPathComponent("config.json"))
+                #expect(Engine.expertMemory(for: configuration, workingSetBytes: workingSet) == expected)
+            }
+            configuration.expertMemory = .gigabytes(2)
+            #expect(Engine.expertMemory(for: configuration, workingSetBytes: 10) == .gigabytes(2))
+        }
+
+        /// Counts only the weights that the loader reads, and survives a damaged header.
+        @Test func countsTheWeightsThatLoad() throws {
+            let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: root) }
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            /// Writes a weight file that holds only a header.
+            func writeHeader(_ json: String, to name: String) throws {
+                var length = UInt64(json.utf8.count).littleEndian
+                try (Data(bytes: &length, count: 8) + Data(json.utf8)).write(to: root.appendingPathComponent(name))
+            }
+            try writeHeader(
+                #"{"a":{"data_offsets":[0,1000]},"language_model.mtp.b":{"data_offsets":[1000,1300]},"vision_tower.c":{"data_offsets":[1300,1400]}}"#,
+                to: "model-1.safetensors")
+            try writeHeader(#"{"a":{"data_offsets":[0,1000]}}"#, to: "consolidated.safetensors")
+            #expect(ModelCatalog.weightBytes(in: root) == 2_400)
+            try Data(#"{"weight_map":{"a":"model-1.safetensors"}}"#.utf8).write(
+                to: root.appendingPathComponent("model.safetensors.index.json"))
+            #expect(ModelCatalog.weightBytes(in: root) == 1_400)
+            #expect(ModelCatalog.weightBytes(in: root, excluding: Mistral5Family().unusedWeightNames) == 1_000)
+
+            try writeHeader(
+                #"{"a":{"data_offsets":[0,9223372036854775807]},"b":{"data_offsets":[0,9223372036854775807]},"c":{"data_offsets":[-9223372036854775808,5]}}"#,
+                to: "model-1.safetensors")
+            #expect(ModelCatalog.weightBytes(in: root) == Int.max)
+        }
+    #endif
+
     /// Writes a minimal valid safetensors file containing the given tensor names with zero-byte payloads.
     static func writeMinimalSafetensors(names: [String], to url: URL) throws {
         var headerObject: [String: Any] = [:]
@@ -262,6 +313,13 @@ struct FeatureSettingsTests {
             Engine.resolveDrafterSource(for: large, configuredDraftModel: nil, mtpEnabled: true)
                 == .embedded(directory: large))
         #expect(Engine.hasMTPHead(large))
+
+        // oiu cannot draft with the head of Mistral 5.
+        let largeConfig = large.appendingPathComponent("config.json")
+        let original = try Data(contentsOf: largeConfig)
+        try Data(#"{"model_type":"mistral_large5"}"#.utf8).write(to: largeConfig)
+        #expect(Engine.resolveDrafterSource(for: large, configuredDraftModel: nil, mtpEnabled: true) == .none)
+        try original.write(to: largeConfig)
 
         // OptiQ auxiliary file resolves to auxiliaryFile.
         try Self.writeMinimalSafetensors(

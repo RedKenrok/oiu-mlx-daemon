@@ -1,0 +1,49 @@
+diff --git a/Libraries/MLXLMCommon/Models/NemoChonk.swift b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+index 81d3ae7..1f6cc16 100644
+--- a/Libraries/MLXLMCommon/Models/NemoChonk.swift
++++ b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+@@ -391,7 +391,12 @@ final class NemoGDP: Module {
+ // MARK: - Sparse attention
+ 
+ // Sparse attention needs every index key, but no values or pooled blocks.
+-private final class NemoIndexerCache: BaseKVCache, GrowingAuxiliaryKVCache {
++private final class NemoIndexerCache: BaseKVCache, GrowingAuxiliaryKVCache,
++    TokenSegmentableKVCache
++{
++    /// Keys `[B, 1, T, D]`, with the key width as metadata.
++    var isTokenSegmentable: Bool { true }
++
+     override class var serializedClassName: String? { "MLXLLM.NemoIndexerCache" }
+     static let registration = Result { try registerKVCacheType(NemoIndexerCache.self) }
+ 
+diff --git a/Tests/MLXLMTests/NemoChonkExpertStreamingTests.swift b/Tests/MLXLMTests/NemoChonkExpertStreamingTests.swift
+index 1e831e4..a66f05f 100644
+--- a/Tests/MLXLMTests/NemoChonkExpertStreamingTests.swift
++++ b/Tests/MLXLMTests/NemoChonkExpertStreamingTests.swift
+@@ -82,6 +82,26 @@ struct NemoChonkExpertStreamingTests {
+         try body(directory)
+     }
+ 
++    @Test("a cache cut into token ranges and joined again continues with the same logits")
++    func tokenRanges() throws {
++        let model = try Self.makeModel()
++        let cache = try model.newCache(parameters: nil)
++        let prompt = MLXArray((0 ..< Int32(30)).map { $0 * 7 % 251 }).reshaped(1, 30)
++        eval(model(prompt, cache: cache))
++        #expect(cache.contains { $0 is CacheList })
++        let joined = try cache.map { layer -> any KVCache in
++            guard let list = layer as? CacheList else { return layer.copy() }
++            #expect(list.isTokenSegmentable)
++            let state = list.state.map { keys in
++                concatenated(
++                    [keys[.ellipsis, 0 ..< 11, 0...], keys[.ellipsis, 11 ..< 30, 0...]], axis: -2)
++            }
++            return try CacheList.restore(state: state, metaState: list.metaState)
++        }
++        let next = MLXArray([Int32(5)]).reshaped(1, 1)
++        #expect(arrayEqual(model(next, cache: joined), model(next, cache: cache)).item(Bool.self))
++    }
++
+     @Test(
+         "the number of experts in memory does not change a bit of the logits",
+         arguments: [DType.bfloat16, .float32])

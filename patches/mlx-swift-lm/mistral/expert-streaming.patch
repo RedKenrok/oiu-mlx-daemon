@@ -1,0 +1,230 @@
+diff --git a/Libraries/MLXLMCommon/Models/NemoChonk.swift b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+index 43bb7c8..81d3ae7 100644
+--- a/Libraries/MLXLMCommon/Models/NemoChonk.swift
++++ b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+@@ -731,13 +731,42 @@ private final class NemoExperts: Module {
+         limit = args.squaredReluTanhClampScale
+     }
+ 
++    /// Whether a step sorts its routes by expert.
++    private func sortsRoutes(_ indices: MLXArray) -> Bool {
++        // Verification must use the same gather as one row. For longer prompts,
++        // match MLXLMCommon's shouldSortExpertRoutes thresholds.
++        indices.dim(1) > 2 && indices.size >= (w1 is QuantizedSwitchLinear ? 16 : 64)
++    }
++
++    /// The same outputs with only the experts of `expertSlots` in memory.
++    func callAsFunction(_ latent: MLXArray, indices: MLXArray, expertSlots: ExpertSlots) -> MLXArray
++    {
++        guard sortsRoutes(indices) else {
++            return expertSlots.outputsByRow([latent], indices) {
++                self($0[0], indices: $1, sorts: false)
++            }
++            .reshaped(indices.shape + [latent.dim(-1)])
++        }
++        let rows = latent.reshaped(-1, latent.dim(-1))
++        let (output, inverse) = expertSlots.outputsByExpert(indices) { routes in
++            let x = expandedDimensions(rows[routes.rowMap], axis: -2)
++            let hidden = squaredReLU(
++                w1.sortedProduct(x, routes.slots, stepRoutes: routes.stepRoutes), limit: limit)
++            return w2.sortedProduct(hidden, routes.slots, stepRoutes: routes.stepRoutes)
++        }
++        return scatterUnsort(x: output, invOrder: inverse, shape: indices.shape).squeezed(axis: -2)
++    }
++
+     func callAsFunction(_ latent: MLXArray, indices: MLXArray) -> MLXArray {
++        self(latent, indices: indices, sorts: sortsRoutes(indices))
++    }
++
++    private func callAsFunction(_ latent: MLXArray, indices: MLXArray, sorts sorted: Bool)
++        -> MLXArray
++    {
+         var x = expandedDimensions(latent, axes: [-2, -3])
+         var idx = indices
+         var inverse: MLXArray?
+-        // Verification must use the same gather as one row. For longer prompts,
+-        // match MLXLMCommon's shouldSortExpertRoutes thresholds.
+-        let sorted = indices.dim(1) > 2 && indices.size >= (w1 is QuantizedSwitchLinear ? 16 : 64)
+         if sorted { (x, idx, inverse) = gatherSort(x: x, indices: indices) }
+         x = squaredReLU(w1(x, idx, sortedIndices: sorted), limit: limit)
+         x = w2(x, idx, sortedIndices: sorted)
+@@ -746,8 +775,13 @@ private final class NemoExperts: Module {
+     }
+ }
+ 
+-private final class NemoMoE: Module {
++private final class NemoMoE: Module, ExpertStreamingLayer {
+     let moe: NemoChonkConfiguration.MoE
++    /// The routed experts in memory, when the others stay in the checkpoint file.
++    var expertSlots: ExpertSlots?
++    var routedExperts: Module { experts }
++    var expertCount: Int { moe.numExperts }
++    var expertsPerToken: Int { moe.numExpertsPerTok }
+     @ModuleInfo var gate: Linear
+     @ParameterInfo(key: "router_biases") var routerBiases: MLXArray
+     @ModuleInfo(key: "routed_expert_down_proj") var down: Linear
+@@ -789,7 +823,13 @@ private final class NemoMoE: Module {
+         }
+         weights = weights / (weights.sum(axis: -1, keepDims: true) + 1e-20)
+         weights = (weights * moe.routedScale).asType(shortcut.dtype)
+-        let y = experts(projectRows(down, shortcut), indices: indices)
++        let latent = projectRows(down, shortcut)
++        let y: MLXArray
++        if let expertSlots, !expertSlots.isComplete {
++            y = experts(latent, indices: indices, expertSlots: expertSlots)
++        } else {
++            y = experts(latent, indices: indices)
++        }
+         return shared(x) + projectRows(up, norm((y * weights[.ellipsis, .newAxis]).sum(axis: -2)))
+     }
+ }
+@@ -1051,8 +1091,13 @@ package final class NemoPredictionHead: Module {
+ /// A text-only NemoChonk model with recurrent and sparse attention blocks.
+ /// Checkpoint loading skips the optional multi-token prediction weights under `mtp.*`.
+ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
+-    InputOnlyEmbeddingsProviding
++    InputOnlyEmbeddingsProviding, ExpertStreamingModel
+ {
++    /// The prediction head keeps all of its experts in memory.
++    package var expertStreamingLayers: [any ExpertStreamingLayer] {
++        model.layers.compactMap { $0.mlp as? NemoMoE }
++    }
++
+     private let model: NemoChonkModelInner
+     private let fp32Logits: Bool
+     @ModuleInfo(key: "lm_head") var lmHead: Linear
+diff --git a/Libraries/MLXVLM/Models/NemoChonk.swift b/Libraries/MLXVLM/Models/NemoChonk.swift
+index b716710..ad55761 100644
+--- a/Libraries/MLXVLM/Models/NemoChonk.swift
++++ b/Libraries/MLXVLM/Models/NemoChonk.swift
+@@ -88,8 +88,10 @@ private final class NanoImageEncoder: Module {
+ }
+ 
+ final class NemoChonkVLM: Module, VLMModel, KVCacheDimensionProvider, ModelComponentsProviding,
+-    InputOnlyEmbeddingsProviding
++    InputOnlyEmbeddingsProviding, ExpertStreamingModel
+ {
++    var expertStreamingLayers: [any ExpertStreamingLayer] { language.expertStreamingLayers }
++
+     @ModuleInfo(key: "vision_tower") private var vision: PixtralVision.PixtralVisionModelInner?
+     @ModuleInfo(key: "multi_modal_projector") private var projector: NanoProjector?
+     private let onDemandVision: OnDemandComponent<NanoImageEncoder>
+diff --git a/Tests/MLXLMTests/NemoChonkExpertStreamingTests.swift b/Tests/MLXLMTests/NemoChonkExpertStreamingTests.swift
+new file mode 100644
+index 0000000..79c52d0
+--- /dev/null
++++ b/Tests/MLXLMTests/NemoChonkExpertStreamingTests.swift
+@@ -0,0 +1,113 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import MLXLLM
++import MLXNN
++import Testing
++
++@testable import MLXLMCommon
++
++/// Runs a small Mistral 5 checkpoint with some, most and all of its experts in memory.
++@Suite(.serialized)
++struct NemoChonkExpertStreamingTests {
++    private static let experts = 16
++    private static let expertsPerToken = 4
++
++    private static func makeModel() throws -> NemoChonkModel {
++        let json = NemoChonkReferenceValues.configuration
++            .replacingOccurrences(of: "\"num_experts\": 8", with: "\"num_experts\": \(experts)")
++            .replacingOccurrences(
++                of: "\"num_experts_per_tok\": 2",
++                with: "\"num_experts_per_tok\": \(expertsPerToken)")
++            // MLX's sorted MXFP4 product reads past the end of a matrix whose width is not a
++            // multiple of 64.
++            .replacingOccurrences(
++                of: "\"expert_latent_dim\": 32", with: "\"expert_latent_dim\": 64")
++        return NemoChonkModel(
++            try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8)))
++    }
++
++    /// Saves random weights, with MXFP4 experts as in the released checkpoints unless `dtype` is
++    /// float32.
++    private static func writeCheckpoint(to directory: URL, dtype: DType) throws {
++        let model = try withRandomState(MLXRandom.RandomState(seed: 5)) {
++            let model = try makeModel()
++            eval(model)
++            return model
++        }
++        if dtype != .float32 { quantizeExperts(of: model) }
++        let weights = Dictionary(
++            uniqueKeysWithValues: model.parameters().flattened().map { name, value in
++                (name, value.dtype == .float32 ? value.asType(dtype) : value)
++            })
++        try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++    }
++
++    private static func quantizeExperts(of model: NemoChonkModel) {
++        quantize(model: model) { path, _ -> (Int, Int, QuantizationMode)? in
++            path.contains("switch_mlp") ? (32, 4, .mxfp4) : nil
++        }
++    }
++
++    private static func load(_ directory: URL, slots: Int?, dtype: DType) throws -> NemoChonkModel {
++        let model = try makeModel()
++        if dtype != .float32 { quantizeExperts(of: model) }
++        let spans = try safetensorSpansInFileOrder(
++            url: directory.appendingPathComponent("model.safetensors"))
++        let bytes = spans.filter { $0.name.contains("switch_mlp") }
++            .reduce(0) { $0 + Int($1.byteCount) }
++        try loadWeights(
++            modelDirectory: directory, model: model,
++            expertMemoryBytes: slots.map { $0 * bytes / experts })
++        return model
++    }
++
++    /// The logits of prompt chunks, single tokens and two-token steps on one cache.
++    private static func logits(_ model: NemoChonkModel) throws -> [MLXArray] {
++        let cache = try model.newCache(parameters: nil)
++        var next: Int32 = 11
++        return [100, 1, 1, 2, 5, 3, 1, 40, 1].map { length in
++            let tokens = MLXArray((0 ..< Int32(length)).map { (next + $0 * 37) % 251 })
++                .reshaped(1, length)
++            next += Int32(length) * 37
++            let output = model(tokens, cache: cache)
++            eval(output)
++            return output
++        }
++    }
++
++    private static func withCheckpoint(_ dtype: DType, _ body: (URL) throws -> Void) throws {
++        let directory = FileManager.default.temporaryDirectory
++            .appendingPathComponent("nemo-streaming-\(UUID().uuidString)")
++        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
++        defer { try? FileManager.default.removeItem(at: directory) }
++        try writeCheckpoint(to: directory, dtype: dtype)
++        try body(directory)
++    }
++
++    @Test(
++        "the number of experts in memory does not change a bit of the logits",
++        arguments: [DType.bfloat16, .float32])
++    func slots(dtype: DType) throws {
++        try Self.withCheckpoint(dtype) { directory in
++            let whole = try Self.load(directory, slots: nil, dtype: dtype)
++            #expect(expertStreaming(of: whole) == nil)
++            let expected = try Self.logits(whole)
++            for slots in [Self.expertsPerToken, 7, Self.experts - 1, Self.experts] {
++                let model = try Self.load(directory, slots: slots, dtype: dtype)
++                let streaming = try #require(expertStreaming(of: model))
++                #expect(streaming.slotsPerLayer == slots)
++                for (step, (x, y)) in zip(try Self.logits(model), expected).enumerated() {
++                    #expect(arrayEqual(x, y).item(Bool.self), "\(slots) slots, step \(step)")
++                }
++                #expect(slots == Self.experts || streaming.statistics.read > slots)
++                // Another size in between keeps the logits too.
++                streaming.resize(slotsPerLayer: 6)
++                for (step, (x, y)) in zip(try Self.logits(model), expected).enumerated() {
++                    #expect(arrayEqual(x, y).item(Bool.self), "\(slots), then 6, step \(step)")
++                }
++            }
++        }
++    }
++}

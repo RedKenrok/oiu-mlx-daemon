@@ -31,8 +31,8 @@ public struct Qwen4Family: ModelFamily, Equatable, Sendable {
     public var int8PrefillPaths: Set<Int8PrefillPath> { [.dense, .experts] }
     /// The sparse attention reads single rows of the cache, which MLX's own attention does not do.
     public var eightBitCacheNeedsSpeedPatches: Bool { true }
-    /// Only this family has its expert layers split at the router (`qwen4/expert-streaming`).
     public var streamsExperts: Bool { true }
+    public var lookupTableName: String? { "ngram_embedding" }
     /// Steps of 2,048 to 16,384 tokens took 0.71 to 0.86 MB per token. The 16-bit cache takes 23,200 bytes per token, rounded up for the MTP head.
     public var promptStepMemory: PromptStepMemory? {
         PromptStepMemory(bytesPerStepToken: 900_000, cacheBytesPerToken: 25_000)

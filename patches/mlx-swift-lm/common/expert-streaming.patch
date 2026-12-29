@@ -72,10 +72,10 @@ index 9c73c4e..171bcd8 100644
  
 diff --git a/Libraries/MLXLMCommon/ExpertStreaming.swift b/Libraries/MLXLMCommon/ExpertStreaming.swift
 new file mode 100644
-index 0000000..3c3d9ee
+index 0000000..2faecd5
 --- /dev/null
 +++ b/Libraries/MLXLMCommon/ExpertStreaming.swift
-@@ -0,0 +1,502 @@
+@@ -0,0 +1,588 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -86,7 +86,9 @@ index 0000000..3c3d9ee
 +
 +/// A layer whose routed experts can stay in the checkpoint file.
 +package protocol ExpertStreamingLayer: Module {
-+    var routedExperts: SwitchGLU { get }
++    /// Holds only expert weights, each with one matrix per expert.
++    var routedExperts: Module { get }
++    var expertCount: Int { get }
 +    /// The experts one token uses, which is the fewest slots the layer can run with.
 +    var expertsPerToken: Int { get }
 +    /// Set while the model loads, before its first step.
@@ -391,6 +393,90 @@ index 0000000..3c3d9ee
 +        }
 +    }
 +
++    // MARK: Steps
++
++    /// `body` for the tokens of `inputs` with their experts in memory. When they use more experts
++    /// than there are slots, the tokens go in several runs. The outputs come back as
++    /// `[1, tokens, ...]`, or as `body` gives them for a single run.
++    func outputsByRow(
++        _ inputs: [MLXArray], _ indices: MLXArray,
++        body: ([MLXArray], _ slots: MLXArray) -> MLXArray
++    ) -> MLXArray {
++        let picks = picks(indices)
++        let width = indices.dim(-1)
++        let runs = rowRuns(picks, width: width)
++        if runs.count == 1 {
++            hold(picks)
++            return use(
++                for: body(inputs, MLXArray(slots(of: picks), indices.shape)), submitting: false)
++        }
++        let tokens = picks.count / width
++        let inputs = inputs.map { $0.reshaped(1, tokens, -1) }
++        let outputs = runs.map { run in
++            let picks = picks[run.lowerBound * width ..< run.upperBound * width]
++            hold(picks)
++            let slots = MLXArray(slots(of: picks), [1, run.count, width])
++            return use(for: body(inputs.map { $0[0..., run, 0...] }, slots), submitting: true)
++        }
++        return concatenated(outputs, axis: 1)
++    }
++
++    /// The routes of one group of experts, in the order of their slots.
++    struct RouteGroup {
++        /// The row of the input that each route reads.
++        let rowMap: MLXArray
++        /// The slot of each route.
++        let slots: MLXArray
++        /// The first route of each slot.
++        let offsets: MLXArray
++        /// The number of routes in all groups.
++        let stepRoutes: Int
++    }
++
++    /// The outputs of a prompt step in sorted order, one group of experts after the other.
++    func outputsByExpert(_ indices: MLXArray, body: (RouteGroup) -> MLXArray) -> (
++        output: MLXArray, inverseOrder: MLXArray
++    ) {
++        let picks = picks(indices)
++        let width = Int32(indices.dim(-1))
++        var routesOfExpert = [[Int32]](repeating: [], count: slotOfExpert.count)
++        for (route, expert) in picks.enumerated() { routesOfExpert[expert].append(Int32(route)) }
++
++        var inverse = [UInt32](repeating: 0, count: picks.count)
++        var done = 0
++        let outputs = expertGroups(picks).map { group in
++            hold(group)
++            let bySlot = zip(slots(of: group), group).sorted { $0.0 < $1.0 }
++            var rowMap = [Int32]()
++            var sorted = [UInt32]()
++            var offsets = [Int32](repeating: 0, count: count)
++            var next = 0
++            for (slot, expert) in bySlot {
++                while next <= Int(slot) {
++                    offsets[next] = Int32(rowMap.count)
++                    next += 1
++                }
++                for route in routesOfExpert[expert] {
++                    inverse[Int(route)] = UInt32(done + rowMap.count)
++                    rowMap.append(route / width)
++                    sorted.append(slot)
++                }
++            }
++            while next < offsets.count {
++                offsets[next] = Int32(rowMap.count)
++                next += 1
++            }
++            done += rowMap.count
++            let routes = RouteGroup(
++                rowMap: MLXArray(rowMap), slots: MLXArray(sorted), offsets: MLXArray(offsets),
++                stepRoutes: picks.count)
++            return use(for: body(routes), submitting: true)
++        }
++        return (
++            outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 0), MLXArray(inverse)
++        )
++    }
++
 +    /// Replace the content of slots. The GPU must be done with them.
 +    private func read(_ replacements: [(expert: Int, slot: Int)]) {
 +        for (_, slot) in replacements {
@@ -493,7 +579,7 @@ index 0000000..3c3d9ee
 +    /// `nil` when `model` cannot stream its experts.
 +    init?(model: BaseLanguageModel, urls: [URL]) {
 +        layers = (model as? any ExpertStreamingModel)?.expertStreamingLayers ?? []
-+        let counts = Set(layers.map { $0.routedExperts.numExperts })
++        let counts = Set(layers.map(\.expertCount))
 +        isCandidate = { $0.ndim == 3 && counts.contains($0.dim(0)) }
 +        guard counts.count == 1 else {
 +            expertStreamingLogger.warning("this model cannot stream experts; they load into memory")
@@ -550,7 +636,7 @@ index 0000000..3c3d9ee
 +            layerSources.append(found)
 +        }
 +
-+        let experts = layers[0].routedExperts.numExperts
++        let experts = layers[0].expertCount
 +        // One slot in every layer.
 +        let bytesPerSlot = layerSources.reduce(0) { total, sources in
 +            total + sources.values.reduce(0) { $0 + $1.array.nbytes / experts }
