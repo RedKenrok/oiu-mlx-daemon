@@ -43,7 +43,12 @@ extension Engine {
         let optionalPoints = Set(resumePoints(prompt, interval: snapshotInterval)).subtracting(mandatoryPoints)
         var position = lease.reused
         var targetState: LMOutput.State? = position > 0 ? entry.states[position] : nil
-        for point in snapshotPoints(prompt, after: position, interval: snapshotInterval) {
+        let points = snapshotPoints(prompt, after: position, interval: snapshotInterval)
+        let keepsStatesInside = canKeepStatesInsidePart(prompt, entry: entry, model: model)
+        for point in points {
+            // The part that ends at a later point also takes the snapshot of this one.
+            if keepsStatesInside, mandatoryPoints.contains(point), point != points.last { continue }
+            let innerPoints = points.filter { position < $0 && $0 < point }
             try Task.checkCancellation()
             if stopCheck?() == true { throw APIError.memoryPressure }
             betweenParts()
@@ -99,6 +104,7 @@ extension Engine {
                     chunkStart = chunkEnd
                 }
             } else {
+                entry.keepStates(at: innerPoints, after: position)
                 let range = position..<point
                 let segmentInput = makeInput(prompt: prompt, imagePayload: imagePayload, range: range)
                 targetState = try prefill(
@@ -106,6 +112,7 @@ extension Engine {
             }
             entry.drafter?.keepWindow(at: point)
             try failure?.check(promptTokens: prompt.tokens.count)
+            entry.takeSnapshots(at: innerPoints)
             entry.tokens = Array(prompt.cacheKeys[..<point])
             if let targetState, !targetState.isEmpty {
                 entry.states[point] = targetState
@@ -119,6 +126,22 @@ extension Engine {
         entry.keepSnapshots(
             mandatory: mandatoryPoints, optional: optionalPoints, maxOptionalBytes: maxOptionalSnapshotBytes)
         return position
+    }
+
+    /// Whether one part of the prompt can also take the snapshots at points inside it.
+    ///
+    /// Each part is a pass through all layers. With streamed experts, a short pass reads many of
+    /// them for few tokens, so fewer passes save time.
+    static func canKeepStatesInsidePart(
+        _ prompt: RenderedPrompt, entry: PromptCache.Entry, model: any LanguageModel
+    ) -> Bool {
+        #if OIU_REQUIRED_PATCHES_ONLY
+            return false
+        #else
+            // The head and a state of the model itself are only known where a part ends.
+            return model is any StatePointModel && entry.drafter == nil && entry.states.isEmpty
+                && prompt.imageRanges.isEmpty && entry.snapshotLayers.allSatisfy { entry.layers[$0] is MambaCache }
+        #endif
     }
 
     /// The tokens of one group the MTP head reads at once, when the model's streams take

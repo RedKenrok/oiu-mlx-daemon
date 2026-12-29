@@ -227,6 +227,36 @@ public final class PromptCache {
                     length: tokens.count, layers: copies, bytes: copies.values.reduce(0) { $0 + Entry.bytes(of: $1) }))
         }
 
+        /// Asks the layers to keep their state at `points` while they read on from `position`.
+        func keepStates(at points: [Int], after position: Int) {
+            #if !OIU_REQUIRED_PATCHES_ONLY
+                for index in snapshotLayers {
+                    (layers[index] as? MambaCache)?.keepStates(after: points.map { $0 - position })
+                }
+            #endif
+        }
+
+        /// Adds the snapshots at `points`, which lie before the end of the layers, from the states that the layers kept.
+        func takeSnapshots(at points: [Int]) {
+            #if !OIU_REQUIRED_PATCHES_ONLY
+                guard !points.isEmpty else { return }
+                var copies = points.map { _ in [Int: any KVCache]() }
+                for index in snapshotLayers {
+                    let kept = (layers[index] as? MambaCache)?.takeKeptStates() ?? []
+                    precondition(kept.count == points.count, "a layer did not keep its state at every point")
+                    for (place, state) in kept.enumerated() { copies[place][index] = state }
+                }
+                // The states are lazy, and would keep the inputs of the pass in memory.
+                eval(copies.flatMap { $0.values.flatMap { $0.innerState() } })
+                for (length, layers) in zip(points, copies) {
+                    snapshots.append(
+                        Snapshot(
+                            length: length, layers: layers, bytes: layers.values.reduce(0) { $0 + Entry.bytes(of: $1) })
+                    )
+                }
+            #endif
+        }
+
         /// Identifies one underlying MLX memory buffer so views sharing the same backing storage
         /// (such as a snapshot taken with `a[.ellipsis]`) are counted once instead of twice.
         enum BufferIdentity: Hashable {

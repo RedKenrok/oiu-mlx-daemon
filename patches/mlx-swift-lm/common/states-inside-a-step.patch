@@ -1,0 +1,55 @@
+diff --git a/Libraries/MLXLMCommon/KVCache.swift b/Libraries/MLXLMCommon/KVCache.swift
+index 56ecd2c..6330fad 100644
+--- a/Libraries/MLXLMCommon/KVCache.swift
++++ b/Libraries/MLXLMCommon/KVCache.swift
+@@ -2088,6 +2088,10 @@ public class ArraysCache: BaseKVCache {
+ }
+ 
+ /// Simple cache for Mamba-style state space models
++/// A model whose recurrent layers can keep their state in the middle of a step, through
++/// ``MambaCache/keepStates(after:)``. All its other caches must be able to go back to any length.
++public protocol StatePointModel: BaseLanguageModel {}
++
+ public class MambaCache: ArraysCache {
+     public override class var serializedClassName: String? { "MambaCache" }
+ 
+@@ -2121,6 +2125,39 @@ public class MambaCache: ArraysCache {
+ 
+     private var speculativeCheckpoints: SpeculativeCheckpoints?
+ 
++    /// The tokens until each point where the state must be kept, ascending.
++    private var statePoints = [Int]()
++    private var keptStates = [MambaCache]()
++
++    /// Keep a copy of the state after each of `tokenCounts` more tokens, in ascending order, as
++    /// if a step ended there. Only the layers of a ``StatePointModel`` do this.
++    public func keepStates(after tokenCounts: [Int]) {
++        statePoints = tokenCounts
++        keptStates = []
++    }
++
++    /// Hand over the copies kept so far, and forget the points that no step reached.
++    public func takeKeptStates() -> [MambaCache] {
++        defer { keepStates(after: []) }
++        return keptStates
++    }
++
++    /// The output of `step` for `tokens` tokens, which runs in parts that end at the points.
++    package func keepingStates(tokens: Int, step: (Range<Int>) -> MLXArray) -> MLXArray {
++        guard !statePoints.isEmpty else { return step(0 ..< tokens) }
++        var outputs = [MLXArray]()
++        var start = 0
++        while let point = statePoints.first, point <= tokens {
++            outputs.append(step(start ..< point))
++            keptStates.append(copy() as! MambaCache)
++            statePoints.removeFirst()
++            start = point
++        }
++        if start < tokens { outputs.append(step(start ..< tokens)) }
++        statePoints = statePoints.map { $0 - tokens }
++        return outputs.count == 1 ? outputs[0] : concatenated(outputs, axis: 1)
++    }
++
+     public init(leftPadding: [Int]? = nil) {
+         super.init(size: 2, leftPadding: leftPadding)
+     }
