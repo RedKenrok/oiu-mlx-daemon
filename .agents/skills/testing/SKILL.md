@@ -58,6 +58,7 @@ A change of only documentation needs `make check-docs` and nothing else.
 Add a line after a mistake that can happen again in other work. Write the rule first and then the reason, in one or two sentences, without dates, pull requests or the story. Improve an existing line before you add one. When a script or a test can catch the mistake, build that, and remove the line.
 
 - Run a new regression test on the old code first, and read the error. A test that fails for another reason, such as a wrong setting in the test itself, proves nothing about the fix.
+- Compare the raw files of two runs that should differ, before you trust that both pass. Equal files mean that a switch did not work. In a script for `sh`, `NAME=1 some_function` keeps `NAME` set for all later commands, so call the program itself or use `env`.
 
 ## Reporting
 
