@@ -167,6 +167,8 @@ public struct MemoryFacts: Sendable {
     public var releasableExpertBytes = 0
     /// Whether more experts may come into memory when there is room.
     var expertsCanGrow = false
+    /// Whether experts left memory only for the long steps of the last prompt, so that they can come back at once.
+    var expertsLeftForLongSteps = false
     /// Whether the image encoder may be in memory, which a request without a new image can free.
     var holdsImageEncoder = false
 
@@ -250,6 +252,8 @@ public final class EngineMemoryGovernor {
     private(set) var requestGrowth: (tokens: Int, promptTokens: Int, extraBytes: Int)?
     /// Lengths of the latest answers, oldest first, which tell how much room the next answer probably needs.
     private var recentAnswerTokens: [Int] = []
+    /// Whether experts left memory for the long steps of a prompt, and have not come back since.
+    var expertsLeftForLongSteps = false
 
     /// Creates a memory governor for one loaded model inside `EngineActor`.
     init(
@@ -366,16 +370,21 @@ public final class EngineMemoryGovernor {
         requestGrowth.map { $0.tokens * (combinedBytesPerToken ?? cacheBytesPerToken) + $0.extraBytes }
     }
 
+    /// Whether the request that `makeRoomForRequest` made room for gains more from the longest prompt steps than the answers lose with fewer experts.
+    var gainsFromLongSteps: Bool {
+        guard let experts, let requestGrowth else { return false }
+        return experts.gainsFromLongSteps(
+            promptTokens: requestGrowth.promptTokens, answerTokens: averageRecentAnswerTokens)
+    }
+
     /// The bytes that the experts must free for the request that `makeRoomForRequest` made room for, or 0 when it fits.
     func missingBytesForRequest(cacheBytesPerToken: Int, activeMemory: Int, availableBytes: Int? = nil) -> Int {
-        guard let experts, let requestGrowth, let growth = requestBytes(cacheBytesPerToken: cacheBytesPerToken),
+        guard let experts, let growth = requestBytes(cacheBytesPerToken: cacheBytesPerToken),
             let free = freeBytes(activeMemory: activeMemory, memoryGuard: memoryGuard, availableBytes: availableBytes)
         else { return 0 }
         let missing = growth + max(stepReserveBytes, experts.stepBytes) - free
         // With all experts in memory, a longer step gains nothing. So a long prompt gets one only when experts are on the SSD anyway.
-        guard requestGrowth.promptTokens >= ExpertPlan.longPromptTokens, missing > 0 || experts.isStreaming else {
-            return max(0, missing)
-        }
+        guard missing > 0 || experts.isStreaming, gainsFromLongSteps else { return max(0, missing) }
         return max(0, missing + experts.longestStepBytes - experts.stepBytes)
     }
 
@@ -389,7 +398,7 @@ public final class EngineMemoryGovernor {
         let slots = experts.fitting(room: free + experts.currentBytes, cachedBytes: cachedBytes)
         let isWorthIt =
             slots == experts.largest || experts.current < experts.smallest
-            || slots - experts.current >= experts.expertsPerLayer / ExpertPlan.changeShare
+            || slots - experts.current >= experts.expertsPerLayer / ExpertPlan.growthShare
         return slots > experts.current && isWorthIt ? slots : nil
     }
 
@@ -420,6 +429,7 @@ public final class EngineMemoryGovernor {
                 otherModelBytes: max(0, residentModelBytes - experts.currentBytes))
             facts.releasableExpertBytes = experts.releasableBytes
             facts.expertsCanGrow = experts.current < experts.largest
+            facts.expertsLeftForLongSteps = expertsLeftForLongSteps
         }
         return facts
     }
@@ -494,6 +504,11 @@ public final class EngineMemoryGovernor {
     /// Keeps the length of a finished answer for the reservations of later requests.
     func recordAnswer(tokens: Int) {
         recentAnswerTokens = (recentAnswerTokens + [tokens]).suffix(Self.recentAnswerCount)
+    }
+
+    /// The average length of the recent answers, or 0 before the first one.
+    private var averageRecentAnswerTokens: Int {
+        recentAnswerTokens.reduce(0, +) / max(1, recentAnswerTokens.count)
     }
 
     /// The answer tokens to make room for before a request that may write `maxTokens` tokens.

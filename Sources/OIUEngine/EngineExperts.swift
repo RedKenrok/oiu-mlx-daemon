@@ -7,12 +7,18 @@ import OIUConfig
 struct ExpertPlan: Equatable, Sendable {
     /// The smallest share of the experts that oiu shrinks to by itself. Below it, answers wait for the SSD much more often.
     static let smallestShare = 4
-    /// The share of the experts that every change must free or add at least. A change copies all experts in memory, which takes about a second, so several small ones cost more than one large one.
+    /// The share of the experts that shrinking must free at least. A change copies all experts in memory, which takes about a second, so several small ones cost more than one large one.
     static let changeShare = 8
+    /// The share that growing must add at least. It is smaller than `changeShare`, because prompts that came into memory in the meantime would otherwise keep experts out that left for one request.
+    static let growthShare = 16
     /// The tokens of new prompts that growing leaves room for, or the context window when that is smaller. A longer prompt can make the experts shrink.
     static let promptTokens = 65_536
-    /// From this many new tokens, a prompt gains more from long steps than the answer loses with fewer experts.
-    static let longPromptTokens = 65_536
+    /// The answer tokens that lose as much time with fewer experts as a prompt gains with one step less.
+    ///
+    /// Experts left memory for steps of 8,192 instead of 2,048 tokens on a Mac mini (M6, 32 GB). That was worth about 380 tokens per step on Mistral 5 Nano and 590 on Qwen4. The lower number here pays for the change itself.
+    static let answerTokensPerStep = 256
+    /// The fewest steps that must be saved. The change itself takes about a second, which one step hardly gains.
+    static let fewestSavedSteps = 2
 
     let expertsPerLayer: Int
     /// The fewest and the most experts per layer that may be in memory.
@@ -22,9 +28,10 @@ struct ExpertPlan: Equatable, Sendable {
     let bytesPerSlot: Int
     /// The room for new prompts that growing leaves free.
     let promptBytes: Int
-    /// What a prompt step of the set length takes while it runs, and one of the greatest length.
-    let stepBytes: Int
-    let longestStepBytes: Int
+    /// The tokens of a prompt step of the set length and of the greatest length, and what each token takes while the step runs.
+    let stepTokens: Int
+    let longestStepTokens: Int
+    let bytesPerStepToken: Int
     /// The experts per layer that have a place in memory now.
     var current: Int
 
@@ -33,7 +40,7 @@ struct ExpertPlan: Equatable, Sendable {
     /// With `isFixed`, the experts stay at the smallest size. A calibration uses that, because the daemon shrinks to it for a long prompt.
     init(
         memory: ExpertMemory, expertsPerLayer: Int, fewest: Int, bytesPerSlot: Int, isFixed: Bool = false,
-        promptBytes: Int, stepBytes: Int, longestStepBytes: Int
+        promptBytes: Int, stepTokens: Int, longestStepTokens: Int, bytesPerStepToken: Int
     ) {
         let allowed = min(max((memory.mostBytes ?? .max) / max(1, bytesPerSlot), fewest), expertsPerLayer)
         self.expertsPerLayer = expertsPerLayer
@@ -41,12 +48,16 @@ struct ExpertPlan: Equatable, Sendable {
         smallest = max(fewest, min(allowed, expertsPerLayer / Self.smallestShare))
         largest = isFixed ? smallest : allowed
         self.promptBytes = promptBytes
-        self.stepBytes = stepBytes
-        self.longestStepBytes = longestStepBytes
+        self.stepTokens = max(1, stepTokens)
+        self.longestStepTokens = max(self.stepTokens, longestStepTokens)
+        self.bytesPerStepToken = bytesPerStepToken
         current = fewest
     }
 
     var currentBytes: Int { current * bytesPerSlot }
+    /// What a prompt step takes while it runs, with the set length and with the greatest length.
+    var stepBytes: Int { stepTokens * bytesPerStepToken }
+    var longestStepBytes: Int { longestStepTokens * bytesPerStepToken }
     /// Whether steps read experts from the SSD.
     var isStreaming: Bool { current < expertsPerLayer }
     /// The memory that can still be freed.
@@ -54,11 +65,18 @@ struct ExpertPlan: Equatable, Sendable {
 
     /// The experts per layer that fit when the experts and everything new may take `room` bytes.
     ///
-    /// This leaves room for a prompt step of the set length only. For most prompts, fewer experts with longer steps gain nothing, and answers get slower.
-    /// Prompts that are in memory already, `cachedBytes`, count towards the room for prompts.
+    /// This leaves room for a prompt step of the set length only. Short prompts gain nothing from longer steps, and answers get slower with fewer experts.
+    /// Prompts that are in memory already, `cachedBytes`, count towards the room for prompts. Half of it always stays free, because the next request would otherwise make the experts shrink again.
     func fitting(room: Int, cachedBytes: Int = 0) -> Int {
-        let forExperts = room - max(0, promptBytes - cachedBytes) - stepBytes
+        let forExperts = room - max(promptBytes / 2, promptBytes - cachedBytes) - stepBytes
         return min(largest, max(smallest, forExperts / bytesPerSlot))
+    }
+
+    /// Whether a prompt gains more time from the longest steps than an answer loses with fewer experts.
+    func gainsFromLongSteps(promptTokens: Int, answerTokens: Int) -> Bool {
+        let steps = { (length: Int) in (promptTokens + length - 1) / length }
+        let savedSteps = steps(stepTokens) - steps(longestStepTokens)
+        return savedSteps >= Self.fewestSavedSteps && savedSteps * Self.answerTokensPerStep >= answerTokens
     }
 
     /// The experts per layer that remain when at least `missingBytes` must come free.
@@ -84,15 +102,21 @@ extension EngineActor {
     @discardableResult
     func growExperts(isLoading: Bool = false) async -> Bool {
         guard let plan = memoryGovernor.experts else { return false }
+        let reason =
+            isLoading
+            ? "after the load" : memoryGovernor.expertsLeftForLongSteps ? "after a long prompt" : "after a pause"
+        memoryGovernor.expertsLeftForLongSteps = false
         // The model loads with the fewest experts that a token can use, which is too few to keep.
         guard
             let slots = memoryGovernor.expertsToGrowTo(
                 activeMemory: Memory.activeMemory, cachedBytes: memoryGovernor.facts(from: cache).cachedBytes)
                 ?? (isLoading && plan.current < plan.smallest ? plan.smallest : nil)
         else { return false }
+        // Only with a place for every expert are the missing ones read now, which can take several seconds. Otherwise a request waits for a second or two, and the turns after it gain more from the experts.
+        let readsExperts = slots == plan.expertsPerLayer
         return await resizeExperts(
-            to: slots, because: isLoading ? "after the load" : "after a pause",
-            isCancelled: { !isLoading && Task.isCancelled })
+            to: slots, because: reason,
+            isCancelled: { !isLoading && readsExperts && Task.isCancelled })
     }
 
     /// The current plan, or nil when experts never leave memory.
@@ -101,12 +125,42 @@ extension EngineActor {
     /// The facts before the first request.
     func initialFacts() -> MemoryFacts { memoryGovernor.facts(from: cache) }
 
-    /// Frees memory of the experts for the request that `makeRoomForRequest` made room for, when moving other conversations out was not enough.
-    func shrinkExpertsForRequest() async {
-        guard let plan = memoryGovernor.experts else { return }
+    /// Frees memory of the experts for the request that `makeRoomForRequest` made room for, when moving other conversations out was not enough. Returns whether the number of experts changed.
+    @discardableResult
+    func shrinkExpertsForRequest() async -> Bool {
+        guard let plan = memoryGovernor.experts else { return false }
         let missing = memoryGovernor.missingBytesForRequest(
             cacheBytesPerToken: family.promptStepMemory?.cacheBytesPerToken ?? 0, activeMemory: Memory.activeMemory)
-        await resizeExperts(to: plan.shrunk(by: missing), because: "to fit a request")
+        let hasShrunk = await resizeExperts(to: plan.shrunk(by: missing), because: "to fit a request")
+        if hasShrunk, memoryGovernor.gainsFromLongSteps { memoryGovernor.expertsLeftForLongSteps = true }
+        return hasShrunk
+    }
+
+    /// The prompt tokens per step for the request that `makeRoomForRequest` made room for. With `hasFreedExperts`, experts just left memory for it.
+    func promptStepForRequest(hasFreedExperts: Bool) async -> Int {
+        guard let memory = family.promptStepMemory else { return prefillStepSize }
+        return await Self.promptStep(
+            reaching: largestPrefillStepSize,
+            within: hasFreedExperts && memoryGovernor.gainsFromLongSteps ? Self.freedMemoryDelay : .zero
+        ) {
+            memoryGovernor.promptStep(
+                base: prefillStepSize, largest: largestPrefillStepSize, memory: memory,
+                activeMemory: Memory.activeMemory)
+        }
+    }
+
+    /// Reads the step that fits, until it is `largest` or `delay` is over. macOS counts freed memory a moment late, and a prompt that starts too early would take short steps with fewer experts.
+    static func promptStep(
+        isolation: isolated (any Actor)? = #isolation, reaching largest: Int, within delay: Duration,
+        readStep: () -> Int
+    ) async -> Int {
+        let started: ContinuousClock.Instant = .now
+        var step = readStep()
+        while step < largest, !Task.isCancelled, started.duration(to: .now) < delay {
+            try? await Task.sleep(for: .milliseconds(20))
+            step = readStep()
+        }
+        return step
     }
 
     /// Frees memory of the experts because macOS asks for memory. A running request does this itself, between two of its steps.
@@ -163,10 +217,14 @@ extension Engine {
     static let expertGrowthDelayAfterPressure: Duration = .seconds(600)
 
     /// Lets the experts grow when no request comes for `expertGrowthDelay`, or for longer after memory pressure. Tries again after that time until no more experts may come. Each request starts the pause again. Tests set `delay`.
-    func scheduleExpertGrowth(after delay: Duration? = nil) {
-        let canGrow = memoryFacts.withLockedValue { $0.expertsCanGrow } && !isStopRequested
-        let pause = expertGrowthPause.withLockedValue { $0.map { ContinuousClock.now.duration(to: $0) } }
-        let delay = delay ?? max(Engine.expertGrowthDelay, pause ?? .zero)
+    ///
+    /// With `hasAnswered`, a request just ended. Experts that left for the long steps of its prompt then come back at once, because the next turns of a conversation are short prompts that need them.
+    func scheduleExpertGrowth(after delay: Duration? = nil, hasAnswered: Bool = false) {
+        let facts = memoryFacts.withLockedValue { $0 }
+        let canGrow = facts.expertsCanGrow && !isStopRequested
+        let pause = expertGrowthPause.withLockedValue { $0.map { ContinuousClock.now.duration(to: $0) } } ?? .zero
+        let delay = delay ?? max(Engine.expertGrowthDelay, pause)
+        let firstDelay = hasAnswered && facts.expertsLeftForLongSteps ? max(.zero, pause) : delay
         expertGrowthTask.withLockedValue { current in
             let previous = current
             previous?.cancel()
@@ -174,8 +232,10 @@ extension Engine {
             current = Task { [weak self] in
                 // Whoever waits for this task also waits for a growth that is still stopping.
                 await previous?.value
+                var nextDelay = firstDelay
                 while true {
-                    try? await Task.sleep(for: delay)
+                    try? await Task.sleep(for: nextDelay)
+                    nextDelay = delay
                     // The engine is only held while it works, so an unloaded engine can go.
                     guard let self, !Task.isCancelled, !self.isStopRequested else { return }
                     if let facts = await self.runtime.growExpertsWhenIdle() {

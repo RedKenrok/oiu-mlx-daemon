@@ -233,7 +233,7 @@ actor EngineActor {
     }
 
     /// How long a check waits for macOS to count memory that it just freed. The counters followed within 0.4 to 1.0 s on a Mac mini (M6, 32 GB).
-    private static let freedMemoryDelay: Duration = .seconds(2)
+    static let freedMemoryDelay: Duration = .seconds(2)
 
     /// Checks that `prompt` fits in the free memory of the system. When it does not, memory leaves in steps, the cheapest to get back first, until it fits. Returns the refusal when it never fits, and the updated `MemoryFacts`. `isStopped` ends the steps early.
     func checkSystemHeadroom(
@@ -672,7 +672,7 @@ public final class Engine: Sendable {
             lastActive.withLockedValue { $0 = .now }
             if !isStopRequested {
                 startKeepingWarm()
-                scheduleExpertGrowth()
+                scheduleExpertGrowth(hasAnswered: true)
             }
         }
 
