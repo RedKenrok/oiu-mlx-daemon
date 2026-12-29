@@ -22,6 +22,30 @@ struct MemoryPressureTests {
         return entry
     }
 
+    /// A daemon without a model must not start MLX, and the first change must still know MLX's own limits.
+    @Test func readsMLXLimitsOnlyWhenTheyAreNeeded() async {
+        let memoryLimit = OSAllocatedUnfairLock(initialState: 100)
+        let reads = OSAllocatedUnfairLock(initialState: 0)
+        let settings = MLXProcessSettings(
+            readMemoryLimit: {
+                reads.withLock { $0 += 1 }
+                return memoryLimit.withLock { $0 }
+            },
+            readBufferCacheLimit: { 50 },
+            writeMemoryLimit: { limit in memoryLimit.withLock { $0 = limit } },
+            writeBufferCacheLimit: { _ in }, clearCache: {}, releaseWired: {})
+        #expect(reads.withLock { $0 } == 0)
+
+        await settings.applyBackedTablesLimit(backedTableBytes: 20)
+        #expect(memoryLimit.withLock { $0 } == 120)
+        await settings.applyBackedTablesLimit(backedTableBytes: 30)
+        #expect(memoryLimit.withLock { $0 } == 130)
+        #expect(settings.defaultBufferCacheLimit == 50)
+        await settings.releaseAllForUnload()
+        #expect(memoryLimit.withLock { $0 } == 100)
+        #expect(reads.withLock { $0 } == 1)
+    }
+
     /// A plan for 128 experts of 128 MiB per layer, so 16 GiB together. Prompts take 1 GiB, and a prompt step 1 to 4 GiB.
     private static func expertPlan(memory: ExpertMemory = .automatic, current: Int, isFixed: Bool = false) -> ExpertPlan
     {

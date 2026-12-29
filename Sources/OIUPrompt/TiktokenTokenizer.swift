@@ -109,15 +109,15 @@ public enum TiktokenTokenizer {
 
     /// Loads an existing `tokenizer.json` checkpoint with its `added_tokens` cleared, for `SegmentedEncoder`.
     static func loadJSONTokenizerWithoutAddedTokens(from directory: URL) throws -> any Tokenizers.Tokenizer {
-        let dataBytes = try Data(contentsOf: directory.appendingPathComponent("tokenizer.json"))
-        let configBytes = try Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json"))
-        guard var dataObject = try JSONSerialization.jsonObject(with: dataBytes) as? [NSString: Any],
-            let configObject = try JSONSerialization.jsonObject(with: configBytes) as? [NSString: Any]
-        else {
+        let tokenizerData = try HubApi.shared.configuration(
+            fileURL: directory.appendingPathComponent("tokenizer.json"))
+        let tokenizerConfig = try HubApi.shared.configuration(
+            fileURL: directory.appendingPathComponent("tokenizer_config.json"))
+        guard tokenizerData.dictionary() != nil, tokenizerConfig.dictionary() != nil else {
             throw ConfigurationError(message: "invalid tokenizer.json or tokenizer_config.json")
         }
-        dataObject["added_tokens"] = [Any]()
-        return try AutoTokenizer.from(tokenizerConfig: Config(configObject), tokenizerData: Config(dataObject))
+        return try AutoTokenizer.from(
+            tokenizerConfig: tokenizerConfig, tokenizerData: removingAddedTokens(from: tokenizerData))
     }
 
     /// Reads the minimum special-token ID from `tokenizer_config.json` or falls back to the `tiktoken.model` token count.
@@ -269,8 +269,9 @@ public enum TiktokenTokenizer {
         let cacheFile = cacheDirectory.map {
             cacheFileURL(in: $0, tiktokenData: tiktokenData, configData: configData)
         }
-        if let cacheFile, let cachedBytes = try? Data(contentsOf: cacheFile),
-            var cachedConfig = try? JSONDecoder().decode(Config.self, from: cachedBytes)
+        // `JSONDecoder` takes about ten times as long, because `Config` tries four other types before each string.
+        if let cacheFile, var cachedConfig = try? HubApi.shared.configuration(fileURL: cacheFile),
+            cachedConfig.dictionary() != nil
         {
             if !includeAddedTokens {
                 cachedConfig = removingAddedTokens(from: cachedConfig)

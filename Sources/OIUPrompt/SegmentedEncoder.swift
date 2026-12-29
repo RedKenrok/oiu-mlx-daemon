@@ -1,5 +1,6 @@
 import Foundation
 import Hub
+import OIUConfig
 import OIUProtocol
 import Tokenizers
 import os
@@ -50,10 +51,9 @@ final class SegmentedEncoder: Sendable {
     /// and standard special tokens reported by `tokenizer`.
     static func collectAddedTokenIds(in modelDirectory: URL, tokenizer: any PromptTokenizer) -> Set<Int> {
         var ids: Set<Int> = []
-        if let data = try? Data(contentsOf: modelDirectory.appending(path: "tokenizer.json")),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let addedTokens = root["added_tokens"] as? [[String: Any]]
-        {
+        // The tokenizer has parsed this file already, so only this part is read again.
+        let tokenizerFile = modelDirectory.appending(path: "tokenizer.json")
+        if let addedTokens = JSONFieldReader.value(of: "added_tokens", in: tokenizerFile) as? [[String: Any]] {
             for entry in addedTokens {
                 if let id = entry["id"] as? Int {
                     ids.insert(id)

@@ -6,8 +6,7 @@ These reports describe performance problems in oiu and in the patched `vendor/` 
 
 ## Recommended order
 
-1. **A small change:** [the tokenizer cache](qwen4-tokenizer-cache-decoder.md).
-2. **One update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
+Start with **one update to MLX 0.33.0**, once mlx-swift has it. It covers [the overhead per operation](mlx-overhead-per-operation.md) in large part and [the Gated DeltaNet kernel](gated-delta-kernel-is-outdated.md).
 
 The other reports matter mainly for one model, one setting or one kind of request.
 
@@ -17,7 +16,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 | Report | Expected impact | Change |
 | --- | --- | --- |
-| [The Qwen4 tokenizer cache is read with a slow decoder](qwen4-tokenizer-cache-decoder.md) | Low, at most about 0.7 s after a load | Small |
 | [The whole conversation is tokenised again on every turn](conversation-is-tokenised-every-turn.md) | Low, at most 0.2 s for 207,000 tokens on an M6 | Medium |
 | [The chat template is rendered four to five times per request](chat-template-is-rendered-repeatedly.md) | Low on an M6, not measured on an M1 | Medium |
 | [Every image is decoded and scaled again on every turn](images-are-decoded-every-turn.md) | Medium with many screenshots, none otherwise | Medium |
@@ -50,10 +48,7 @@ The other reports matter mainly for one model, one setting or one kind of reques
 
 ## Left out
 
-**Known separately:**
-
-- Rounding the dense projections and the shared expert to 8-bit, and a fused `gate + up + SiLU` kernel for Qwen3.8.
-- Loading the tokenizer and the model at the same time, or keeping the tokenizer after an unload ([feature request](../feature_request.md#loading-the-tokenizer-and-the-model-at-the-same-time)).
+**Known separately:** rounding the dense projections and the shared expert to 8-bit, and a fused `gate + up + SiLU` kernel for Qwen3.8.
 
 **Already possible:** a smaller Qwen4 cache, with `kv_bits = 8` ([performance](../technical/performance.md#qwen4-with-an-8-bit-cache)).
 
