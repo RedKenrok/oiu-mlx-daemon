@@ -165,7 +165,7 @@ Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int
 - **Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and 4-bit, 6-bit or 8-bit weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
 - **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
 
-Prompts are read 25 to 29% faster on Qwen3.5, 20 to 25% faster on Qwen3.8 and 17 to 24% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
+Prompts are read 19 to 22% faster on Qwen3.5, 19 to 21% faster on Qwen3.8 and 18 to 23% faster on Muse Glimmer. Long prompts are read 10 to 13% faster on Qwen4.
 
 Decoding and MTP verify steps stay 16-bit.
 
