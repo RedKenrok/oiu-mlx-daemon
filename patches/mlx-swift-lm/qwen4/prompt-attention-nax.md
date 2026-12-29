@@ -14,7 +14,7 @@ On GPUs with tensor units (M5 and newer), for bf16, head dim 256, compression ra
 - **Indexer top-k.** An 8-bit atomic-histogram radix select picks the highest visible blocks per query, in ascending block order. Unused picks hold `n`, the block count, so the attention kernel skips them.
 - **Block attention.** One threadgroup of two simdgroups runs one (query, kv head) on 16-row tensor-unit tiles, reading the picked blocks and then the query's own block up to itself with an online softmax, and writing `[1, rows, heads, dims]` directly.
 
-The block attention puts the query heads of one kv head in the rows of one 16-row tile, so it needs 8 to 16 heads per kv head; with fewer, the rows past the heads would write into the next kv head's output. The kv cache must be a plain `KVCacheSimple`, and the batch must be 1. M1 to M4 GPUs use the MIT `simdgroup_matrix` path of `qwen4/prompt-attention-simdgroup`, and other shapes fall back to `qwen4/prompt-attention-kernels` or MLX. `Qwen4PromptKernels.recommended` now returns `.all` on every Apple Silicon GPU.
+The block attention puts the query heads of one kv head in the rows of one 16-row tile, so it needs 8 to 16 heads per kv head; with fewer, the rows past the heads would write into the next kv head's output. The kv cache must be a plain `KVCacheSimple`, and the batch must be 1. M1 to M4 GPUs use the MIT `simdgroup_matrix` path of `qwen4/prompt-attention-simdgroup`, and other shapes fall back to MLX. `Qwen4PromptKernels.recommended` now returns `.all` on every Apple Silicon GPU.
 
 ## Checks
 

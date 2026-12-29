@@ -1,8 +1,8 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index c7c7577..dcd8f20 100644
+index 8df1071..14ebc60 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-@@ -1108,23 +1108,24 @@ private final class Qwen4ExpAttention: Module {
+@@ -1077,23 +1077,24 @@ private final class Qwen4ExpAttention: Module {
                  heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
                  dtype: queries.dtype)
          if useNAXAttention, case .cacheOffset = position, let indexerCache,
@@ -31,8 +31,8 @@ index c7c7577..dcd8f20 100644
 +                first: picked.offset, scale: scale)
              return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
          }
-         // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than both MLX
-@@ -1137,7 +1138,7 @@ private final class Qwen4ExpAttention: Module {
+         // Score, pick and attend with `simdgroup_matrix` on M1 to M4 GPUs, faster than MLX.
+@@ -1106,7 +1107,7 @@ private final class Qwen4ExpAttention: Module {
                  heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
                  dtype: queries.dtype)
          if useSimdgroupAttention, case .cacheOffset = position, let indexerCache,
@@ -41,7 +41,7 @@ index c7c7577..dcd8f20 100644
          {
              guard
                  let picked = indexer.promptBlocks(
-@@ -1145,22 +1146,22 @@ private final class Qwen4ExpAttention: Module {
+@@ -1114,22 +1115,22 @@ private final class Qwen4ExpAttention: Module {
                      mode: .simdgroup)
              else {
                  let output = attentionWithCacheUpdate(
@@ -62,36 +62,6 @@ index c7c7577..dcd8f20 100644
 +                first: picked.offset, scale: scale)
              return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
          }
-         if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
-             let indexerCache,
--            let cache = kvCache as? KVCacheSimple,
--            type(of: cache) == KVCacheSimple.self,
-+            let cache = Qwen4ExpKeyValueCache(kvCache),
-             indexer.headDim >= 32, indexer.headDim % 32 == 0, indexer.headDim <= 512,
-             futureBlockCount <= 256 * 64,
-             qwen4ExpSupportsBlockSparseAttention(
-@@ -1171,24 +1172,23 @@ private final class Qwen4ExpAttention: Module {
-             if let picked = indexer.promptBlocks(
-                 x, projected: projected?[3], cache: indexerCache, rotary: position)
-             {
--                _ = cache.update(keys: keys, values: values)
-+                let dense = cache.appendDense(keys: keys, values: values)
-                 output = expandedDimensions(
-                     qwen4ExpBlockSparseAttention(
--                        queries: queries[0], keys: cache.keys![0], values: cache.values![0],
--                        kvLength: cache.offset, topBlocks: picked.topBlocks, offset: picked.offset,
-+                        queries: queries[0], keys: dense.keys[0], values: dense.values[0],
-+                        kvLength: cache.base.offset, topBlocks: picked.topBlocks, offset: picked.offset,
-                         compressRatio: indexer.compressRatio, scale: scale),
-                     axis: 0)
-             } else {
-                 output = attentionWithCacheUpdate(
--                    queries: queries, keys: keys, values: values, cache: cache, scale: scale,
-+                    queries: queries, keys: keys, values: values, cache: cache.base, scale: scale,
-                     mask: mask)
-             }
-             return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
-         }
  
          if S <= qwen4ExpKernelRows, B == 1, let indexerCache,
 -            let cache = kvCache as? KVCacheSimple,
@@ -100,7 +70,7 @@ index c7c7577..dcd8f20 100644
              qwen4ExpSupportsQSADecode(
                  heads: heads, kvHeads: kvHeads, dims: headDim, indexerDims: indexer.headDim,
                  dtype: queries.dtype)
-@@ -1199,13 +1199,14 @@ private final class Qwen4ExpAttention: Module {
+@@ -1140,13 +1141,14 @@ private final class Qwen4ExpAttention: Module {
              {
                  // A few decoded tokens read only their selected keys, by index, from the cache
                  // buffers.
@@ -119,7 +89,7 @@ index c7c7577..dcd8f20 100644
                      mask: mask)
              }
              return oProj(output.transposed(0, 2, 1, 3).reshaped(B, S, -1) * sigmoid(gate))
-@@ -1221,16 +1222,15 @@ private final class Qwen4ExpAttention: Module {
+@@ -1162,16 +1164,15 @@ private final class Qwen4ExpAttention: Module {
                  queries: queries, keys: takeAlong(cachedKeys, rows, axis: 2),
                  values: takeAlong(cachedValues, rows, axis: 2), scale: scale,
                  mask: .array(expandedDimensions(selection.valid, axis: 1)))
@@ -139,7 +109,7 @@ index c7c7577..dcd8f20 100644
                      indices: MLX.where(selection.valid, selection.tokens, Int32(-1))[0],
                      scale: scale),
                  axis: 0)
-@@ -2869,6 +2869,10 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2810,6 +2811,10 @@ package final class Qwen4ExpModelInner: Module {
      }
  }
  

@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 6393d72..542f26e 100644
+index 8429df4..515907d 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -402,8 +402,9 @@ private final class Qwen4ExpMRoPE {
@@ -100,9 +100,9 @@ index 6393d72..542f26e 100644
          }
          let kvLength = rawK.dim(1)
  
-@@ -818,7 +840,9 @@ private final class Qwen4ExpQSAIndexer: Module {
+@@ -816,7 +838,9 @@ private final class Qwen4ExpQSAIndexer: Module {
          _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
-         rotary position: Qwen4ExpRotary, mode: PromptBlockMode = .portable
+         rotary position: Qwen4ExpRotary, mode: PromptBlockMode
      ) -> (topBlocks: MLXArray, offset: Int)? {
 -        guard case .cacheOffset = position else { return nil }
 +        guard let textShift = position.textShift else {
@@ -111,7 +111,7 @@ index 6393d72..542f26e 100644
          let B = x.dim(0)
          let S = x.dim(1)
          let r = compressRatio
-@@ -826,7 +850,7 @@ private final class Qwen4ExpQSAIndexer: Module {
+@@ -824,7 +848,7 @@ private final class Qwen4ExpQSAIndexer: Module {
          let split = heads * headDim
          var rawK = qk[.ellipsis, split...].reshaped(B, S, headDim)
          let offset = cache.offset
@@ -120,7 +120,7 @@ index 6393d72..542f26e 100644
          let kvLength = rawK.dim(1)
          if kvLength <= tokenBudget {
              return nil
-@@ -840,7 +864,7 @@ private final class Qwen4ExpQSAIndexer: Module {
+@@ -838,7 +862,7 @@ private final class Qwen4ExpQSAIndexer: Module {
              queries = qwen4ExpPromptAttentionPrepK(
                  qk[.ellipsis, ..<split], normWeight: qLayerNorm.weight, eps: qLayerNorm.eps,
                  heads: heads, headDim: headDim, rotaryDim: rotaryDim, ropeBase: rotary.base,
@@ -129,7 +129,7 @@ index 6393d72..542f26e 100644
          } else {
              let q = qk[.ellipsis, ..<split].reshaped(B, S, heads, headDim)
              queries = rotary(
-@@ -1053,7 +1077,7 @@ private final class Qwen4ExpAttention: Module {
+@@ -1039,7 +1063,7 @@ private final class Qwen4ExpAttention: Module {
          let gate: MLXArray
          var queries: MLXArray
          var keys: MLXArray
@@ -138,7 +138,7 @@ index 6393d72..542f26e 100644
              case .scalar(let scalarOffset) = offset ?? .scalar(0),
              Qwen4PromptKernels.enabled.contains(.attention),
              qNorm.groupSize == nil, kNorm.groupSize == nil,
-@@ -1068,11 +1092,12 @@ private final class Qwen4ExpAttention: Module {
+@@ -1054,7 +1078,8 @@ private final class Qwen4ExpAttention: Module {
              let prepared = qwen4ExpAttentionPrep(
                  queries: qRaw, keys: kRaw, queryWeight: qNorm.weight, keyWeight: kNorm.weight,
                  eps: (qNorm.eps, kNorm.eps), heads: heads, kvHeads: kvHeads,
@@ -148,29 +148,7 @@ index 6393d72..542f26e 100644
              queries = prepared.queries
              keys = prepared.keys
              gate = qRaw.reshaped(B, S, heads, -1)[.ellipsis, headDim...].reshaped(B, S, -1)
--        } else if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
-+        } else if S > qwen4ExpKernelRows, B == 1, let textShift = position.textShift,
-             case .scalar(let scalarOffset) = offset ?? .scalar(0),
-             qwen4ExpSupportsPromptAttentionPrep(
-                 dtype: qRaw.dtype, headDim: headDim, rotaryDim: rotary.dimensions,
-@@ -1083,12 +1108,14 @@ private final class Qwen4ExpAttention: Module {
-         {
-             let preppedQ = qwen4ExpPromptAttentionPrepQ(
-                 qRaw, normWeight: qNorm.weight, eps: qNorm.eps, heads: heads, headDim: headDim,
--                rotaryDim: rotary.dimensions, ropeBase: rotary.base, offset: scalarOffset)
-+                rotaryDim: rotary.dimensions, ropeBase: rotary.base,
-+                offset: scalarOffset + textShift)
-             queries = preppedQ.queries
-             gate = preppedQ.gate
-             keys = qwen4ExpPromptAttentionPrepK(
-                 kRaw, normWeight: kNorm.weight, eps: kNorm.eps, heads: kvHeads, headDim: headDim,
--                rotaryDim: rotary.dimensions, ropeBase: rotary.base, offset: scalarOffset)
-+                rotaryDim: rotary.dimensions, ropeBase: rotary.base,
-+                offset: scalarOffset + textShift)
-         } else {
-             let qSplit = qRaw.reshaped(B, S, heads, -1).split(parts: 2, axis: -1)
-             gate = qSplit[1].reshaped(B, S, -1)
-@@ -1107,7 +1134,7 @@ private final class Qwen4ExpAttention: Module {
+@@ -1076,7 +1101,7 @@ private final class Qwen4ExpAttention: Module {
              && qwen4ExpSupportsBlockAttention(
                  heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
                  dtype: queries.dtype)
@@ -179,7 +157,7 @@ index 6393d72..542f26e 100644
              let cache = Qwen4ExpKeyValueCache(kvCache)
          {
              guard
-@@ -1137,7 +1164,7 @@ private final class Qwen4ExpAttention: Module {
+@@ -1106,7 +1131,7 @@ private final class Qwen4ExpAttention: Module {
              && qwen4ExpSupportsSimdgroupBlockAttention(
                  heads: heads, kvHeads: kvHeads, dims: headDim, ratio: indexer.compressRatio,
                  dtype: queries.dtype)
@@ -188,16 +166,7 @@ index 6393d72..542f26e 100644
              let cache = Qwen4ExpKeyValueCache(kvCache)
          {
              guard
-@@ -1159,7 +1186,7 @@ private final class Qwen4ExpAttention: Module {
-                 first: picked.offset, scale: scale)
-             return oProj(output.reshaped(B, S, -1) * sigmoid(gate))
-         }
--        if S > qwen4ExpKernelRows, B == 1, case .cacheOffset = position,
-+        if S > qwen4ExpKernelRows, B == 1, position.textShift != nil,
-             let indexerCache,
-             let cache = Qwen4ExpKeyValueCache(kvCache),
-             indexer.headDim >= 32, indexer.headDim % 32 == 0, indexer.headDim <= 512,
-@@ -2895,13 +2922,16 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2775,13 +2800,16 @@ package final class Qwen4ExpModelInner: Module {
          return (hyperConnectionMixer(h).mixed, h)
      }
  
@@ -216,7 +185,7 @@ index 6393d72..542f26e 100644
          let ngram = layers.indices.compactMap { index in
              layers[index].ple.map {
                  (layer: index, table: $0.pleEmbedding, cache: cache[index] as? ArraysCache)
-@@ -2960,7 +2990,7 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2840,7 +2868,7 @@ package final class Qwen4ExpModelInner: Module {
                      ids[0..., range],
                      embeddings: embeddings.map { $0[0..., range, 0...] },
                      cache: cache,
@@ -225,7 +194,7 @@ index 6393d72..542f26e 100644
                      prefetchedNgramRows: currentRows.isEmpty ? nil : currentRows
                  ).streams)
              currentRows = nextRows
-@@ -2971,7 +3001,7 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2851,7 +2879,7 @@ package final class Qwen4ExpModelInner: Module {
              ids[0..., processed...],
              embeddings: embeddings.map { $0[0..., processed..., 0...] },
              cache: cache,
@@ -234,7 +203,7 @@ index 6393d72..542f26e 100644
              prefetchedNgramRows: currentRows.isEmpty ? nil : currentRows)
          streams.append(last.streams)
          prefill.progress?(total, total)
-@@ -2995,7 +3025,21 @@ package final class Qwen4ExpModelInner: Module {
+@@ -2875,7 +2903,21 @@ package final class Qwen4ExpModelInner: Module {
          let tokens = broadcast(
              expandedDimensions(index + expandedDimensions(shift, axis: 1), axis: 2),
              to: [batch, length, 3])
