@@ -161,6 +161,29 @@ extension ResponseSink {
     public func error(_ error: APIError) async {
         await self.error(error, format: .openAIChat)
     }
+
+    /// Opens a stream of Server-Sent Events. Sending the headers before the answer lets clients tell waiting from a failed connection.
+    func startEventStream() async {
+        await head(
+            status: 200,
+            headers: [("content-type", "text/event-stream"), ("cache-control", "no-cache")])
+    }
+
+    /// Calls `send` whenever nothing was written for `interval`, until the task is cancelled. Without it, a client can give up on a request that waits in the queue or reads a long prompt.
+    func keepAlive(interval: Duration, pollInterval: Duration, send: @Sendable () async -> Void) async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: pollInterval)
+            if Task.isCancelled { return }
+            if await lastWrite.duration(to: .now) >= interval {
+                await send()
+            }
+        }
+    }
+
+    /// Keeps a quiet stream open with comments, which every client of Server-Sent Events skips.
+    func keepAliveWithComments(interval: Duration, pollInterval: Duration) async {
+        await keepAlive(interval: interval, pollInterval: pollInterval) { await body(": waiting\n\n") }
+    }
 }
 
 /// Writes one generation response (streaming or single JSON) in a specific API format.
@@ -214,21 +237,13 @@ public actor ChatResponse: GenerationResponse {
 
     /// Send the role immediately so clients can distinguish queueing from a failed connection.
     public func start() async {
-        await writer.head(
-            status: 200,
-            headers: [("content-type", "text/event-stream"), ("cache-control", "no-cache")])
+        await writer.startEventStream()
         await send(delta: ["role": "assistant", "content": ""])
     }
 
     /// Keep a quiet stream open only while the request task group is active.
     public func keepAlive(interval: Duration = .seconds(15), pollInterval: Duration = .seconds(5)) async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: pollInterval)
-            if Task.isCancelled { return }
-            if await writer.lastWrite.duration(to: .now) >= interval {
-                await writer.body(": waiting\n\n")
-            }
-        }
+        await writer.keepAliveWithComments(interval: interval, pollInterval: pollInterval)
     }
 
     /// Only a single JSON response needs to retain the complete answer.

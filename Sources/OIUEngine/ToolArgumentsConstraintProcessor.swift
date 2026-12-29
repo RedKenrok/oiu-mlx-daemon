@@ -58,29 +58,18 @@ struct ToolArgumentsConstraintProcessor: LogitProcessor {
         }
         let vocabSize = logits.dim(-1)
         table.ensureSize(vocabSize)
-        let originalShape = logits.shape
-        let originalType = logits.dtype
 
         switch phase {
         case .prefix(let index):
             guard index < prefixTokens.count else { return logits }
-            let target = prefixTokens[index]
-            guard target >= 0, target < vocabSize else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: [target], in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: [prefixTokens[index]])
 
         case .arguments:
             if automaton.isComplete {
                 if let firstSuffix = suffixTokens.first, firstSuffix >= 0, firstSuffix < vocabSize {
-                    return JSONConstrainedLogitProcessor.keepOnly(
-                        tokenIDs: [firstSuffix], in: logits, shape: originalShape, dtype: originalType)
+                    return logits.keepingOnly(tokenIDs: [firstSuffix])
                 }
-                let allowedEOS = table.eosTokenIDs.filter { $0 >= 0 && $0 < vocabSize }
-                if !allowedEOS.isEmpty {
-                    return JSONConstrainedLogitProcessor.keepOnly(
-                        tokenIDs: Array(allowedEOS), in: logits, shape: originalShape, dtype: originalType)
-                }
-                return logits
+                return logits.keepingOnly(tokenIDs: table.eosTokenIDs)
             }
             let validIDs = JSONConstrainedLogitProcessor.resolveValidTokenIDs(
                 for: automaton,
@@ -89,24 +78,14 @@ struct ToolArgumentsConstraintProcessor: LogitProcessor {
                 maskCache: maskCache,
                 allowEOSOnComplete: false,
                 reasoningStartTokenIDs: reasoningStartTokenIDs)
-            guard !validIDs.isEmpty else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: validIDs, in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: validIDs)
 
         case .suffix(let index):
             guard index < suffixTokens.count else { return logits }
-            let target = suffixTokens[index]
-            guard target >= 0, target < vocabSize else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: [target], in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: [suffixTokens[index]])
 
         case .done:
-            let allowedEOS = table.eosTokenIDs.filter { $0 >= 0 && $0 < vocabSize }
-            if !allowedEOS.isEmpty {
-                return JSONConstrainedLogitProcessor.keepOnly(
-                    tokenIDs: Array(allowedEOS), in: logits, shape: originalShape, dtype: originalType)
-            }
-            return logits
+            return logits.keepingOnly(tokenIDs: table.eosTokenIDs)
         }
     }
 
@@ -286,10 +265,7 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
         switch phase {
         case .prefix(let index):
             guard index < prefixTokens.count else { return logits }
-            let target = prefixTokens[index]
-            guard target >= 0, target < vocabSize else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: [target], in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: [prefixTokens[index]])
 
         case .expectTag(let buffer, let seenKeys):
             let candidates = tagTargets(seenKeys: seenKeys)
@@ -299,9 +275,7 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
                 allowLeadingWhitespace: buffer.isEmpty,
                 logits: logits,
                 limit: limit)
-            guard !validIDs.isEmpty else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: validIDs, in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: validIDs)
 
         case .rawEnumValue(_, let choices, let leadingNewlinePending, let buffer, _):
             let validIDs = matchingRawEnumTokenIDs(
@@ -310,9 +284,7 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
                 leadingNewlinePending: leadingNewlinePending,
                 logits: logits,
                 limit: limit)
-            guard !validIDs.isEmpty else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: validIDs, in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: validIDs)
 
         case .jsonParameterValue(_, let automaton, _, _, _):
             let validIDs = JSONConstrainedLogitProcessor.resolveValidTokenIDs(
@@ -322,9 +294,7 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
                 maskCache: maskCache,
                 allowEOSOnComplete: false,
                 reasoningStartTokenIDs: reasoningStartTokenIDs)
-            guard !validIDs.isEmpty else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: validIDs, in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: validIDs)
 
         case .freeStringValue:
             // Leave free-string parameter text unconstrained except disallowing EOS and reasoning starts.
@@ -337,18 +307,10 @@ struct QwenXMLToolArgumentsProcessor: LogitProcessor {
 
         case .closeParameter(let tokens, let index, _), .closingSuffix(let tokens, let index):
             guard index < tokens.count else { return logits }
-            let target = tokens[index]
-            guard target >= 0, target < vocabSize else { return logits }
-            return JSONConstrainedLogitProcessor.keepOnly(
-                tokenIDs: [target], in: logits, shape: originalShape, dtype: originalType)
+            return logits.keepingOnly(tokenIDs: [tokens[index]])
 
         case .done:
-            let allowedEOS = table.eosTokenIDs.filter { $0 >= 0 && $0 < vocabSize }
-            if !allowedEOS.isEmpty {
-                return JSONConstrainedLogitProcessor.keepOnly(
-                    tokenIDs: Array(allowedEOS), in: logits, shape: originalShape, dtype: originalType)
-            }
-            return logits
+            return logits.keepingOnly(tokenIDs: table.eosTokenIDs)
         }
     }
 

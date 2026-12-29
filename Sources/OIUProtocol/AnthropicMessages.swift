@@ -493,9 +493,7 @@ public actor AnthropicResponse: GenerationResponse {
 
     /// Sends SSE headers immediately; emits `message_start` now unless deferred until the cache plan runs.
     public func start() async {
-        await writer.head(
-            status: 200,
-            headers: [("content-type", "text/event-stream"), ("cache-control", "no-cache")])
+        await writer.startEventStream()
         if !deferMessageStart {
             await emitMessageStart(expectedReusedTokens: 0)
         }
@@ -533,12 +531,8 @@ public actor AnthropicResponse: GenerationResponse {
 
     /// Sends Anthropic `ping` events every `interval` while the request waits in the queue or reads a long prompt.
     public func keepAlive(interval: Duration = .seconds(15), pollInterval: Duration = .seconds(5)) async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: pollInterval)
-            if Task.isCancelled { return }
-            if await writer.lastWrite.duration(to: .now) >= interval {
-                await sendEvent("ping", payload: .object(["type": "ping"]))
-            }
+        await writer.keepAlive(interval: interval, pollInterval: pollInterval) {
+            await sendEvent("ping", payload: .object(["type": "ping"]))
         }
     }
 

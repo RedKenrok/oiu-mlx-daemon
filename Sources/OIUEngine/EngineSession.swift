@@ -535,63 +535,11 @@ extension EngineActor {
                 }
             }
 
-            let readSummary: GenerationSummary
-            let countedReasoningTokens: Int
-            let stopped: Bool
-            let generationTask: Task<Void, Never>
-            if includeLogprobs {
-                let (logprobStream, task) = generateLoopTask(
-                    promptTokenCount: prompt.tokens.count,
-                    modelConfiguration: context.configuration,
-                    tokenizer: context.tokenizer,
-                    iterator: prefillOutcome.iterator,
-                    handler: LogProbabilityTokenLoopHandler(handler))
-                generationTask = task
-                let reader = Task { () -> (GenerationSummary, Int, Bool) in
-                    var summary = GenerationSummary(promptTokens: prompt.tokens.count)
-                    var reasoningCounter = ReasoningTokenCounter { chunk in
-                        tokenizer.encode(text: chunk, addSpecialTokens: false).count
-                    }
-                    var pendingLogprobs: [TokenLogProbability] = []
-                    var toolParser: StreamingToolCallParser? =
-                        streamToolCallsIncrementally ? StreamingToolCallParser(tools: requestTools) : nil
-                    var wasStopped = false
-                    for await wrapped in logprobStream {
-                        if !wasStopped, stopChecks.isStopRequested() {
-                            wasStopped = true
-                            task.cancel()
-                        }
-                        if failure.message != nil {
-                            task.cancel()
-                            if case .generation(.info) = wrapped {} else { continue }
-                        }
-                        switch wrapped {
-                        case .probability(let probabilities):
-                            pendingLogprobs.append(
-                                Engine.convertLogProbabilities(probabilities, tokenizer: tokenizer))
-                        case .generation(let event):
-                            await handleGenerationEvent(
-                                event, pendingLogprobs: &pendingLogprobs, toolParser: &toolParser,
-                                summary: &summary, reasoningCounter: &reasoningCounter,
-                                cancelGeneration: { task.cancel() })
-                        }
-                    }
-                    let counted = iteratorTracksReasoning ? 0 : reasoningCounter.finish()
-                    return (summary, counted, wasStopped)
-                }
-                (readSummary, countedReasoningTokens, stopped) = await withTaskCancellationHandler {
-                    await reader.value
-                } onCancel: {
-                    task.cancel()
-                }
-            } else {
-                let (stream, task) = generateLoopTask(
-                    promptTokenCount: prompt.tokens.count,
-                    modelConfiguration: context.configuration,
-                    tokenizer: context.tokenizer,
-                    iterator: prefillOutcome.iterator,
-                    handler: handler)
-                generationTask = task
+            /// Reads the stream of `generation` to its end, and returns the summary, the reasoning tokens counted here, and whether a requested stop ended it. `convert` turns an element of the stream into a generation event or a log probability.
+            func readAnswer<Element: Sendable>(
+                _ stream: AsyncStream<Element>, of generation: Task<Void, Never>,
+                convert: @escaping @Sendable (Element) -> LogProbabilityGeneration<Generation>
+            ) async -> (GenerationSummary, Int, Bool) {
                 // An AsyncStream ends at once when the task that reads it is cancelled. The
                 // generation sends its token counts and times as the last event, even after a
                 // cancel, so the stream is read in a task of its own and only the generation
@@ -607,31 +555,62 @@ extension EngineActor {
                     var toolParser: StreamingToolCallParser? =
                         streamToolCallsIncrementally ? StreamingToolCallParser(tools: requestTools) : nil
                     var wasStopped = false
-                    for await event in stream {
+                    for await element in stream {
                         // Cancelling the generation ends it after the current token, and the
                         // stream still delivers the token counts as its last event.
                         if !wasStopped, stopChecks.isStopRequested() {
                             wasStopped = true
-                            task.cancel()
+                            generation.cancel()
                         }
+                        let converted = convert(element)
                         // After an MLX error the tokens are garbage, so none of them goes out.
                         if failure.message != nil {
-                            task.cancel()
-                            if case .info = event {} else { continue }
+                            generation.cancel()
+                            if case .generation(.info) = converted {} else { continue }
                         }
-                        await handleGenerationEvent(
-                            event, pendingLogprobs: &pendingLogprobs, toolParser: &toolParser,
-                            summary: &summary, reasoningCounter: &reasoningCounter,
-                            cancelGeneration: { task.cancel() })
+                        switch converted {
+                        case .probability(let probabilities):
+                            pendingLogprobs.append(
+                                Engine.convertLogProbabilities(probabilities, tokenizer: tokenizer))
+                        case .generation(let event):
+                            await handleGenerationEvent(
+                                event, pendingLogprobs: &pendingLogprobs, toolParser: &toolParser,
+                                summary: &summary, reasoningCounter: &reasoningCounter,
+                                cancelGeneration: { generation.cancel() })
+                        }
                     }
                     let counted = iteratorTracksReasoning ? 0 : reasoningCounter.finish()
                     return (summary, counted, wasStopped)
                 }
-                (readSummary, countedReasoningTokens, stopped) = await withTaskCancellationHandler {
+                return await withTaskCancellationHandler {
                     await reader.value
                 } onCancel: {
-                    task.cancel()
+                    generation.cancel()
                 }
+            }
+
+            let readSummary: GenerationSummary
+            let countedReasoningTokens: Int
+            let stopped: Bool
+            let generationTask: Task<Void, Never>
+            if includeLogprobs {
+                let (stream, task) = generateLoopTask(
+                    promptTokenCount: prompt.tokens.count,
+                    modelConfiguration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    iterator: prefillOutcome.iterator,
+                    handler: LogProbabilityTokenLoopHandler(handler))
+                generationTask = task
+                (readSummary, countedReasoningTokens, stopped) = await readAnswer(stream, of: task) { $0 }
+            } else {
+                let (stream, task) = generateLoopTask(
+                    promptTokenCount: prompt.tokens.count,
+                    modelConfiguration: context.configuration,
+                    tokenizer: context.tokenizer,
+                    iterator: prefillOutcome.iterator,
+                    handler: handler)
+                generationTask = task
+                (readSummary, countedReasoningTokens, stopped) = await readAnswer(stream, of: task) { .generation($0) }
             }
             var summary = readSummary
             summary.promptSeconds += snapshotPrefillSeconds

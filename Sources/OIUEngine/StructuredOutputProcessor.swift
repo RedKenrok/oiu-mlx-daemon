@@ -181,18 +181,11 @@ struct JSONConstrainedLogitProcessor: LogitProcessor {
         if reasoningGate.isActiveReasoning {
             return logits
         }
-        let vocabSize = logits.dim(-1)
-        table.ensureSize(vocabSize)
-        let originalShape = logits.shape
-        let originalType = logits.dtype
+        table.ensureSize(logits.dim(-1))
 
         // When the root JSON value is already complete, allow EOS tokens only.
         if automaton.isComplete {
-            let allowed = table.eosTokenIDs.filter { $0 >= 0 && $0 < vocabSize }
-            if !allowed.isEmpty {
-                return Self.keepOnly(tokenIDs: Array(allowed), in: logits, shape: originalShape, dtype: originalType)
-            }
-            return logits
+            return logits.keepingOnly(tokenIDs: table.eosTokenIDs)
         }
 
         let validIDs = Self.resolveValidTokenIDs(
@@ -202,8 +195,7 @@ struct JSONConstrainedLogitProcessor: LogitProcessor {
             maskCache: maskCache,
             allowEOSOnComplete: true,
             reasoningStartTokenIDs: reasoningStartTokenIDs)
-        guard !validIDs.isEmpty else { return logits }
-        return Self.keepOnly(tokenIDs: validIDs, in: logits, shape: originalShape, dtype: originalType)
+        return logits.keepingOnly(tokenIDs: validIDs)
     }
 
     /// Resolves valid token IDs for `automaton` using cache -> top-256 fast path -> first-scalar bucket scan -> full fallback.
@@ -312,19 +304,6 @@ struct JSONConstrainedLogitProcessor: LogitProcessor {
         }
         return top.map(\.index)
     }
-
-    /// Builds a masked logits tensor preserving original logits for `tokenIDs` and setting all others to `-inf`.
-    static func keepOnly(
-        tokenIDs: [Int], in logits: MLXArray, shape: [Int], dtype: DType
-    ) -> MLXArray {
-        let vocabSize = logits.dim(-1)
-        let flat = logits.reshaped(-1)
-        let indices = MLXArray(tokenIDs.map(UInt32.init))
-        let kept = flat[indices]
-        var masked = MLXArray.full([vocabSize], values: MLXArray(-Float.infinity).asType(dtype))
-        masked[indices] = kept
-        return masked.reshaped(shape)
-    }
 }
 
 /// `LogitProcessor` that forces an exact sequence of opening tool-call prefix tokens (for `tool_choice: "required"`
@@ -357,10 +336,7 @@ struct ForcedPrefixLogitProcessor: LogitProcessor {
         guard !reasoningGate.isActiveReasoning, nextIndex < prefixTokens.count else {
             return logits
         }
-        let target = prefixTokens[nextIndex]
-        guard target >= 0, target < logits.dim(-1) else { return logits }
-        return JSONConstrainedLogitProcessor.keepOnly(
-            tokenIDs: [target], in: logits, shape: logits.shape, dtype: logits.dtype)
+        return logits.keepingOnly(tokenIDs: [prefixTokens[nextIndex]])
     }
 
     /// Advances either the reasoning gate or the forced-prefix cursor with the sampled token.

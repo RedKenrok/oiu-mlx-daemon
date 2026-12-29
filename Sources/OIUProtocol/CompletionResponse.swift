@@ -64,20 +64,12 @@ public actor CompletionResponse: GenerationResponse {
 
     /// Sends the headers at once, so that clients can tell waiting from a failed connection.
     public func start() async {
-        await writer.head(
-            status: 200,
-            headers: [("content-type", "text/event-stream"), ("cache-control", "no-cache")])
+        await writer.startEventStream()
     }
 
     /// Keeps a quiet stream open only while the request task group is active.
     public func keepAlive(interval: Duration = .seconds(15), pollInterval: Duration = .seconds(5)) async {
-        while !Task.isCancelled {
-            try? await Task.sleep(for: pollInterval)
-            if Task.isCancelled { return }
-            if await writer.lastWrite.duration(to: .now) >= interval {
-                await writer.body(": waiting\n\n")
-            }
-        }
+        await writer.keepAliveWithComments(interval: interval, pollInterval: pollInterval)
     }
 
     /// Sends or keeps one piece of the answer. The engine passes the whole answer to a raw prompt on as content.
