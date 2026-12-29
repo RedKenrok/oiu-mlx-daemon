@@ -11,7 +11,7 @@ oiu is a local model server for Apple silicon Macs, created alongside [uio](http
 | Inspect the service, change settings and manage the disk cache | [Commands](reference/configuration.md#commands) |
 | Start the daemon on demand, and give its memory back when it is idle | [Run on demand](getting-started.md#run-on-demand) |
 | Enable HTTPS, Tailscale, LAN or local plain HTTP access (`oiu remote`) | [Network and remote access](remote-access.md) |
-| Read long prompts faster on an M5 or newer Mac, with 8-bit activations (`int8_prefill`): 19 to 22% on Qwen3.5, 19 to 21% on Qwen3.8, 18 to 23% on Muse Glimmer, 10 to 13% on long Qwen4 prompts | [INT8 prefill](reference/configuration.md#int8-prefill-int8_prefill--true) |
+| Read long prompts faster on an M5 or newer Mac, with 8-bit activations (`int8_prefill`): 19 to 22% on Qwen3.5, 19 to 21% on Qwen3.8, 20 to 25% on Muse Glimmer, 10 to 13% on long Qwen4 prompts | [INT8 prefill](reference/configuration.md#int8-prefill-int8_prefill--true) |
 | Run Qwen4 with a longer context or in much less memory, at a lower speed (`expert_memory_gb`) | [Expert streaming](reference/configuration.md#expert-streaming-expert_memory_gb) |
 
 ## Supported model families

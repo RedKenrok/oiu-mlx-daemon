@@ -48,3 +48,4 @@ file Libraries/MLXVLM/Qwen3VLEmbedding.swift qwen35
 file Libraries/MLXLLM/Models/DFlash2.swift muse_glimmer
 file Libraries/MLXLMCommon/DFlash2Target.swift muse_glimmer
 file Libraries/MLXVLM/Models/MuseGlimmer.swift muse_glimmer
+file Libraries/MLXVLM/Models/MuseGlimmerNorms.swift muse_glimmer

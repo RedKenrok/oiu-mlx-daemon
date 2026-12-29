@@ -52,3 +52,4 @@ speed muse-glimmer/dflash2-target.patch
 speed qwen4/checkpoint-names.patch
 speed qwen4/prompt-kernels-after-image.patch
 speed common/qwen-vision-attention-inputs.patch
+speed muse-glimmer/norm-kernel.patch
