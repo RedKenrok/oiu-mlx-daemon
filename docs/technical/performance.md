@@ -339,7 +339,7 @@ Muse-Glimmer-1.5-30B-oQ4e with Meta's draft model `Muse-Glimmer-1.5-30B-assistan
 - **The gain depends on the text.** Prose is 1.4 to 2.4 times as fast as without drafts, and a changed file 6 times.
 - **The whole block is the best limit.** Each step chooses how many of the 15 drafts it checks. A lower `mtp_drafts` makes edits and copies slower, and does not make prose clearly faster.
 - **The speed and the text vary between runs,** because the choice follows measured times ([why](#choosing-the-number-of-drafts-per-step)).
-- **Prompts take as long as without drafts,** and the draft model takes about 3 GB.
+- **Prompts take as long as without drafts,** and the draft model takes about 3 GB. Its cache does not grow with the conversation: after a prompt of 45,924 tokens, oiu holds 20 GB.
 
 ### Copies without a draft model
 

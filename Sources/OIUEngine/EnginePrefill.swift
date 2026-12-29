@@ -104,6 +104,7 @@ extension Engine {
                 targetState = try prefill(
                     segmentInput, model: model, cache: entry.layers, state: targetState, stepSize: stepSize)
             }
+            entry.drafter?.keepWindow(at: point)
             try failure?.check(promptTokens: prompt.tokens.count)
             entry.tokens = Array(prompt.cacheKeys[..<point])
             if let targetState, !targetState.isEmpty {
