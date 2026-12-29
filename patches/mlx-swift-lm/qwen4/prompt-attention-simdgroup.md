@@ -8,7 +8,7 @@ MLX's sparse attention for Qwen4 does more work than needed on Apple M1 to M4 GP
 
 ## The change
 
-For bfloat16 and float16, head dim 256, compression ratio 4, up to 8,192 blocks (32,768 tokens), and 1 to 16 query heads per kv head, a prompt step longer than the kernel row limit runs five clean-room MIT kernels. A longer cache reads the picked blocks with MLX's `Qwen4ExpSparseAttention`.
+For bfloat16 and float16, head dim 256, compression ratio 4, up to 8,192 blocks (32,768 tokens), and 1 to 16 query heads per kv head, a prompt step longer than the kernel row limit runs five clean-room MIT kernels. A longer cache does not fit the radix top-k, and reads the picked blocks with MLX's `Qwen4ExpSparseAttention`.
 
 - **Norms and rotary (`qwen4ExpAttentionPrep`).** One threadgroup of 64 threads per (token, head) runs the q and k RMS norms and partial rotary, and writes `[1, heads, tokens, dims]` directly while leaving the output gate as a strided view of the q projection. It repeats MLX's `rms_single_row` and `rope` kernels step for step, so its output matches MLX bit for bit on M5 and newer and on all norm dimensions on M1 to M4 (within 1 ULP on a few high-frequency rotary pairs).
 - **Indexer block scores (`qwen4ExpSimdgroupBlockScores`).** Four simdgroups (2×2) compute a 32×64 tile with `simdgroup_matrix<float, 8, 8>`, staging 16-dim slices of `q` and `k` in threadgroup memory with coalesced vector loads and summing `relu(q . k)` across all heads in registers into float32 `[rows, blocks]`.
@@ -32,8 +32,6 @@ On the MacBook Air (M1, 8 GB, `applegpu_g13g`) at 2,048 rows with 20,000 cached 
 - **Indexer (scores + top-k):** 10.78 + 11.84 = 22.62 ms against 47.61 + 7.43 = 55.04 ms for MLX (2.10x faster on scores + top-k alone).
 - **Block attention:** 82.54 to 84.28 ms on clustered picks (62.74 ms shared, 102.08 ms random) against 96.16 to 98.04 ms (104.97 ms shared, 136.84 ms random) for MLX's `Qwen4ExpSparseAttention` (1.17x to 1.67x faster).
 - **Total (clustered 0.1):** 107.78 ms against 154.23 ms for MLX (1.43x faster).
-
-Kernels of the same kind for longer caches, without the radix top-k, are slower than MLX: with these M1 to M4 kernels forced on the Mac mini (M6, 32 GB), the last 31,000 tokens of a prompt of 47,000 took 57 s with them and 32 to 34 s with `Qwen4ExpSparseAttention`.
 
 ## Licence
 

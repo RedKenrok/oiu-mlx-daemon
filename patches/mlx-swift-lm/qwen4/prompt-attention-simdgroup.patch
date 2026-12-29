@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index fb0a6bc..4a214ce 100644
+index fb0a6bc..8f2e36c 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -417,11 +417,15 @@ private enum Qwen4ExpRotary {
@@ -28,7 +28,7 @@ index fb0a6bc..4a214ce 100644
 +    }
 +
 +    /// The top-k blocks a prompt step reads, or `nil` when every visible token fits in the
-+    /// budget (or the prompt attention kernel is unavailable). The blocks
++    /// budget. The blocks
 +    /// are sorted, for ``qwen4ExpSimdgroupBlockAttention``.
 +    func promptBlocks(
 +        _ x: MLXArray, projected: MLXArray?, cache: Qwen4ExpIndexerKeyCache,
@@ -1691,10 +1691,10 @@ index 0000000..3e4344e
 +}
 diff --git a/Tests/MLXLMTests/Qwen4ExpPromptKernelTests.swift b/Tests/MLXLMTests/Qwen4ExpPromptKernelTests.swift
 new file mode 100644
-index 0000000..384d653
+index 0000000..567b409
 --- /dev/null
 +++ b/Tests/MLXLMTests/Qwen4ExpPromptKernelTests.swift
-@@ -0,0 +1,124 @@
+@@ -0,0 +1,125 @@
 +// Copyright © 2026 Apple Inc.
 +
 +import Foundation
@@ -1704,10 +1704,10 @@ index 0000000..384d653
 +
 +@testable import MLXLMCommon
 +
-+/// Small-shape correctness tests comparing every Qwen4Exp prompt kernel against its general MLX
-+/// reference path, including partial blocks, warm offsets, padded KV caches, and top-k ties.
++/// Compares small prompt kernels of Qwen4 with the MLX operations that they replace.
 +@Suite(.serialized) struct Qwen4ExpPromptKernelTests {
 +
++    /// The norm and the rotary of the indexer queries, also with a warm cache.
 +    @Test func indexerQueryPrepMatchesRMSNormAndRoPE() throws {
 +        guard Device.defaultDevice().deviceType == .gpu else { return }
 +
@@ -1739,6 +1739,7 @@ index 0000000..384d653
 +        }
 +    }
 +
++    /// The hyper-connections, the order of the expert routes, and Gated DeltaNet.
 +    @Test func promptHyperConnectionAndGatedDeltaNetAndRouteSortMatchReference() {
 +        guard Device.defaultDevice().deviceType == .gpu else { return }
 +

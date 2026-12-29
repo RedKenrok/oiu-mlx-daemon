@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 8429df4..515907d 100644
+index 93ce101..01fa300 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -402,8 +402,9 @@ private final class Qwen4ExpMRoPE {
@@ -260,7 +260,7 @@ index 10701d5..197be85 100644
          // Without a cache, chunks would not see each other: one forward takes the prompt.
          let total = tokens.dim(1)
 diff --git a/Tests/MLXLMTests/Qwen4MoETests.swift b/Tests/MLXLMTests/Qwen4MoETests.swift
-index db6d08b..dbb9aa7 100644
+index db6d08b..46b82f3 100644
 --- a/Tests/MLXLMTests/Qwen4MoETests.swift
 +++ b/Tests/MLXLMTests/Qwen4MoETests.swift
 @@ -311,6 +311,82 @@ final class Qwen4MoETests: XCTestCase {
@@ -273,7 +273,7 @@ index db6d08b..dbb9aa7 100644
 +        guard Device.defaultDevice().deviceType == .gpu else {
 +            throw XCTSkip("The prompt kernels need a Metal GPU")
 +        }
-+        // The tensor units, the simdgroup kernels, and the kernels for any shape.
++        // The tensor units, the simdgroup kernels, and `Qwen4ExpSparseAttention`.
 +        try checkTextAfterAnImage(keyValueHeads: 1, headDimension: 256, sections: [11, 11, 10])
 +        try checkTextAfterAnImage(keyValueHeads: 2, headDimension: 256, sections: [11, 11, 10])
 +        try checkTextAfterAnImage(keyValueHeads: 1, headDimension: 128, sections: [6, 5, 5])

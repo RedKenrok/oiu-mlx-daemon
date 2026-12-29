@@ -1,5 +1,5 @@
 diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
-index 4a214ce..ccbd558 100644
+index 8f2e36c..11f41da 100644
 --- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 +++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
 @@ -806,11 +806,12 @@ private final class Qwen4ExpQSAIndexer: Module {
@@ -10,7 +10,7 @@ index 4a214ce..ccbd558 100644
      }
  
      /// The top-k blocks a prompt step reads, or `nil` when every visible token fits in the
-     /// budget (or the prompt attention kernel is unavailable). The blocks
+     /// budget. The blocks
 -    /// are sorted, for ``qwen4ExpSimdgroupBlockAttention``.
 +    /// are sorted, for ``qwen4ExpBlockAttention`` or ``qwen4ExpSimdgroupBlockAttention``.
      func promptBlocks(
