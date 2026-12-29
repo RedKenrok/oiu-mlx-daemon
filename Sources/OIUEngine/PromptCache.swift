@@ -924,6 +924,8 @@ public final class PromptCache {
     private var lastDrafterBytesPerToken: Int?
     /// The most recent non-zero size of one recurrent/rotating snapshot, retained after eviction.
     private var lastSnapshotBytes = 0
+    /// The most recent size of the drafter's window, retained when the newest entry has no drafter or leaves memory.
+    private var lastWindowBytes = 0
 
     /// The tokens of the most recently used entry, so a new prompt can be compared with them.
     var latestTokens: [Int] {
@@ -1060,10 +1062,12 @@ public final class PromptCache {
                     $0 + Entry.bytes(of: Entry.snapshotCopy(of: latest.layers[$1]))
                 }
             }
-            let total = measured + (latest.drafter?.windowBytes ?? 0)
-            if total > 0 { lastSnapshotBytes = total }
+            if measured > 0 { lastSnapshotBytes = measured }
+            if let drafter = latest.drafter, drafter.windowBytes > 0 || !drafter.keepsOnlyWindow {
+                lastWindowBytes = drafter.windowBytes
+            }
         }
-        return lastSnapshotBytes
+        return lastSnapshotBytes + lastWindowBytes
     }
 
     /// Finds the best in-memory entry for `tokens`. When `preferringDrafter` is true and an entry

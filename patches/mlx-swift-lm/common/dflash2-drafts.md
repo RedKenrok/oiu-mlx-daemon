@@ -10,7 +10,7 @@ The draft model comes from [mlx-swift-lm#909](https://github.com/ml-explore/mlx-
 
 - It reads the configuration of Meta's checkpoint: a nested `block_size`, `rope_parameters`, and draft layers with a sliding window.
 - A finished state is one row behind the target, like the state of the Qwen drafters. So oiu's prompt cache and SSD cache can keep it.
-- `DFlash2ContextCache` keeps only the rows that a layer with a sliding window reads, plus 64 rows to go back. The pull request keeps every row, which costs 20 KB per token with Meta's checkpoint. A copy of the cache holds the window alone.
+- `DFlash2ContextCache` keeps only the rows that a layer with a sliding window reads, plus a few rows to go back: at least 64 when its buffer is rebuilt. The pull request keeps every row, which costs 20 KB per token with Meta's checkpoint. A copy of the cache holds the window alone.
 - The feature rows of rounds that do not draft (rounds with a copied draft) are projected after 64 rows, because they take far more memory than their keys and values.
 - `persistentTargetState` leaves out the list of layers that a drafter asks for. That list is part of a request, and a saved cache cannot hold it.
 - Copied drafts of `common/mtp-context-copy` work next to the drafts of this model. A copy may fill the whole block, also when the last rounds drafted fewer tokens.
