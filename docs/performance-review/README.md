@@ -23,7 +23,6 @@ The other reports matter mainly for one model, one setting or one kind of reques
 | Report | Expected impact | Change |
 | --- | --- | --- |
 | [A thinking budget makes MTP check its drafts one by one](thinking-budget-disables-batched-verification.md) | Low with a thinking budget, none otherwise | Small to medium |
-| [Copying from the conversation works only with an MTP head](copies-need-a-draft-head.md) | Not measured for edits on models without a head, none for prose | Medium |
 | [The pinned MLX has a known slowdown per operation](mlx-overhead-per-operation.md) | Low to medium for decode | Medium |
 
 ### Prompt reading on the GPU

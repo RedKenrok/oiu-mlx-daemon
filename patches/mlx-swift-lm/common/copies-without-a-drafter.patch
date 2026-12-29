@@ -1,0 +1,223 @@
+diff --git a/Libraries/MLXLMCommon/PromptLookupDecoding.swift b/Libraries/MLXLMCommon/PromptLookupDecoding.swift
+index 849e490..bae92e7 100644
+--- a/Libraries/MLXLMCommon/PromptLookupDecoding.swift
++++ b/Libraries/MLXLMCommon/PromptLookupDecoding.swift
+@@ -90,9 +90,9 @@ public enum PromptLookupError: Error, LocalizedError {
+ /// > Positional anchors resolved against the cache offset, such as M-RoPE deltas, qualify.
+ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+     private var base: TokenIterator
+-    /// The index, and how the target verifies what it proposes. `nil` when the cache cannot take
++    /// What proposes drafts, and how the target verifies them. `nil` when the cache cannot take
+     /// back a rejected proposal.
+-    private let lookup: (index: PromptLookupIndex, verification: Verification)?
++    private let lookup: (source: DraftSource, verification: Verification)?
+     private let configuration: PromptLookupConfiguration
+     private let batchGreedy: Bool
+     private var proposal: [Int] = []
+@@ -140,11 +140,14 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+     ///   - components: Optional logit processors and validation.
+     ///   - configuration: Lookup capacity, confidence, and draft limits.
+     ///   - history: Complete logical prompt when `input` contains only an uncached suffix.
++    ///   - copyProposer: Proposes drafts instead of the token frequencies. It must already hold
++    ///     the complete prompt, and it paces itself, so turn off `configuration.adaptive`.
+     public init(
+         input: LMInput, model: any LanguageModel, cache: [KVCache]? = nil,
+         state: LMOutput.State? = nil, parameters: GenerateParameters,
+         components: GenerationComponents = .init(),
+-        configuration: PromptLookupConfiguration = .init(), history: [Int]? = nil
++        configuration: PromptLookupConfiguration = .init(), history: [Int]? = nil,
++        copyProposer: ContextCopyProposer? = nil
+     ) throws {
+         try configuration.validate()
+         let plan = try parameters.kvCachePlan()
+@@ -153,7 +156,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+             cacheStorage: KVCacheStorage(
+                 try cache ?? model.newCache(parameters: parameters), plan: plan),
+             state: state, parameters: parameters, components: components,
+-            configuration: configuration, history: history)
++            configuration: configuration, history: history, copyProposer: copyProposer)
+     }
+ 
+     package init(
+@@ -161,6 +164,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+         state: LMOutput.State? = nil, parameters: GenerateParameters,
+         components: GenerationComponents = .init(),
+         configuration: PromptLookupConfiguration = .init(), history: [Int]? = nil,
++        copyProposer: ContextCopyProposer? = nil,
+         checkpointsAt checkpointPositions: [Int] = [],
+         checkpointsBeforeRemainder: Bool = false
+     ) throws {
+@@ -184,10 +188,11 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+ 
+         let start = Date.timeIntervalSinceReferenceDate
+         self.lookup = Verification(cacheStorage, input: input).map {
++            if let copyProposer { return (.copies(copyProposer), $0) }
+             let index = PromptLookupIndex(
+                 capacity: configuration.contextSize, maximumOrder: configuration.maxNGramLength)
+             index.append(contentsOf: history ?? input.text.tokens.asArray(Int.self))
+-            return (index, $0)
++            return (.frequencies(index), $0)
+         }
+         proposal.reserveCapacity(configuration.maxDraftTokens + 1)
+         pending.reserveCapacity(configuration.maxDraftTokens + 1)
+@@ -222,7 +227,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+ 
+     private mutating func advance() {
+         let indexedCurrent = knownToken != nil
+-        if let knownToken { lookup?.index.append(knownToken) }
++        if let knownToken { lookup?.source.append(knownToken) }
+         let remaining = maxTokens.map { $0 - tokenCount } ?? (configuration.maxDraftTokens + 1)
+         let count = Swift.min(draftLimit, remaining - 1, positionsBeforeCompression - 1)
+         guard let lookup, count > 0 else {
+@@ -236,14 +241,25 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+             return
+         }
+ 
+-        lookup.index.draft(
+-            maximumTokens: count + (indexedCurrent ? 0 : 1),
+-            minimumOrder: configuration.minNGramLength,
+-            minimumOccurrences: configuration.minimumOccurrences,
+-            minimumConfidence: configuration.minimumConfidence, into: &proposal)
++        switch lookup.source {
++        case .frequencies(let index):
++            index.draft(
++                maximumTokens: count + (indexedCurrent ? 0 : 1),
++                minimumOrder: configuration.minNGramLength,
++                minimumOccurrences: configuration.minimumOccurrences,
++                minimumConfidence: configuration.minimumConfidence, into: &proposal)
++        case .copies(let proposer):
++            proposal = proposer.propose(limit: count + (indexedCurrent ? 0 : 1))
++        }
+         // The async pipeline's carried token is not yet on the CPU. Skip its guess and
+         // verify the remaining guesses against the actual token, without stalling the GPU.
+-        if !indexedCurrent && !proposal.isEmpty { proposal.removeFirst() }
++        if !indexedCurrent && !proposal.isEmpty {
++            let guess = proposal.removeFirst()
++            // A copy can be wide, so a wrong first token costs more than the stall.
++            if case .copies = lookup.source, base.y.tokens.item(Int.self) != guess {
++                proposal.removeAll(keepingCapacity: true)
++            }
++        }
+         guard !proposal.isEmpty else {
+             lookupMissCount += 1
+             misses += 1
+@@ -342,8 +358,11 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+             correction = final
+         }
+ 
+-        if !indexedCurrent { lookup?.index.append(pending[0]) }
+-        for token in pending.dropFirst() { lookup?.index.append(token) }
++        if !indexedCurrent { lookup?.source.append(pending[0]) }
++        for token in pending.dropFirst() { lookup?.source.append(token) }
++        if case .copies(let proposer) = lookup?.source {
++            proposer.observe(accepted: accepted, drafted: proposal.count)
++        }
+         base.y = .init(tokens: MLXArray([correction]))
+         knownToken = correction
+         switch pass {
+@@ -356,7 +375,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+             // The replay reads the correction too, so it is also the step that follows it.
+             pending.append(correction)
+             pendingProbabilities.append(base.deferredLogProbabilities)
+-            lookup?.index.append(correction)
++            lookup?.source.append(correction)
+             let output = replay(pending[...], from: checkpoint, state: state)
+             base.y = .init(tokens: base.convertToToken(logits: output.logits))
+             knownToken = nil
+@@ -394,7 +413,7 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+         base.tokenCount = tokenCount
+         guard let token = base.next() else { return }
+         if tokenCount % 256 == 0 { lastMemoryClear = tokenCount }
+-        if !indexedCurrent { lookup?.index.append(token) }
++        if !indexedCurrent { lookup?.source.append(token) }
+         knownToken = nil
+         pending.append(token)
+         pendingProbabilities.append(base.lastLogProbabilities)
+@@ -459,6 +478,21 @@ public struct PromptLookupTokenIterator: TokenIteratorProtocol {
+ }
+ 
+ extension PromptLookupTokenIterator {
++    /// Where the drafts come from.
++    private enum DraftSource {
++        /// The most frequent continuations in the recent context.
++        case frequencies(PromptLookupIndex)
++        /// What followed the longest earlier match.
++        case copies(ContextCopyProposer)
++
++        func append(_ token: Int) {
++            switch self {
++            case .frequencies(let index): index.append(token)
++            case .copies(let proposer): proposer.extend(CollectionOfOne(token))
++            }
++        }
++    }
++
+     /// How a verification pass keeps only the prefix of the proposal the target accepts.
+     private enum Verification {
+         /// Every leaf is attention: the pass writes a staged round and commits the prefix.
+diff --git a/Tests/MLXLMTests/PromptLookupTokenIteratorTests.swift b/Tests/MLXLMTests/PromptLookupTokenIteratorTests.swift
+index bc0be9e..815406f 100644
+--- a/Tests/MLXLMTests/PromptLookupTokenIteratorTests.swift
++++ b/Tests/MLXLMTests/PromptLookupTokenIteratorTests.swift
+@@ -343,6 +343,61 @@ struct PromptLookupTokenIteratorTests {
+         #expect(try #require(lookup.speculativeDecodingTelemetry).acceptedDraftTokenCount > 0)
+     }
+ 
++    /// Copies proposed by a `ContextCopyProposer` keep the plain tokens and the cache, whole,
++    /// partly rejected or stopped early.
++    @Test(arguments: [false, true], [80, 21, 9, 5, 2])
++    func copyProposerDraftsMatchAutoregressive(recurrent: Bool, stopAfter: Int) throws {
++        let prompt = Array(repeating: Array(0 ..< 8), count: 4).flatMap { $0 }
++        for contextSensitive in [false, true] {
++            let parameters = GenerateParameters(maxTokens: 80, temperature: 0)
++            let plainModel = LookupHistoryModel(
++                contextSensitive: contextSensitive, recurrent: recurrent)
++            let copyModel = LookupHistoryModel(
++                contextSensitive: contextSensitive, recurrent: recurrent)
++            var plain = try TokenIterator(
++                input: LMInput(tokens: MLXArray(prompt)), model: plainModel, parameters: parameters)
++            let proposer = ContextCopyProposer(context: prompt, minimumMatch: 3)
++            var copies = try PromptLookupTokenIterator(
++                input: LMInput(tokens: MLXArray(prompt)), model: copyModel, parameters: parameters,
++                configuration: .init(maxDraftTokens: 15, adaptive: false), copyProposer: proposer)
++
++            let expected = Array(lookupDrain(&plain).prefix(stopAfter))
++            var emitted = [Int]()
++            while emitted.count < stopAfter, let token = copies.next() { emitted.append(token) }
++            copies.finalizeGeneration()
++
++            #expect(emitted == expected)
++            let timeline = copies.cacheStorage.processedTokenCount
++            #expect(timeline >= prompt.count + emitted.count - 1)
++            #expect(timeline <= prompt.count + emitted.count)
++            #expect(copies.cacheStorage.nativeAttentionOffsetsAreAligned)
++            if recurrent {
++                #expect(
++                    runningSum(copies.cache) == (prompt + emitted).prefix(timeline).reduce(0, +))
++            }
++            if stopAfter == 80, !contextSensitive {
++                #expect(proposer.acceptedCount > 40)
++                // The newest match is 8 tokens back, so a copy has at most 8 tokens.
++                #expect(copyModel.forwardWidths.filter { $0 < prompt.count - 1 }.max() == 9)
++                #expect(copyModel.forwardWidths.count < plainModel.forwardWidths.count / 3)
++            }
++        }
++    }
++
++    /// A copy whose first token the model did not choose is dropped before a wide step.
++    @Test func copyWithAWrongFirstTokenIsNotVerified() throws {
++        // The model counts up, but in the prompt 0 follows 0, 1, 2.
++        let prompt = [0, 1, 2, 0, 5, 6, 0, 1, 2]
++        let model = LookupHistoryModel(contextSensitive: false)
++        let proposer = ContextCopyProposer(context: prompt, minimumMatch: 3)
++        var copies = try PromptLookupTokenIterator(
++            input: LMInput(tokens: MLXArray(prompt)), model: model,
++            parameters: GenerateParameters(maxTokens: 4, temperature: 0),
++            configuration: .init(maxDraftTokens: 15, adaptive: false), copyProposer: proposer)
++        #expect(lookupDrain(&copies) == [3, 4, 5, 6])
++        #expect(proposer.proposedCount == 0)
++    }
++
+     @Test(arguments: [1, 2, 3, 5, 9, 13, 21])
+     func earlyStopRewindsTheWrappedWindow(stopAfter: Int) throws {
+         let prompt = Array(repeating: Array(0 ..< 8), count: 3).flatMap { $0 }

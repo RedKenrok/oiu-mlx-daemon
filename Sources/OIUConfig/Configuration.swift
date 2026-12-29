@@ -102,9 +102,8 @@ public struct Configuration: Sendable {
         "hyper_connections", "experts", "attention", "gated_delta_net", "expert_tiles",
     ]
 
-    /// Drafts up to 7 tokens by copying from the conversation, when the end of the text repeats
-    /// an earlier part of it, such as a file being edited. The model checks every copied token,
-    /// so the answers stay the same.
+    /// Drafts up to 15 tokens by copying from the conversation, when the end of the text repeats
+    /// an earlier part of it, such as a file being edited. The model checks every copied token.
     public var copyDrafts = true
     /// Opt-in KV cache quantization bit width (`8` for 8-bit affine KV caches on plain attention
     /// layers, or `nil` for default 16-bit caches).

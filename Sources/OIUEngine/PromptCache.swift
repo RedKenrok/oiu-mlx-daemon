@@ -114,7 +114,7 @@ public final class PromptCache {
         /// When nil, all snapshots are persisted (used by direct cache unit tests).
         var persistentPointLengths: Set<Int>? = nil
         /// The MTP head's cache, or nil when the model drafts without one or the head cannot
-        /// continue this entry. Without it, the next request generates without drafts.
+        /// continue this entry. Without it, the next request drafts only copies.
         var drafter: Drafter?
         /// Persistent target-model state (such as VLM M-RoPE position deltas) keyed by snapshot length.
         var states: [Int: LMOutput.State] = [:]

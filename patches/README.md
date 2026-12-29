@@ -60,6 +60,7 @@ The file `mlx-swift-lm/model-files` lists the source files that only some model 
 | [qwen35/mtp-wide-verify](mlx-swift-lm/qwen35/mtp-wide-verify.md) | [MIT](LICENSE-MIT) | Enables 15-token wide verify and 8-token chained MTP drafting on Qwen3.5 LLM and VLM. |
 | [qwen4/mtp-wide-verify](mlx-swift-lm/qwen4/mtp-wide-verify.md) | [MIT](LICENSE-MIT) | Enables 15-token wide verify, 16-row decode kernels, and 8-token chained MTP drafting on Qwen4 LLM and VLM. |
 | [common/mtp-context-copy](mlx-swift-lm/common/mtp-context-copy.md) | [MIT](LICENSE-MIT) | Adds persistent `ContextCopyProposer` (`copy`, `trim`, `resetRoundState`, 21-bit key guard) to `MTPSpeculativeTokenIterator`. |
+| [common/copies-without-a-drafter](mlx-swift-lm/common/copies-without-a-drafter.md) | [MIT](LICENSE-MIT) | Lets `PromptLookupTokenIterator` copy from the context with a `ContextCopyProposer`, for models without an MTP head or draft model. |
 | [common/mtp-round-pipelining](mlx-swift-lm/common/mtp-round-pipelining.md) | [MIT](LICENSE-MIT) | Pipelines stateful MTP drafter commits with `asyncEval` and batches sampled verification for draft-replay processors in `MTPSpeculativeTokenIterator.swift`. |
 | [qwen4/decode-kernels-8-bit](mlx-swift-lm/qwen4/decode-kernels-8-bit.md) | [MIT](LICENSE-MIT) | Enables fused Qwen4 decode kernels on mixed-precision 8-bit projections. |
 | [qwen4/decode-layer-groups](mlx-swift-lm/qwen4/decode-layer-groups.md) | [MIT](LICENSE-MIT) | Submits Qwen4 decode layers to the GPU in groups of 8. |
