@@ -20,8 +20,12 @@
 #   DECODE_CHANGES      optional jq filter for the decode prompts, such as '.reasoning_effort = "low"'
 #   OMLX_PORT           TCP port for temporary oMLX server (default 8010)
 #   OMLX_MODEL_SETTINGS JSON object of oMLX model settings (default {"a8_prefill_enabled": false}, which
-#                       keeps INT8 activation prefill off)
-#   SERVER_LOG_FILE     when set, the oMLX log lines about memory, expert offload and errors are added to this file
+#                       keeps INT8 activation prefill off). Everything else has the default of oMLX, also when the
+#                       user saved other settings for this model
+#   SERVER_LOG_FILE     when set, the log lines about memory, experts and errors are added to this file
+#   TOKENIZER_FILE      when set, the tokenizer.json that oiu derives for the checkpoint is copied to this file
+#   MEASURE             speed (default), or context for the longest prompt that gets an answer. The program must accept
+#                       long prompts, so set context_window for oiu and max_context_window for oMLX
 #
 # For omlx, the temporary server gets a random API key, so no stored key is needed. The script backs
 # up and restores ~/.omlx settings.
@@ -99,7 +103,7 @@ omlx_backup="$HOME/.omlx/oiu-bench-backup"
 # Keeps the lines that explain a run. The whole server log goes away with the temporary folder.
 save_server_log() {
     [ -n "${SERVER_LOG_FILE:-}" ] && [ -f "$work/server-$run.log" ] || return 0
-    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "expert offload|MoE offload|memory guard|forced to SSD|error" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
+    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "experts per layer|expert offload|MoE offload|memory guard|forced to SSD|error|A8 |KV cache compression|cache layers" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
 }
 
 stop_server() {
@@ -182,9 +186,9 @@ if [ "$program" = "omlx" ]; then
     touch "$HOME/.omlx/oiu-run.lock"
     omlx_backed_up=1
     ln -s "$model_path" "$work/models/$model"
-    # INT8 activation prefill is off by default, so the comparison uses exact prompt math.
+    # Only these settings count. The ones that the user saved for this model, such as a compressed cache, must not change the comparison.
     jq --arg model "$model" --argjson settings "$omlx_model_settings" \
-        '.models[$model] = ((.models[$model] // {}) + $settings)' \
+        '.models[$model] = $settings' \
         "$omlx_backup/model_settings.json" > "$HOME/.omlx/model_settings.json"
     program_version=$(omlx --version 2>&1 | tail -1)
 else
@@ -272,13 +276,8 @@ time_request() {
     return 1
 }
 
-run=1
-while [ "$run" -le "$runs" ]; do
-    echo "=== $model / $program run $run/$runs ==="
-    # Use a distinct source-text offset on every run so long prefill never hits a prefix cache.
-    prefill_offset=$(( 2600000 + (run - 1) * 150000 ))
-    prepare_source_body "$prefill_offset" "$prefill_chars" 16 "$work/prefill-$run.json"
-
+# Starts the program of this run, and sets `server_pid` and `target`. It listens when this returns.
+start_server() {
     if [ "$program" = "omlx" ]; then
         # oMLX keeps its prompt cache on disk between servers, and its key ignores most model settings. With the user's own cache folder, a prompt that an earlier run has read would not be cold.
         omlx serve --model-dir "$work/models" --port "$omlx_port" --memory-guard aggressive \
@@ -310,6 +309,55 @@ while [ "$run" -le "$runs" ]; do
         done
         target="unix:$socket"
     fi
+}
+
+# The memory of the server as {"phys_footprint": ...}. The experts in memory change during a run, so every record has it.
+footprint_json() {
+    footprint -p "$server_pid" 2>/dev/null | grep "phys_footprint:" | head -1 | sed 's/^[[:space:]]*//' | jq -cR '{phys_footprint: .}' | grep . || echo '{}'
+}
+
+# Finds the longest prompt that gets an answer, in steps of 25,000 characters of source code. It doubles the length until a prompt fails, and then halves the gap. A prompt that makes swap grow by more than 2 GB counts as failed, as in `oiu calibrate`. Each try starts a new server, because a failed prompt can leave the old one in a bad state.
+measure_context() {
+    # 900,000 characters are about 260,000 tokens. Longer prompts would take most of an hour each on the slowest rows.
+    longest=900000; low=0; high=; size=100000
+    while :; do
+        start_server
+        prepare_source_body 0 "$size" 64 "$work/context.json"
+        swap_before=$(sysctl -n vm.swapusage | sed -E 's/.*used = ([0-9]+).*/\1/')
+        timing=$(comparisons/stream-time.sh "$work/context.json" "$target" 2>"$work/timing-error") || timing='{}'
+        swap_growth=$(($(sysctl -n vm.swapusage | sed -E 's/.*used = ([0-9]+).*/\1/') - swap_before))
+        fits=true
+        if [ "$timing" = '{}' ] || [ "$swap_growth" -gt 2048 ]; then fits=false; fi
+        emit_record "context" "$size" "$run" "$timing" "{\"fits\":$fits,\"swap_growth_mb\":$swap_growth,\"is_longest_try\":$([ "$size" = "$longest" ] && echo true || echo false)}"
+        echo "  context/$size characters: fits=$fits $timing"
+        stop_server
+        # The next prompt starts with the same text, and must not find it in a prompt cache on the SSD.
+        rm -rf "$work/omlx-cache-$run" "$work/cache-$run"
+        if [ "$fits" = true ]; then low=$size; else high=$size; fi
+        [ "$low" -lt "$longest" ] || break
+        if [ -z "$high" ]; then
+            size=$((size * 2)); [ "$size" -le "$longest" ] || size=$longest
+        else
+            [ $((high - low)) -gt 25000 ] || break
+            size=$(((low + high) / 50000 * 25000))
+        fi
+    done
+}
+
+if [ "${MEASURE:-speed}" = context ]; then
+    measure_context
+    echo "wrote JSONL results to $out_file"
+    exit 0
+fi
+
+run=1
+while [ "$run" -le "$runs" ]; do
+    echo "=== $model / $program run $run/$runs ==="
+    # Use a distinct source-text offset on every run so long prefill never hits a prefix cache.
+    prefill_offset=$(( 2600000 + (run - 1) * 150000 ))
+    prepare_source_body "$prefill_offset" "$prefill_chars" 16 "$work/prefill-$run.json"
+
+    start_server
 
     # Warm up weights and kernels.
     comparisons/stream-time.sh "$work/warm.json" "$target" >/dev/null
@@ -317,23 +365,24 @@ while [ "$run" -le "$runs" ]; do
     # 1. Decode prompts (story, paragraph, edit, copy).
     for name in story paragraph edit copy; do
         timing=$(comparisons/stream-time.sh "$work/$name.json" "$target")
-        emit_record "decode" "$name" "$run" "$timing"
+        emit_record "decode" "$name" "$run" "$timing" "$(footprint_json)"
         echo "  decode/$name: $timing"
     done
 
     # 2. Agent turn 2 TTFT after turn 1 populates the turn cache.
     t1=$(time_request "$work/session-1.json")
-    emit_record "agent_turn_warmup" "1-change" "$run" "$t1"
+    emit_record "agent_turn_warmup" "1-change" "$run" "$t1" "$(footprint_json)"
     t2=$(time_request "$work/session-2.json")
-    emit_record "agent_turn" "2-test" "$run" "$t2"
+    emit_record "agent_turn" "2-test" "$run" "$t2" "$(footprint_json)"
     echo "  agent_turn/2-test: $t2"
 
     # 3. Cold long prefill (~21k tokens) and physical memory footprint.
     pf=$(comparisons/stream-time.sh "$work/prefill-$run.json" "$target")
-    fp_line=$(footprint -p "$server_pid" 2>/dev/null | grep "phys_footprint:" | head -1 | sed 's/^[[:space:]]*//' || true)
-    extra=$(jq -cn --arg fp "$fp_line" '{phys_footprint:$fp}')
+    extra=$(footprint_json)
     emit_record "prefill" "long" "$run" "$pf" "$extra"
-    echo "  prefill/long: $pf ($fp_line)"
+    echo "  prefill/long: $pf $extra"
+    # oiu derives the tokenizer.json that the Qwen4 checkpoint lacks.
+    if [ -n "${TOKENIZER_FILE:-}" ]; then cp "$work/cache-$run"/tokenizers/*.json "$TOKENIZER_FILE" 2>/dev/null || true; fi
 
     stop_server
     run=$((run + 1))

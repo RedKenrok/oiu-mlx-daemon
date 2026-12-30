@@ -9,7 +9,7 @@ The defaults are a good start on every Mac. These changes are worth it in some c
 | Goal | Setting | Models | What it costs |
 | --- | --- | --- | --- |
 | Read long prompts faster on M5 and newer | [`int8_prefill = true`](../reference/configuration.md#int8-prefill-int8_prefill--true) | Qwen4, Muse Glimmer, Qwen3.5, Qwen3.8 | The answers change a little |
-| A longer context, or less memory | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) | All except Mistral 5 | The answers change a little. The speed on M1 to M4 is not measured |
+| A longer context, or less memory | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) | All except Mistral 5 | The answers change a little. Muse Glimmer writes much slower after a long prompt. The speed on M1 to M4 is not measured |
 | Much less memory, or a model that does not fit | [`expert_memory_gb`](../reference/configuration.md#expert-streaming-expert_memory_gb) | Qwen4, Mistral 5 Nano | Slower answers, prompts and turns |
 | Write 16 to 54% faster on Qwen3.8 | `mtp_drafts = 3` | Qwen3.8 | A `seed` no longer repeats an answer. The default of 1 is best for Qwen4 |
 | Write faster on Muse Glimmer | [Meta's draft model](../getting-started.md) | Muse Glimmer 1.5 | About 3 GB of memory |
@@ -27,26 +27,45 @@ For agent work, choose the largest model that fits. Smaller models are faster, b
 
 ## How the comparison is measured
 
-`comparisons/readme-bench.sh` measures every row of the table in the README, with two server starts per row. The Mac runs nothing else, and only one program holds a model at a time. All requests run at temperature 0:
+`comparisons/readme-table.sh all` measures every row of the tables in the README and prints that section. It runs all rows once, and then all rows again, with a new server for each run. The Mac runs nothing else, and only one program holds a model at a time. All requests run at temperature 0. The tables show the mean of the two runs:
 
-- **Story:** an answer of 400 tokens.
-- **Paragraph:** an answer to a prompt of about 4,000 tokens with repeated text.
-- **Edit:** four changes in a Swift file of 154 lines. The model writes the whole file, without reasoning.
-- **Prefill:** a prompt of 20,075 to 25,716 tokens of source code, depending on the model and the run.
-- **Agent turn:** the time to the first token of the second turn of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`).
-- **Memory:** the footprint after the long prompt.
+- **Answer:** a story of 400 tokens.
+- **File edit:** four changes in a Swift file of 154 lines. The model writes the whole file, without reasoning.
+- **Prompt of 32k tokens:** the time to the first token after 110,000 characters of source code. That is 34,951 tokens for Qwen4, 31,585 for Muse Glimmer and 32,100 for Mistral 5 Nano.
+- **Next agent turn:** the time to the first token of the second turn of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`).
+- **Max. context:** the longest prompt of source code that gets an answer of 64 tokens. The length doubles until a prompt fails, and then the gap is halved until 25,000 characters (about 8,000 tokens) are left. A prompt also fails when swap grows by more than 2 GB. Each try has a new server, and each row is searched once. The search stops at 900,000 characters, about 260,000 tokens, and the table then says "≥" instead of "≈".
+- **Memory:** the least and the most physical footprint of the server, read after each request of the speed runs. It is not the peak during a request.
 
-The setup of the current table:
+The setup of the current tables:
 
 | Item | Value |
 | --- | --- |
 | Mac | Mac mini (M6, 32 GB), 12-core GPU, macOS 27.2.1, with the default limit for GPU memory |
-| oiu | `4f09433` for Qwen4 and `b1a71d6` for Qwen3.8. The edits and the agent turns use `b1a71d6` |
-| oiu without speed patches | `1faffb7`, built with `PATCH_SET=required` |
-| oMLX | 0.8.9, with INT8 prefill off |
-| Prompt steps of Qwen3.8 in oiu | 512 tokens. With the commits above, set `prefill_step_size = 512` to repeat them |
+| oiu | `fd6e05a` with all patches |
+| oMLX | 0.8.9 |
+| Checkpoints | `Qwen4-35B-A3B-oQ4e-mtp`, `Muse-Glimmer-1.5-30B-oQ4e` and `NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (Mistral 5 Nano) |
+| Both programs | The memory guard is `aggressive`. No run finds a prompt of an earlier run in a cache on the SSD |
 
-Measure the whole table again when it is out of date, with one commit for all rows of oiu.
+The settings of each row. Everything else has its default, apart from a higher context limit (300,000 tokens) in the context search:
+
+| Model | Row | Settings |
+| --- | --- | --- |
+| Qwen4 | oiu | `mtp = true` |
+| Qwen4 | oiu, optimised | The same, with `kv_bits = 8` and `int8_prefill = true` |
+| Qwen4 | oMLX | `mtp_enabled` on, `a8_prefill_enabled` off |
+| Qwen4 | oMLX, optimised | `mtp_enabled`, `a8_prefill_enabled` and `turboquant_kv_enabled` on, with the scheme `affine8` and 8 bits |
+| Muse Glimmer | oiu | `draft_model` is Meta's draft model |
+| Muse Glimmer | oiu, optimised | The same, with `kv_bits = 8` and `int8_prefill = true` |
+| Muse Glimmer | oMLX | `dflash_enabled` on with the same draft model, `skip_vision_encoder` on, `a8_prefill_enabled` off |
+| Muse Glimmer | oMLX, optimised | The same, with `a8_prefill_enabled` and `turboquant_kv_enabled` on, the scheme `affine8` and 8 bits |
+| Mistral 5 Nano | oiu | `mtp = false` |
+| Mistral 5 Nano | oMLX | `moe_expert_offload_enabled` on with 35% of the experts in memory, `skip_vision_encoder` on, `mtp_enabled` and `a8_prefill_enabled` off |
+
+- **No image encoder in oMLX.** It runs Muse Glimmer and Mistral 5 Nano without the image encoder (`skip_vision_encoder`).
+- **No drafts for Mistral 5 Nano.** oMLX cannot draft while it streams experts, so the draft head is off in both programs.
+- **No optimised rows for Mistral 5 Nano.** INT8 prefill and the 8-bit cache do not work for it in either program.
+
+Measure all tables again when they are out of date, with one commit for all rows of oiu.
 
 ## Slower alternatives
 

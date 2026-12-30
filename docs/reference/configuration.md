@@ -142,7 +142,7 @@ Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain atte
 kv_bits = 8
 ```
 
-**Other models: for a longer context.** The attention cache of Qwen3.5, Qwen3.8 and Muse Glimmer takes 47% less memory. On a Mac with 8 GB, the context window of Qwen3.5-4B becomes about 2.4 times as large. On M5 and newer, Qwen3.5-9B keeps its speed, and Qwen3.8-27B reads prompts about 4% slower. The speed of Muse Glimmer is not measured. M1 to M4 read prompts over an 8-bit cache without MLX's fused attention, and that is not compared with 16 bits. So use it there only when you need the room.
+**Other models: for a longer context.** The attention cache of Qwen3.5, Qwen3.8 and Muse Glimmer takes 47% less memory. On a Mac with 8 GB, the context window of Qwen3.5-4B becomes about 2.4 times as large. On M5 and newer, Qwen3.5-9B keeps its speed, and Qwen3.8-27B reads prompts about 4% slower. Muse Glimmer writes about as fast after a short prompt, but about a third slower after 32,000 tokens and about 70% slower after 262,000, measured together with INT8 prefill. M1 to M4 read prompts over an 8-bit cache without MLX's fused attention, and that is not compared with 16 bits. So use it there only when you need the room.
 
 **The answers change a little.** With the same text before it, the probability of a token moves by about 0.01 or less on average, and by 0.12 at most. Another token comes first at up to 4 of about 125 places. In uio's evaluation tasks, Qwen3.8-27B passes as many tasks with 8 as with 16 bits, and Qwen3.5-9B one of ten fewer. That is one attempt per task, so a difference of one says little.
 

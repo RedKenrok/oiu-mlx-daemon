@@ -29,20 +29,45 @@ All inference runs locally on your Mac. The Unix socket uses mode `0600` inside 
 
 ## Performance
 
-Each cell holds two runs on the Mac mini (M6, 32 GB) at temperature 0. Higher is better for decode and prefill, lower is better for the agent turn and memory:
+Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per second. The rows of oiu and oMLX without a note use settings that match as closely as possible: the same checkpoint, prompts read in 16 bits, a 16-bit cache, and the same way of drafting (guessing several tokens ahead). For oiu these are the defaults, apart from the draft model of Muse Glimmer. One difference remains: oiu also drafts by copying repeated text from the conversation, which helps with file edits. The long prompt has 31,600 to 35,000 tokens, depending on the model, and each speed is the mean of two runs.
 
-| Model | Program | Decode: story (tok/s) | Decode: paragraph (tok/s) | Decode: edit (tok/s) | Prefill, about 21,000 tokens (tok/s) | Agent turn (s) | Memory |
-|---|---|---|---|---|---|---|---|
-| Qwen4-35B-A3B-oQ4e-mtp | oiu | 54.5 / 56.5 | 57.9 / 61.3 | 109.7 / 109.5 | 1,586 / 1,581 | 0.76 / 0.88 | 22 GB |
-| | oiu without speed patches | 56.0 / 55.8 | 52.1 / 53.6 | 62.3 / 62.1 | 1,155 / 1,162 | 1.10 / 1.07 | 22 GB |
-| | oMLX | 57.4 / 57.1 | 57.9 / 58.0 | 100.2 / 103.2 | 1,640 / 1,625 | 0.99 / 1.00 | 23 GB |
-| Qwen3.8-27B-OptiQ-4bit | oiu | 12.3 / 12.1 | 13.9 / 13.7 | 43.5 / 44.3 | 256 / 260 | 4.64 / 4.55 | 21 GB |
-| | oiu without speed patches | 11.6 / 11.6 | 11.7 / 12.0 | 13.2 / 13.5 | 250 / 254 | 4.76 / 4.77 | 21 GB |
-| | oMLX | 8.1 / 8.1 | 8.0 / 8.0 | 8.0 / 7.9 | 283 / 278 | 4.20 / 4.22 | 22 GB |
+**Qwen4-35B-A3B** (mixture of experts, fits in memory, drafts with its own MTP head)
 
-- **Where oiu is ahead.** Qwen3.8 decodes 1.5 to 5.5 times as fast. On Qwen4, file edits are 6 to 10% faster and agent turns 11 to 24% shorter. oMLX does not load the draft head of this Qwen3.8 checkpoint.
-- **Where oMLX is ahead.** It reads long prompts faster on both models, and agent turns on Qwen3.8.
-- **Settings.** Both programs use their default model settings, except that INT8 prefill is off in oMLX.
+| Program | Answer | File edit | Prompt of 32k tokens | Next agent turn | Max. context | Memory |
+|---|---|---|---|---|---|---|
+| oiu | 56.2 tps | 109.7 tps | 23.1s | 0.90s | ≈126k tokens | 21GB to 23GB |
+| oiu, optimised <sup>[1]</sup> | 54.6 tps | 107.5 tps | 18.7s | 0.80s | ≈173k tokens | 21GB to 22GB |
+| oMLX | 50.7 tps | 109.1 tps | 22.7s | 0.97s | ≈71k tokens | 22GB to 24GB |
+| oMLX, optimised <sup>[2]</sup> | 48.6 tps | 103.6 tps | 20.1s | 0.91s | ≈79k tokens | 22GB to 24GB |
+
+**Muse Glimmer 1.5 30B** (dense, fits in memory, drafts with Meta's draft model)
+
+| Program | Answer | File edit | Prompt of 32k tokens | Next agent turn | Max. context | Memory |
+|---|---|---|---|---|---|---|
+| oiu | 26.2 tps | 60.6 tps | 107.7s | 4.69s | ≥262k tokens | 18GB to 20GB |
+| oiu, optimised <sup>[1]</sup> | 27.1 tps | 58.8 tps | 82.3s | 3.58s | ≥262k tokens | 18GB to 20GB |
+| oMLX | 15.5 tps | 57.0 tps | 123.6s | 4.29s | ≥262k tokens | 20GB |
+| oMLX, optimised <sup>[2]</sup> | 21.1 tps | 55.5 tps | 73.5s | 2.82s | ≥262k tokens | 21GB to 22GB |
+
+**Mistral 5 Nano 95B** (mixture of experts, larger than the memory, no draft model)
+
+| Program | Answer | File edit | Prompt of 32k tokens | Next agent turn | Max. context | Memory |
+|---|---|---|---|---|---|---|
+| oiu | 17.0 tps | 21.9 tps | 59.8s | 4.43s | ≈159k tokens | 17GB to 23GB |
+| oMLX | 15.6 tps | 14.6 tps | 93.6s | 4.53s | ≥267k tokens | 22GB |
+
+Not all experts of Mistral 5 Nano fit in memory, so both programs read the others from the SSD. In oMLX, the share in memory is a setting, here 35%, and oMLX only frees some of it while it reads a prompt. In oiu, the share changes by itself (26% to 39% in these runs): oiu keeps as many experts as fit, frees some to read a long prompt in fewer steps, and takes them back after the answer. So its memory changes too.
+
+<sup>[1]</sup> Reads prompts in 8 bits (`int8_prefill = true`), and stores the conversation in 8 bits (`kv_bits = 8`). The answers change a little:
+
+- **Qwen4** picks the same next token at 98.4% of the places. Only reading the prompt in shorter steps, with the default settings, gives 98.8%.
+- **Muse Glimmer** picks the same next token at 99.4% of the places. Only reading the prompt in shorter steps, with the default settings, gives 99.6%.
+
+<sup>[2]</sup> The same two choices in oMLX: `a8_prefill_enabled`, and `turboquant_kv_enabled` with the scheme `affine8` and 8 bits. oMLX keeps the last layer of the cache in 16 bits. How much its answers change was not measured.
+
+- **Where oiu is ahead.** With matching settings, it writes answers faster on all three models, most of all on Muse Glimmer (1.7 times as fast). Qwen4 fits a context of about 1.8 times the length, and Mistral 5 Nano writes file edits 1.5 times as fast and reads the long prompt in 36% less time.
+- **Where oMLX is ahead.** Agent turns on Muse Glimmer start sooner, and with the optimised settings it also reads the long prompt faster there. Mistral 5 Nano fits a much longer context.
+- **One speed is uncertain.** The two answers of Muse Glimmer in the optimised row of oMLX ran at 16.7 and 25.6 tps, so their mean says little.
 
 [Performance](docs/technical/performance.md) has the setup, and says which settings suit which model.
 
