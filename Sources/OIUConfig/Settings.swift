@@ -100,6 +100,8 @@ public struct Settings {
             var fields = Set(profiles[folder]?.keys.map { $0 } ?? []).union(model == nil ? [] : effective)
             // The global row shows the default of the Mac, so a model with another default needs its own row.
             if model?.sources["prefill_step_size"] == "large dense model" { fields.insert("prefill_step_size") }
+            // The global row only says `auto`, so each model shows the number that it gets.
+            if model?.sources["kv_bits"] == "auto" { fields.insert("kv_bits") }
             keys += fields.sorted().map { "models.\(folder).\($0)" }
         }
         if let requested, !keys.contains(requested), Self.profileKey(requested) == nil {
@@ -167,6 +169,7 @@ public struct Settings {
             case "file": return file.path
             case "profile": return profile
             case "checkpoint": return "checkpoint limit in config.json"
+            case "auto": return "auto"
             case "draft_model": return "config.json of the draft model"
             case "generation_config.json": return "generation_config.json"
             case "large dense model": return "default for large dense models"
@@ -230,7 +233,7 @@ public struct Settings {
         case "mtp_drafts":
             return (model.mtpDrafts, place(model.sources[name]))
         case "kv_bits":
-            return (model.kvBits ?? 16, place(model.sources[name]))
+            return (model.kvBits ?? "auto", place(model.sources[name]))
         case "prefill_bits":
             return (model.prefillBits, place(model.sources[name]))
         case "prompt_kernels":

@@ -231,7 +231,7 @@ public enum Calibration {
         try Calibration.Record(
             contextWindow: window, largestPrompt: passing, workingSetBytes: workingSet,
             fingerprint: checkpointFingerprint, mtp: model.mtp, mtpDrafts: model.mtpDrafts,
-            prefillStepSize: model.prefillStepSize, wireMemory: model.wireMemory, kvBits: model.kvBits ?? 16,
+            prefillStepSize: model.prefillStepSize, wireMemory: model.wireMemory, kvBits: model.kvBits,
             expertMemory: model.expertMemory
         )
         .save(folder: model.folderName, cacheDirectory: model.cacheDirectory)

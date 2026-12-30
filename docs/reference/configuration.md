@@ -26,8 +26,8 @@ SETTINGS: [--config FILE] [--model DIR | --models-directory DIR] [--model-id NAM
           [--context-window N] [--max-output-tokens N] [--temperature T] [--queue-size N] [--prefill-step-size N]
           [--idle-seconds N] [--model-idle-seconds N] [--preload true|false] [--cache-directory DIR]
           [--cache-memory-mb N] [--snapshot-interval N] [--ssd-cache-gb N]
-          [--mtp true|false] [--mtp-drafts N] [--copy-drafts true|false]
-          [--kv-bits 8|16] [--prefill-bits 8|false] [--prompt-kernels LIST]
+          [--drafting LIST] [--mtp-drafts N] [--kv-bits auto|8|16] [--prefill-bits 8|16]
+          [--prompt-kernels LIST]
           [--embedding-storage auto|backed|resident] [--wire-memory true|false]
           [--keep-warm-seconds N] [--keep-warm-on-battery true|false]
           [--record-requests true|false] [--memory-guard safe|balanced|aggressive|off]
@@ -117,7 +117,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `snapshot_interval` | `--snapshot-interval` | 16384 | live | Tokens between extra snapshots during long prefills; zero disables them. |
 | `drafting` | `--drafting` | all | restart | Ways to draft tokens, comma-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, and copy repeats spans of the conversation. |
 | `mtp_drafts` | `--mtp-drafts` | 1 (the whole block with a DFlash 2 draft model) | live | Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
-| `kv_bits` | `--kv-bits` | 16 | restart | Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift). |
+| `kv_bits` | `--kv-bits` | `auto` | restart | Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs when the model supports it, and otherwise 16. |
 | `prefill_bits` | `--prefill-bits` | 16 | restart | Bit width of the activations while a prompt is read. 8 reads long prompts faster on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer), with small measured drift. |
 | `prompt_kernels` | `--prompt-kernels` | all that beat MLX on this GPU | live | Enabled Qwen4 prompt-step Metal kernels, comma-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). |
 | `embedding_storage` | `--embedding-storage` | `auto` | restart | Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto. |
@@ -130,18 +130,30 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 
 A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `prefill_bits = 8` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
-## 8-bit KV cache (`kv_bits = 8`)
+## 8-bit KV cache (`kv_bits`)
 
-Setting `kv_bits = 8` (globally or inside `[models."FOLDER"]`) stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. A build with only the required patches keeps Qwen4 at 16 bits and writes a log line. Mistral 5 always keeps 16 bits, also with a log line, because its attention cannot read an 8-bit cache. Changing `kv_bits` separates SSD cache fingerprints automatically and marks existing calibrations as stale.
+The KV cache holds the keys and values of the attention for every token of the conversation. `kv_bits` sets how many bits each number takes, globally or inside `[models."FOLDER"]`:
 
-**Recommended for Qwen4.** The cache takes about 40% less memory per token, so the context window grows by about 70%. On M5 and newer, long prompts are also read 5 to 13% faster. Set 8 bits for Qwen4 there, and calibrate again. The default stays 16 bits, because one setting covers all models, and the answers change a little. The speed on M1 to M4 is not measured.
+| Value | Bits |
+|---|---|
+| `"auto"` (default) | 8 when the model supports it and the Mac has an M5 or newer (a GPU with tensor units). Otherwise 16 |
+| `8` | 8 when the model supports it, on every Mac. Otherwise 16, with a log line |
+| `16` | 16 |
+
+`oiu settings get models.FOLDER.kv_bits` shows the number that a model gets.
+
+With 8 bits, oiu stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. A build with only the required patches keeps Qwen4 at 16 bits. Mistral 5 always keeps 16 bits, because its attention cannot read an 8-bit cache. A change of the bits separates SSD cache fingerprints automatically and marks existing calibrations as stale.
+
+**Qwen4.** The cache takes about 40% less memory per token, so the context window grows by about 70% after a new calibration. On M5 and newer, long prompts are also read 5 to 13% faster. The speed on M1 to M4 is not measured.
+
+**Other models.** The attention cache of Qwen3.5, Qwen3.8 and Muse Glimmer takes 47% less memory. On a Mac with 8 GB, the context window of Qwen3.5-4B becomes about 2.4 times as large. On M5 and newer, Qwen3.5-9B keeps its speed, and Qwen3.8-27B reads prompts about 4% slower. Muse Glimmer writes about as fast after a short prompt, but about a third slower after 32,000 tokens and about 70% slower after 262,000, measured together with INT8 prefill. Set 16 bits for Muse Glimmer when the speed of long conversations matters more than the room:
 
 ```toml
-[models."Qwen4-35B-A3B-oQ4e-mtp"]
-kv_bits = 8
+[models."Muse-Glimmer-1.5-30B-oQ4e"]
+kv_bits = 16
 ```
 
-**Other models: for a longer context.** The attention cache of Qwen3.5, Qwen3.8 and Muse Glimmer takes 47% less memory. On a Mac with 8 GB, the context window of Qwen3.5-4B becomes about 2.4 times as large. On M5 and newer, Qwen3.5-9B keeps its speed, and Qwen3.8-27B reads prompts about 4% slower. Muse Glimmer writes about as fast after a short prompt, but about a third slower after 32,000 tokens and about 70% slower after 262,000, measured together with INT8 prefill. M1 to M4 read prompts over an 8-bit cache without MLX's fused attention, and that is not compared with 16 bits. So use it there only when you need the room.
+M1 to M4 read prompts over an 8-bit cache without MLX's fused attention, and that is not compared with 16 bits. So set 8 bits there only when you need the room.
 
 **The answers change a little.** With the same text before it, the probability of a token moves by about 0.01 or less on average, and by 0.12 at most. Another token comes first at up to 4 of about 125 places. In uio's evaluation tasks, Qwen3.8-27B passes as many tasks with 8 as with 16 bits, and Qwen3.5-9B one of ten fewer. That is one attempt per task, so a difference of one says little.
 

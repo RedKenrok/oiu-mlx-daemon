@@ -106,9 +106,8 @@ public struct Configuration: Sendable {
         "hyper_connections", "experts", "attention", "gated_delta_net", "expert_tiles",
     ]
 
-    /// Opt-in KV cache quantization bit width (`8` for 8-bit affine KV caches on plain attention
-    /// layers, or `nil` for default 16-bit caches).
-    public var kvBits: Int? = nil
+    /// Bit width of the KV caches of plain attention layers: 8 (affine), 16, or nil for `auto`. `ModelCatalog.configure` replaces nil by the number that `automaticKVBits` gives for the model.
+    public var kvBits: Int?
     /// Bit width of the activations in the prompt steps of quantized models. 8 bits need a GPU with
     /// tensor units (M5 and newer), and cover the projections the model family names. They read long
     /// prompts faster but change the answers more than the other kernels, so 16 is the default.
@@ -487,11 +486,11 @@ public struct Configuration: Sendable {
             }
             configuration.mtpDrafts = drafts
         }
-        if let bits = try int("kv_bits") {
-            guard bits == 8 || bits == 16 else {
-                throw ConfigurationError(message: "kv_bits must be 8 or 16")
+        if let text = string("kv_bits"), text != "auto" {
+            guard let bits = Int(text), bits == 8 || bits == 16 else {
+                throw ConfigurationError(message: "kv_bits must be auto, 8 or 16")
             }
-            configuration.kvBits = bits == 8 ? 8 : nil
+            configuration.kvBits = bits
         }
         if let bits = try int("prefill_bits") {
             guard bits == 8 || bits == 16 else {

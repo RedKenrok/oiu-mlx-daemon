@@ -260,7 +260,7 @@ macOS lets the GPU use only a part of the Mac's memory, about 27 GB on a 32 GB M
 
 1. **Measure what fits.** Run `oiu calibrate` while no daemon runs. It saves a context window that fits this Mac, so the daemon refuses a prompt that is too long at once. It takes a few minutes, and longer for a large model.
 2. **Keep fewer conversations in memory.** Lower `cache_memory_mb`. Older conversations then move to the SSD, and continue from there. For most models that costs little time.
-3. **Store the conversation in 8 bits.** Set `kv_bits = 8` for the model. A longer prompt then fits. This is recommended for Qwen4, which also reads long prompts faster with it. Qwen3.5 and Qwen3.8 keep almost the same speed on an M6, but M1 to M4 read prompts in a slower way with it. Not every model gains from it ([8-bit KV cache](reference/configuration.md#8-bit-kv-cache-kv_bits--8)).
+3. **Store the conversation in 8 bits.** A longer prompt then fits. On M5 and newer, this is the default for every model that supports it. On M1 to M4, set `kv_bits = 8` for the model. It can read prompts more slowly there ([8-bit KV cache](reference/configuration.md#8-bit-kv-cache-kv_bits)).
 4. **Give the GPU more memory.** Choose a limit that leaves at least 4 GB for macOS, in MB. For example, `sudo sysctl iogpu.wired_limit_mb=28672` allows 28 GB on a 32 GB Mac. Close other large programs while the model runs. The limit is lost at a restart, and `0` brings the default back.
 5. **Use a smaller model**, or the same model with fewer bits per weight.
 

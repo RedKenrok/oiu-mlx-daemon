@@ -151,7 +151,7 @@ Ways to draft tokens, comma\-separated or TOML array (or none/all): mtp uses the
 Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8\-27B. Default: 1 (the whole block with a DFlash 2 draft model).
 .TP
 .B kv_bits, \-\-kv\-bits
-Bit width for plain attention KV caches (16 default, or opt\-in 8 for more context with small measured drift). Default: 16.
+Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs when the model supports it, and otherwise 16. Default: auto.
 .TP
 .B prefill_bits, \-\-prefill\-bits
 Bit width of the activations while a prompt is read. 8 reads long prompts faster on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer), with small measured drift. Default: 16.

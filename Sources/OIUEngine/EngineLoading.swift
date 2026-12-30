@@ -553,10 +553,10 @@ extension Engine {
         #endif
     }
 
-    /// Resolves the effective KV cache bit width for `family`. A family whose attention reads 8-bit rows
+    /// Resolves the effective KV cache bit width for `family`, or nil for 16 bits. Without a number, `Configuration.automaticKVBits` chooses. A family whose attention reads 8-bit rows
     /// only in the kernels of the speed patches keeps 16 bits in a build without them.
     static func resolveKVBits(requested: Int?, family: any ModelFamily) -> Int? {
-        guard let requested, requested == 8 else { return nil }
+        guard (requested ?? Configuration.automaticKVBits(for: family)) == 8 else { return nil }
         guard family.supportsEightBitCache else {
             log("kv_bits = 8 does not work for \(family.displayName); using a 16-bit KV cache", category: .engine)
             return nil

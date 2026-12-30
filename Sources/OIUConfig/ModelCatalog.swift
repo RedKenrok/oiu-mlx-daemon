@@ -155,9 +155,10 @@ public struct ModelCatalog: Sendable {
                 }
                 continue
             }
-            if key == "kv_bits", let number = Int(value), number == 8 || number == 16 {
+            if key == "kv_bits" {
                 if base.sources[key] != "flag" {
-                    model.kvBits = number == 8 ? 8 : nil
+                    // `auto` is no number, so it undoes a global number.
+                    model.kvBits = Int(value)
                     model.sources[key] = "profile"
                 }
                 continue
@@ -213,6 +214,10 @@ public struct ModelCatalog: Sendable {
         {
             model.mtpDrafts = min(drafts, 15)
             model.sources["mtp_drafts"] = "draft_model"
+        }
+        if model.kvBits == nil {
+            model.kvBits = Configuration.automaticKVBits(for: ModelFamilyRegistry.detect(in: folder))
+            model.sources["kv_bits"] = "auto"
         }
         if model.temperature == nil {
             let fallback = declaredTemperature(modelDirectory: folder)

@@ -30,7 +30,8 @@ public enum SettingValueType: Sendable, Equatable {
     case string(allowEmpty: Bool)
     case bool
     case int(min: Int, max: Int?)
-    case intSet([Int])
+    /// One of the listed numbers, or also `auto`.
+    case intSet([Int], allowsAuto: Bool = false)
     case double(min: Double, max: Double?)
     /// A number above `above`, or one of `words`.
     case doubleOrWord(above: Double, words: [String])
@@ -62,10 +63,10 @@ public enum SettingValueType: Sendable, Equatable {
                 }
                 throw ConfigurationError(message: "\(key) must be at least \(minimum)")
             }
-        case .intSet(let allowed):
-            guard let number = Int(input), allowed.contains(number) else {
+        case .intSet(let allowed, let allowsAuto):
+            guard (allowsAuto && input == "auto") || Int(input).map(allowed.contains) == true else {
                 let list = allowed.map(String.init).joined(separator: " or ")
-                throw ConfigurationError(message: "\(key) must be \(list)")
+                throw ConfigurationError(message: "\(key) must be \(allowsAuto ? "auto, " : "")\(list)")
             }
         case .double(let minimum, let maximum):
             guard let number = Double(input), number.isFinite else {
@@ -102,8 +103,10 @@ public enum SettingValueType: Sendable, Equatable {
         switch self {
         case .bool:
             return Bool(input)! ? "true" : "false"
-        case .int, .intSet:
+        case .int:
             return String(Int(input)!)
+        case .intSet:
+            return Int(input).map { String($0) } ?? OrderedJSON.string(input).serialized
         case .double:
             return String(Double(input)!)
         case .doubleOrWord:
@@ -122,7 +125,8 @@ public enum SettingValueType: Sendable, Equatable {
         switch self {
         case .bool: return "true|false"
         case .int: return "N"
-        case .intSet(let allowed): return allowed.map(String.init).joined(separator: "|")
+        case .intSet(let allowed, let allowsAuto):
+            return ((allowsAuto ? ["auto"] : []) + allowed.map(String.init)).joined(separator: "|")
         case .double: return "T"
         case .doubleOrWord(_, let words): return (words + ["N"]).joined(separator: "|")
         case .enumeration(let allowed): return allowed.joined(separator: "|")
@@ -346,11 +350,11 @@ public struct SettingDescriptor: Sendable {
             purpose: "Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. "
                 + "Above 1, each step chooses how many. Use 3 for Qwen3.8-27B."),
         SettingDescriptor(
-            key: "kv_bits", flag: "kv-bits", valueType: .intSet([8, 16]), defaultDisplay: "16",
-            defaultValue: { 16 }, scopes: [.global, .profile], group: .tuning,
+            key: "kv_bits", flag: "kv-bits", valueType: .intSet([8, 16], allowsAuto: true), defaultDisplay: "`auto`",
+            defaultValue: { "auto" }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift)."
+                "Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs when the model supports it, and otherwise 16."
         ),
         SettingDescriptor(
             key: "prefill_bits", flag: "prefill-bits", valueType: .intSet([8, 16]), defaultDisplay: "16",

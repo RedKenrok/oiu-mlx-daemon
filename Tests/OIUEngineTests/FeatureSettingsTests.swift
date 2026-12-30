@@ -432,6 +432,7 @@ struct FeatureSettingsTests {
 
         let defaults = Configuration()
         #expect(defaults.kvBits == nil)
+        #expect(SettingDescriptor.byKey["kv_bits"]?.defaultValue() as? String == "auto")
         #expect(defaults.prefillBits == 16)
         #expect(defaults.promptKernels == Configuration.allPromptKernels)
 
@@ -458,7 +459,7 @@ struct FeatureSettingsTests {
         #expect(large.prefillBits == 8)
         #expect(small.prefillBits == 16)
         #expect(large.promptKernels == ["experts", "attention"])
-        #expect(small.kvBits == nil)
+        #expect(small.kvBits == 16)
         #expect(small.promptKernels.isEmpty)
 
         // Invalid values are rejected cleanly.
@@ -515,7 +516,13 @@ struct FeatureSettingsTests {
 
     /// Only a family that needs the kernels of the speed patches loses its 8-bit cache in a build without them.
     @Test func eightBitCacheFollowsTheFamily() {
-        #expect(Engine.resolveKVBits(requested: nil, family: GenericFamily()) == nil)
+        #expect(Engine.resolveKVBits(requested: 16, family: GenericFamily()) == nil)
+        #expect(Engine.resolveKVBits(requested: 8, family: Mistral5Family()) == nil)
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            // The settings and the engine must agree about the GPU.
+            #expect(GraphicsProcessor.hasTensorUnits == TensorUnits.isAvailable)
+            #expect(Engine.resolveKVBits(requested: nil, family: Qwen4Family()) == (TensorUnits.isAvailable ? 8 : nil))
+        #endif
         #expect(Engine.resolveKVBits(requested: 8, family: GenericFamily()) == 8)
         #expect(Engine.resolveKVBits(requested: 8, family: Qwen35Family()) == 8)
         #if OIU_REQUIRED_PATCHES_ONLY
@@ -523,6 +530,48 @@ struct FeatureSettingsTests {
         #else
             #expect(Engine.resolveKVBits(requested: 8, family: Qwen4Family()) == 8)
         #endif
+    }
+
+    /// `kv_bits = "auto"` gives 8 bits only when the family, the build and the GPU all support it.
+    @Test func automaticKVBitsNeedSupportAndTensorUnits() {
+        for (family, tensorUnits, patches, bits): (any ModelFamily, Bool, Bool, Int) in [
+            (Qwen4Family(), true, true, 8), (Qwen4Family(), false, true, 16), (Qwen4Family(), true, false, 16),
+            (Qwen35Family(), true, true, 8), (Qwen35Family(), true, false, 8), (Qwen35Family(), false, true, 16),
+            (MuseGlimmerFamily(), true, true, 8), (Mistral5Family(), true, true, 16),
+        ] {
+            #expect(
+                Configuration.automaticKVBits(for: family, hasTensorUnits: tensorUnits, hasSpeedPatches: patches)
+                    == bits, "\(family.displayName), tensor units \(tensorUnits), speed patches \(patches)")
+        }
+        for (generation, variant, expected) in [(17, "S", true), (16, "S", false), (18, "P", true), (17, "P", false)] {
+            #expect(
+                GraphicsProcessor.hasTensorUnits(generation: generation, variant: variant) == expected,
+                "\(generation)\(variant)")
+        }
+    }
+
+    /// A number for `kv_bits` wins over `auto`, a profile can go back to `auto`, and `oiu settings` shows the number that each model gets.
+    @Test func numbersWinOverAutomaticKVBits() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configFile = root.appendingPathComponent("config.toml")
+        try Data(
+            "models_directory = \"\(root.path)\"\nkv_bits = 16\n[models.\"SmallModel\"]\nkv_bits = \"auto\"\n".utf8
+        ).write(to: configFile)
+        let automatic = Configuration.automaticKVBits(for: GenericFamily())
+        let catalog = try ModelCatalog(try Configuration.load(arguments: ["--config", configFile.path]))
+        #expect(catalog.model(named: "LargeModel")?.kvBits == 16)
+        #expect(catalog.model(named: "SmallModel")?.kvBits == automatic)
+        let flagged = try ModelCatalog(
+            try Configuration.load(arguments: ["--config", configFile.path, "--kv-bits", "8"]))
+        #expect(flagged.models.allSatisfy { $0.kvBits == 8 })
+
+        try Settings.edit(file: configFile, arguments: ["kv_bits", "auto"], unset: false)
+        let rows = try Settings(explicit: configFile.path).report(key: nil, describe: false)
+        #expect(rows.first { $0["key"] as? String == "kv_bits" }?["value"] as? String == "auto")
+        let row = try #require(rows.first { $0["key"] as? String == "models.LargeModel.kv_bits" })
+        #expect(row["value"] as? Int == automatic)
+        #expect(row["source"] as? String == "auto")
     }
 
     /// MLX's kernel for sorted experts reads no scale past the end of a matrix, whose width need not be a multiple of 64.
