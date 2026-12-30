@@ -18,7 +18,7 @@ One request at a time is fast enough for a uio task with two parallel subagents 
 
 ### INT8 prefill by default
 
-`int8_prefill` reads long prompts faster on M5 and newer ([INT8 prefill](reference/configuration.md#int8-prefill-int8_prefill--true)). It is off by default, because it rounds the activations and so changes the numbers of the model a little. The drift checks compare numbers and not the quality of real work. Qwen3.5-9B also misses one drift limit, for unlikely alternatives. Before the default can change, uio's evaluation tasks should run with the setting off and on for each model family, several rounds each, because one attempt per task says little.
+`prefill_bits = 8` reads long prompts faster on M5 and newer ([INT8 prefill](reference/configuration.md#int8-prefill-prefill_bits--8)). It is off by default, because it rounds the activations and so changes the numbers of the model a little. The drift checks compare numbers and not the quality of real work. Qwen3.5-9B also misses one drift limit, for unlikely alternatives. Before the default can change, uio's evaluation tasks should run with the setting off and on for each model family, several rounds each, because one attempt per task says little.
 
 ### Several models in memory
 

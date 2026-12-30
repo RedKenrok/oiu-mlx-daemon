@@ -27,7 +27,7 @@ SETTINGS: [--config FILE] [--model DIR | --models-directory DIR] [--model-id NAM
           [--idle-seconds N] [--model-idle-seconds N] [--preload true|false] [--cache-directory DIR]
           [--cache-memory-mb N] [--snapshot-interval N] [--ssd-cache-gb N]
           [--mtp true|false] [--mtp-drafts N] [--copy-drafts true|false]
-          [--kv-bits 8|16] [--int8-prefill true|false] [--prompt-kernels LIST]
+          [--kv-bits 8|16] [--prefill-bits 8|false] [--prompt-kernels LIST]
           [--embedding-storage auto|backed|resident] [--wire-memory true|false]
           [--keep-warm-seconds N] [--keep-warm-on-battery true|false]
           [--record-requests true|false] [--memory-guard safe|balanced|aggressive|off]
@@ -115,21 +115,20 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `prefill_step_size` | `--prefill-step-size` | 512, or 2048 on a Mac with 32 GB or more (512 for large dense models) | live | Prompt tokens processed per forward pass during prefill. |
 | `cache_memory_mb` | `--cache-memory-mb` | 512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+) | live | Memory in MiB for older prompt caches besides the most recent conversation. |
 | `snapshot_interval` | `--snapshot-interval` | 16384 | live | Tokens between extra snapshots during long prefills; zero disables them. |
-| `mtp` | `--mtp` | true | restart | Draft tokens with the checkpoint's MTP head when one is present. |
+| `drafting` | `--drafting` | all | restart | Ways to draft tokens, comma-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, and copy repeats spans of the conversation. |
 | `mtp_drafts` | `--mtp-drafts` | 1 (the whole block with a DFlash 2 draft model) | live | Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
-| `copy_drafts` | `--copy-drafts` | true | live | Draft tokens by copying repeated spans of the conversation, with or without MTP. |
 | `kv_bits` | `--kv-bits` | 16 | restart | Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift). |
-| `int8_prefill` | `--int8-prefill` | false | restart | Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer; faster, with small measured drift). |
+| `prefill_bits` | `--prefill-bits` | 16 | restart | Bit width of the activations while a prompt is read. 8 reads long prompts faster on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer), with small measured drift. |
 | `prompt_kernels` | `--prompt-kernels` | all that beat MLX on this GPU | live | Enabled Qwen4 prompt-step Metal kernels, comma-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). |
 | `embedding_storage` | `--embedding-storage` | `auto` | restart | Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto. |
-| `expert_memory_gb` | `--expert-memory-gb` | 0 | restart | Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero keeps all in memory, unless the weights are larger than the GPU working set. |
+| `expert_memory_gb` | `--expert-memory-gb` | `all` | restart | Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set. |
 | `wire_memory` | `--wire-memory` | true | restart | Keep MLX weight and cache buffers wired up to the GPU working set between requests. |
 | `keep_warm_seconds` | `--keep-warm-seconds` | 300 | live | Seconds to keep the GPU awake after the last request; zero disables keep-warm ticks. |
 | `keep_warm_on_battery` | `--keep-warm-on-battery` | true | live | Run keep-warm GPU ticks while the Mac is on battery power. |
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
 
-A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `int8_prefill` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
+A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `prefill_bits = 8` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
 ## 8-bit KV cache (`kv_bits = 8`)
 
@@ -146,9 +145,9 @@ kv_bits = 8
 
 **The answers change a little.** With the same text before it, the probability of a token moves by about 0.01 or less on average, and by 0.12 at most. Another token comes first at up to 4 of about 125 places. In uio's evaluation tasks, Qwen3.8-27B passes as many tasks with 8 as with 16 bits, and Qwen3.5-9B one of ten fewer. That is one attempt per task, so a difference of one says little.
 
-## INT8 prefill (`int8_prefill = true`)
+## INT8 prefill (`prefill_bits = 8`)
 
-Setting `int8_prefill = true` (globally, inside `[models."FOLDER"]`, with `--int8-prefill true`, or with `oiu settings set models.FOLDER.int8_prefill true`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
+Setting `prefill_bits = 8` (globally, inside `[models."FOLDER"]`, with `--prefill-bits 8`, or with `oiu settings set models.FOLDER.prefill_bits 8`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
 
 - **Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and 4-bit, 6-bit or 8-bit weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
 - **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
@@ -173,13 +172,13 @@ A mixture-of-experts model splits part of each layer into many small networks, c
 
 | Value | Experts in memory |
 |---|---|
-| `0` (default) | All of them, when the weights fit in the GPU working set. Otherwise oiu does the same as with `"auto"`, and the log says so. |
+| `"all"` (default) | All of them, when the weights fit in the GPU working set. Otherwise oiu does the same as with `"auto"`, and the log says so. |
 | `"auto"` | As many as fit. Some leave memory when a request or another program needs the room. |
-| A number | At most that many GB, and also fewer when the room is needed. |
+| A number above 0 | At most that many GB, and also fewer when the room is needed. |
 
 Use it for a longer context, or to leave memory for other programs. While some experts are on the SSD, MLX keeps at most 1 GB of freed buffers for reuse. The number of experts in memory does not change the answers: a missing expert is always read, and never skipped.
 
-- **All experts in memory cost no speed.** With `"auto"`, the model is as fast as with 0 for as long as they fit.
+- **All experts in memory cost no speed.** With `"auto"`, the model is as fast as with `"all"` for as long as they fit.
 - **Shrinking.** Before a request, oiu first moves an unused image encoder and other conversations out of memory. When the request still does not fit, experts leave. The same happens after a memory pressure warning that `memory_guard` reacts to, and when an answer gets longer than the room that oiu made for it. This also works while an answer is being written: the answer pauses for the change and then continues with the same tokens. A change frees at least an eighth of the experts and takes about a second. oiu never goes below a quarter of the experts by itself, or below your number when that is lower.
 - **Growing.** Experts come back after 60 seconds without a request, when there is room for 65,536 tokens of prompts next to them. Prompts in memory count towards that room, but half of it always stays free. Experts that left for longer prompt steps come back sooner, as described below. After a memory pressure warning, that takes at least 10 minutes. When there is no room yet, oiu tries again after the same time. Growing can take several seconds. When all experts come back, a request in the meantime stops it, and finds the number of experts from before. Otherwise growing takes one or two seconds, and the request waits for it.
 - **Fewer experts make the model slower.** With half of the experts of Qwen4 in memory, answers are written about a third slower, and long prompts take 1.3 to 1.4 times as long. Most of that is waiting, and not reading, so even fewer experts cost only a little more. Free memory helps, because macOS keeps recently read experts there. Without it, a quarter of the experts makes answers less than half as fast, and long prompts take 1.6 times as long. On Mistral 5 Nano, keep the default: it has the shortest second turn. A smaller number costs little speed there, and leaves more memory for other programs.
@@ -221,7 +220,7 @@ It takes 3 to 7 minutes for a large model, and up to 25 minutes when the first e
 
 The daemon scans visible immediate children at startup. A candidate contains `config.json`, at least one `.safetensors` file, and either `tokenizer.json` or `tiktoken.model` with `tokenizer_config.json`. Discovery checks filenames. Loading the selected model checks whether MLX supports it. Names must be unique after applying IDs. A named profile must match a folder. A command-line model selection replaces the file selection.
 
-Each `[models."FOLDER"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `cache_memory_mb`, `ssd_cache_gb`, `mtp`, `mtp_drafts`, `copy_drafts`, `kv_bits`, `int8_prefill`, `prompt_kernels`, `embedding_storage`, `expert_memory_gb`, `wire_memory`, `keep_warm_seconds`, `keep_warm_on_battery`, `preload` and `model_idle_seconds`. `chat_template` points to a Jinja file for checkpoints whose authors ship Python chat-rendering code instead of a Jinja template. `draft_model` points to a separate MTP drafter folder (such as `Qwen3.8-27B-MTP-4bit`); when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.FOLDER.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table of its folder name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.FOLDER.KEY`. See [the directory example](../getting-started.md#serve-several-models).
+Each `[models."FOLDER"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `cache_memory_mb`, `ssd_cache_gb`, `drafting`, `mtp_drafts`, `kv_bits`, `prefill_bits`, `prompt_kernels`, `embedding_storage`, `expert_memory_gb`, `wire_memory`, `keep_warm_seconds`, `keep_warm_on_battery`, `preload` and `model_idle_seconds`. `chat_template` points to a Jinja file for checkpoints whose authors ship Python chat-rendering code instead of a Jinja template. `draft_model` points to a separate MTP drafter folder (such as `Qwen3.8-27B-MTP-4bit`); when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.FOLDER.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table of its folder name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.FOLDER.KEY`. See [the directory example](../getting-started.md#serve-several-models).
 
 Each value goes through these layers. A later layer wins.
 

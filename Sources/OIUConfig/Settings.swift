@@ -201,9 +201,9 @@ public struct Settings {
             {
             case .disabled:
                 if let configured = model.draftModel {
-                    return (configured, "\(profile) (off because mtp = false)")
+                    return (configured, "\(profile) (off because drafting leaves out mtp)")
                 }
-                return ("", "off (mtp = false)")
+                return ("", "off (drafting leaves out mtp)")
             case .configured(let directory):
                 return (directory.path, profile)
             case .auxiliaryFile(let directory, let relativePath):
@@ -223,16 +223,16 @@ public struct Settings {
             return (model.cacheMemoryMB, place(model.sources[name]))
         case "ssd_cache_gb":
             return (model.ssdCacheGB, place(model.sources[name]))
-        case "mtp":
-            return (model.mtp, place(model.sources[name]))
+        case "drafting":
+            return (
+                model.drafting.isEmpty ? "none" : model.drafting.joined(separator: ","), place(model.sources[name])
+            )
         case "mtp_drafts":
             return (model.mtpDrafts, place(model.sources[name]))
-        case "copy_drafts":
-            return (model.copyDrafts, place(model.sources[name]))
         case "kv_bits":
             return (model.kvBits ?? 16, place(model.sources[name]))
-        case "int8_prefill":
-            return (model.int8Prefill, place(model.sources[name]))
+        case "prefill_bits":
+            return (model.prefillBits, place(model.sources[name]))
         case "prompt_kernels":
             return (
                 model.promptKernels.isEmpty ? "none" : model.promptKernels.joined(separator: ","),

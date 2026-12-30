@@ -66,7 +66,7 @@ public struct TemplateThinkingResult: Equatable, Sendable {
     }
 }
 
-/// The products of a prompt step that `int8_prefill` runs with 8-bit activations. The raw value is part
+/// The products of a prompt step that `prefill_bits = 8` runs with 8-bit activations. The raw value is part
 /// of the SSD cache fingerprint.
 public enum Int8PrefillPath: String, Equatable, Sendable {
     /// The routed experts, with oiu's kernel (`qwen4/int8-prefill-experts`).
@@ -108,7 +108,7 @@ public protocol ModelFamily: Sendable {
     var auxiliaryMTPFiles: [String] { get }
     /// Whether speculative verify warm-up should run after a short 16-token prompt instead of an empty cache.
     var warmUpNeedsPrimedCache: Bool { get }
-    /// The products that `int8_prefill` runs with 8-bit activations. Empty keeps 16-bit prefill.
+    /// The products that `prefill_bits = 8` runs with 8-bit activations. Empty keeps 16-bit prefill.
     var int8PrefillPaths: Set<Int8PrefillPath> { get }
     /// Whether `kv_bits = 8` needs the speed patches, because only their kernels read 8-bit rows for this family.
     var eightBitCacheNeedsSpeedPatches: Bool { get }

@@ -203,7 +203,7 @@ extension Engine {
                 modelDirectory: directory, tokenizer: promptTokenizer, chatTemplate: configuration.chatTemplate,
                 modelName: configuration.resolvedModelID, cacheDirectory: cacheDirectory)
         log("model family: \(renderer.family.identifier)", category: .engine)
-        let int8Prefill = resolveInt8Prefill(requested: configuration.int8Prefill, family: renderer.family)
+        let int8Prefill = resolveInt8Prefill(requested: configuration.prefillBits == 8, family: renderer.family)
         applyPromptKernels(
             configuration.promptKernels, isDefault: (configuration.sources["prompt_kernels"] ?? "default") == "default",
             int8Prefill: int8Prefill.contains(.experts))
@@ -534,18 +534,18 @@ extension Engine {
     static func resolveInt8Prefill(requested: Bool, family: any ModelFamily) -> Set<Int8PrefillPath> {
         guard requested else { return [] }
         #if OIU_REQUIRED_PATCHES_ONLY
-            log("int8_prefill needs the speed patches; this build has only the required ones", category: .engine)
+            log("prefill_bits = 8 needs the speed patches; this build has only the required ones", category: .engine)
             return []
         #else
             let paths = family.int8PrefillPaths
             guard !paths.isEmpty else {
                 log(
-                    "int8_prefill is not measured for the \(family.displayName) family yet; using 16-bit prefill",
+                    "prefill_bits = 8 is not measured for the \(family.displayName) family yet; using 16-bit prefill",
                     category: .engine)
                 return []
             }
             guard TensorUnits.isAvailable else {
-                log("int8_prefill needs an M5 or newer GPU; using 16-bit prefill", category: .engine)
+                log("prefill_bits = 8 needs an M5 or newer GPU; using 16-bit prefill", category: .engine)
                 return []
             }
             log("INT8 prefill: on (\(paths.map(\.summary).sorted().joined(separator: ", ")))", category: .engine)

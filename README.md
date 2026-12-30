@@ -58,7 +58,7 @@ Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per se
 
 Not all experts of Mistral 5 Nano fit in memory, so both programs read the others from the SSD. In oMLX, the share in memory is a setting, here 35%, and oMLX only frees some of it while it reads a prompt. In oiu, the share changes by itself (26% to 39% in these runs): oiu keeps as many experts as fit, frees some to read a long prompt in fewer steps, and takes them back after the answer. So its memory changes too.
 
-<sup>[1]</sup> Reads prompts in 8 bits (`int8_prefill = true`), and stores the conversation in 8 bits (`kv_bits = 8`). The answers change a little:
+<sup>[1]</sup> Reads prompts in 8 bits (`prefill_bits = 8`), and stores the conversation in 8 bits (`kv_bits = 8`). The answers change a little:
 
 - **Qwen4** picks the same next token at 98.4% of the places. Only reading the prompt in shorter steps, with the default settings, gives 98.8%.
 - **Muse Glimmer** picks the same next token at 99.4% of the places. Only reading the prompt in shorter steps, with the default settings, gives 99.6%.

@@ -21,7 +21,7 @@ The MTP head keeps 16 bits, as in oMLX. The shared expert of Qwen4-35B-A3B-oQ4e 
 
 ## Results
 
-On the Mac mini (M6, 32 GB), one layer at 2,048 tokens: gate and up 3.25 ms against 4.69 ms in 16 bits, down 2.47 ms against 2.57 ms. A 21,004-token prompt took 12.63 to 12.91 s against 13.27 to 13.35 s, and a 31,580-token prompt 19.33 to 19.44 s against 20.38 to 20.43 s. That is 3 to 6%. It is opt-in (`int8_prefill`), and works together with MLX's own [path for large dense products](../../mlx/int8-large-products-only.md).
+On the Mac mini (M6, 32 GB), one layer at 2,048 tokens: gate and up 3.25 ms against 4.69 ms in 16 bits, down 2.47 ms against 2.57 ms. A 21,004-token prompt took 12.63 to 12.91 s against 13.27 to 13.35 s, and a 31,580-token prompt 19.33 to 19.44 s against 20.38 to 20.43 s. That is 3 to 6%. It is opt-in (`prefill_bits = 8`), and works together with MLX's own [path for large dense products](../../mlx/int8-large-products-only.md).
 
 ## Licence
 

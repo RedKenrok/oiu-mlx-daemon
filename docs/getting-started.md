@@ -103,7 +103,7 @@ oiu settings set 'models.Qwen3.5-4B-OptiQ-4bit.context_window' 32768 --config ~/
 oiu settings get 'models.Qwen3.5-4B-OptiQ-4bit.temperature' --config ~/.config/oiu/config.toml
 ```
 
-`oiu settings` shows the value each checkpoint really gets and where it came from, for example `temperature = 0.7 (generation_config.json)` or `draft_model = .../optiq/mtp.safetensors (checkpoint (optiq/mtp.safetensors))`. Runtime features such as `mtp`, `mtp_drafts`, `copy_drafts`, `embedding_storage`, `wire_memory`, `keep_warm_seconds` and `ssd_cache_gb` can also be configured both globally and per model in `[models."FOLDER"]` or with `oiu settings set`. To pair a model with a separate MTP drafter folder instead of its own head, set `models."FOLDER".draft_model`:
+`oiu settings` shows the value each checkpoint really gets and where it came from, for example `temperature = 0.7 (generation_config.json)` or `draft_model = .../optiq/mtp.safetensors (checkpoint (optiq/mtp.safetensors))`. Runtime features such as `drafting`, `mtp_drafts`, `embedding_storage`, `wire_memory`, `keep_warm_seconds` and `ssd_cache_gb` can also be configured both globally and per model in `[models."FOLDER"]` or with `oiu settings set`. To pair a model with a separate MTP drafter folder instead of its own head, set `models."FOLDER".draft_model`:
 
 ```sh
 oiu settings set 'models.Qwen3.8-27B-OptiQ-4bit.draft_model' ~/Models/Qwen3.8-27B-MTP-4bit

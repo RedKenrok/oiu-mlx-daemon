@@ -32,8 +32,8 @@ public enum SettingValueType: Sendable, Equatable {
     case int(min: Int, max: Int?)
     case intSet([Int])
     case double(min: Double, max: Double?)
-    /// A number, or the word `auto`.
-    case doubleOrAuto(min: Double)
+    /// A number above `above`, or one of `words`.
+    case doubleOrWord(above: Double, words: [String])
     case enumeration([String])
     case stringList(allowed: [String])
 
@@ -78,9 +78,10 @@ public enum SettingValueType: Sendable, Equatable {
             } else if number < minimum {
                 throw ConfigurationError(message: "\(key) must be a number of at least \(minimum)")
             }
-        case .doubleOrAuto(let minimum):
-            guard input == "auto" || Double(input).map({ $0.isFinite && $0 >= minimum }) == true else {
-                throw ConfigurationError(message: "\(key) must be auto or a number of at least \(minimum)")
+        case .doubleOrWord(let bound, let words):
+            guard words.contains(input) || Double(input).map({ $0.isFinite && $0 > bound }) == true else {
+                let list = words.joined(separator: ", ")
+                throw ConfigurationError(message: "\(key) must be \(list) or a number above \(Int(bound))")
             }
         case .enumeration(let allowed):
             guard allowed.contains(input) else {
@@ -105,7 +106,7 @@ public enum SettingValueType: Sendable, Equatable {
             return String(Int(input)!)
         case .double:
             return String(Double(input)!)
-        case .doubleOrAuto:
+        case .doubleOrWord:
             return Double(input).map { String($0) } ?? OrderedJSON.string(input).serialized
         case .string, .enumeration:
             return OrderedJSON.string(input).serialized
@@ -123,7 +124,7 @@ public enum SettingValueType: Sendable, Equatable {
         case .int: return "N"
         case .intSet(let allowed): return allowed.map(String.init).joined(separator: "|")
         case .double: return "T"
-        case .doubleOrAuto: return "auto|N"
+        case .doubleOrWord(_, let words): return (words + ["N"]).joined(separator: "|")
         case .enumeration(let allowed): return allowed.joined(separator: "|")
         case .string: return "VALUE"
         case .stringList: return "LIST"
@@ -328,10 +329,15 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .immediate,
             purpose: "Tokens between extra snapshots during long prefills; zero disables them."),
         SettingDescriptor(
-            key: "mtp", flag: "mtp", valueType: .bool, defaultDisplay: "true",
-            defaultValue: { Configuration().mtp }, scopes: [.global, .profile], group: .tuning,
+            key: "drafting", flag: "drafting",
+            valueType: .stringList(allowed: Configuration.allDraftingMethods),
+            defaultDisplay: "all",
+            defaultValue: { Configuration().drafting.joined(separator: ",") },
+            scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
-            purpose: "Draft tokens with the checkpoint's MTP head when one is present."),
+            purpose:
+                "Ways to draft tokens, comma-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, "
+                + "and copy repeats spans of the conversation."),
         SettingDescriptor(
             key: "mtp_drafts", flag: "mtp-drafts", valueType: .int(min: 1, max: 15),
             defaultDisplay: "1 (the whole block with a DFlash 2 draft model)",
@@ -340,11 +346,6 @@ public struct SettingDescriptor: Sendable {
             purpose: "Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. "
                 + "Above 1, each step chooses how many. Use 3 for Qwen3.8-27B."),
         SettingDescriptor(
-            key: "copy_drafts", flag: "copy-drafts", valueType: .bool, defaultDisplay: "true",
-            defaultValue: { Configuration().copyDrafts }, scopes: [.global, .profile], group: .tuning,
-            reloadBehavior: .immediate,
-            purpose: "Draft tokens by copying repeated spans of the conversation, with or without MTP."),
-        SettingDescriptor(
             key: "kv_bits", flag: "kv-bits", valueType: .intSet([8, 16]), defaultDisplay: "16",
             defaultValue: { 16 }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
@@ -352,11 +353,11 @@ public struct SettingDescriptor: Sendable {
                 "Bit width for plain attention KV caches (16 default, or opt-in 8 for more context with small measured drift)."
         ),
         SettingDescriptor(
-            key: "int8_prefill", flag: "int8-prefill", valueType: .bool, defaultDisplay: "false",
-            defaultValue: { Configuration().int8Prefill }, scopes: [.global, .profile], group: .tuning,
+            key: "prefill_bits", flag: "prefill-bits", valueType: .intSet([8, 16]), defaultDisplay: "16",
+            defaultValue: { Configuration().prefillBits }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Read long prompts with 8-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer; faster, with small measured drift)."
+                "Bit width of the activations while a prompt is read. 8 reads long prompts faster on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer), with small measured drift."
         ),
         SettingDescriptor(
             key: "prompt_kernels", flag: "prompt-kernels",
@@ -376,12 +377,13 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .restartDaemon,
             purpose: "Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto."),
         SettingDescriptor(
-            key: "expert_memory_gb", flag: "expert-memory-gb", valueType: .doubleOrAuto(min: 0),
-            defaultDisplay: "0",
+            key: "expert_memory_gb", flag: "expert-memory-gb",
+            valueType: .doubleOrWord(above: 0, words: ["all", "auto"]),
+            defaultDisplay: "`all`",
             defaultValue: { Configuration().expertMemory.settingValue }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero keeps all in memory, unless the weights are larger than the GPU working set."
+                "Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set."
         ),
         SettingDescriptor(
             key: "wire_memory", flag: "wire-memory", valueType: .bool, defaultDisplay: "true",

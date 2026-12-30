@@ -8,7 +8,7 @@ The defaults are a good start on every Mac. These changes are worth it in some c
 
 | Goal | Setting | Models | What it costs |
 | --- | --- | --- | --- |
-| Read long prompts faster on M5 and newer | [`int8_prefill = true`](../reference/configuration.md#int8-prefill-int8_prefill--true) | Qwen4, Muse Glimmer, Qwen3.5, Qwen3.8 | The answers change a little |
+| Read long prompts faster on M5 and newer | [`prefill_bits = 8`](../reference/configuration.md#int8-prefill-prefill_bits--8) | Qwen4, Muse Glimmer, Qwen3.5, Qwen3.8 | The answers change a little |
 | A longer context, or less memory | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits--8) | All except Mistral 5 | The answers change a little. Muse Glimmer writes much slower after a long prompt. The speed on M1 to M4 is not measured |
 | Much less memory, or a model that does not fit | [`expert_memory_gb`](../reference/configuration.md#expert-streaming-expert_memory_gb) | Qwen4, Mistral 5 Nano | Slower answers, prompts and turns |
 | Write 16 to 54% faster on Qwen3.8 | `mtp_drafts = 3` | Qwen3.8 | A `seed` no longer repeats an answer. The default of 1 is best for Qwen4 |
@@ -50,15 +50,15 @@ The settings of each row. Everything else has its default, apart from a higher c
 
 | Model | Row | Settings |
 | --- | --- | --- |
-| Qwen4 | oiu | `mtp = true` |
-| Qwen4 | oiu, optimised | The same, with `kv_bits = 8` and `int8_prefill = true` |
+| Qwen4 | oiu | `drafting = ["mtp", "copy"]` |
+| Qwen4 | oiu, optimised | The same, with `kv_bits = 8` and `prefill_bits = 8` |
 | Qwen4 | oMLX | `mtp_enabled` on, `a8_prefill_enabled` off |
 | Qwen4 | oMLX, optimised | `mtp_enabled`, `a8_prefill_enabled` and `turboquant_kv_enabled` on, with the scheme `affine8` and 8 bits |
 | Muse Glimmer | oiu | `draft_model` is Meta's draft model |
-| Muse Glimmer | oiu, optimised | The same, with `kv_bits = 8` and `int8_prefill = true` |
+| Muse Glimmer | oiu, optimised | The same, with `kv_bits = 8` and `prefill_bits = 8` |
 | Muse Glimmer | oMLX | `dflash_enabled` on with the same draft model, `skip_vision_encoder` on, `a8_prefill_enabled` off |
 | Muse Glimmer | oMLX, optimised | The same, with `a8_prefill_enabled` and `turboquant_kv_enabled` on, the scheme `affine8` and 8 bits |
-| Mistral 5 Nano | oiu | `mtp = false` |
+| Mistral 5 Nano | oiu | `drafting = ["copy"]` |
 | Mistral 5 Nano | oMLX | `moe_expert_offload_enabled` on with 35% of the experts in memory, `skip_vision_encoder` on, `mtp_enabled` and `a8_prefill_enabled` off |
 
 - **No image encoder in oMLX.** It runs Muse Glimmer and Mistral 5 Nano without the image encoder (`skip_vision_encoder`).

@@ -220,22 +220,17 @@ struct ConfigurationTests {
         #expect(configuration.ssdCacheGB == 0)
     }
 
-    @Test func readsTheMTPSwitch() throws {
-        let base = ["--config", "/nonexistent", "--model", "/m"]
-        #expect(try Configuration.load(arguments: base).mtp)
-        #expect(try !Configuration.load(arguments: base + ["--mtp", "false"]).mtp)
-        #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--mtp", "maybe"]) }
-    }
-
     @Test func readsTheDraftSettings() throws {
         let base = ["--config", "/nonexistent", "--model", "/m"]
         let defaults = try Configuration.load(arguments: base)
         #expect(defaults.mtpDrafts == 1)
-        #expect(defaults.copyDrafts)
+        #expect(defaults.mtp && defaults.copyDrafts)
         #expect(try Configuration.load(arguments: base + ["--mtp-drafts", "3"]).mtpDrafts == 3)
-        #expect(try !Configuration.load(arguments: base + ["--copy-drafts", "false"]).copyDrafts)
+        for (list, methods) in [("mtp", ["mtp"]), ("copy", ["copy"]), ("copy,mtp", ["mtp", "copy"]), ("none", [])] {
+            #expect(try Configuration.load(arguments: base + ["--drafting", list]).drafting == methods, "\(list)")
+        }
         #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--mtp-drafts", "16"]) }
-        #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--copy-drafts", "yes"]) }
+        #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--drafting", "yes"]) }
     }
 
     @Test func readsIdleSecondsAndCacheDirectory() throws {

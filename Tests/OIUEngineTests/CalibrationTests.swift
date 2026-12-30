@@ -170,9 +170,8 @@ struct CalibrationTests {
         #expect(binaryResult.largestPrompt == binaryResult.contextWindow - 512)
         #expect(binaryResult.contextWindow >= 29_184 && binaryResult.contextWindow <= 32_768)
 
-        // Record mismatches detect working set, fingerprint, mtp, mtp_drafts, prefill_step_size, and wire_memory.
+        // Record mismatches detect working set, fingerprint, drafting, mtp_drafts, prefill_step_size, and wire_memory.
         var model = Configuration()
-        model.mtp = true
         model.mtpDrafts = 2
         model.prefillStepSize = 1024
         model.wireMemory = true
@@ -204,7 +203,7 @@ struct CalibrationTests {
         }
     }
 
-    /// The setting of a calibration survives the file, also as `auto`.
+    /// The setting of a calibration survives the file, also as `auto` and `all`.
     @Test func recordKeepsTheExpertMemory() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }

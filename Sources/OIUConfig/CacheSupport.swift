@@ -270,7 +270,7 @@ public enum CalibrationMetadata {
                 reasons.append("checkpoint files changed since calibration")
             }
             if let recordedMTP = mtp, recordedMTP != model.mtp {
-                reasons.append("mtp is \(model.mtp) (calibrated with \(recordedMTP))")
+                reasons.append("drafting \(model.mtp ? "includes" : "leaves out") mtp (not so when calibrated)")
             }
             if let recordedDrafts = mtpDrafts, model.mtp, recordedDrafts != model.mtpDrafts {
                 reasons.append("mtp_drafts is \(model.mtpDrafts) (calibrated with \(recordedDrafts))")

@@ -128,14 +128,11 @@ public struct ModelCatalog: Sendable {
                 }
                 continue
             }
-            if ["mtp", "copy_drafts", "int8_prefill", "wire_memory", "keep_warm_on_battery", "preload"].contains(key),
+            if ["wire_memory", "keep_warm_on_battery", "preload"].contains(key),
                 let flag = Bool(value)
             {
                 if base.sources[key] != "flag" {
                     switch key {
-                    case "mtp": model.mtp = flag
-                    case "copy_drafts": model.copyDrafts = flag
-                    case "int8_prefill": model.int8Prefill = flag
                     case "wire_memory": model.wireMemory = flag
                     case "keep_warm_on_battery": model.keepWarmOnBattery = flag
                     default: model.preload = flag
@@ -161,6 +158,22 @@ public struct ModelCatalog: Sendable {
             if key == "kv_bits", let number = Int(value), number == 8 || number == 16 {
                 if base.sources[key] != "flag" {
                     model.kvBits = number == 8 ? 8 : nil
+                    model.sources[key] = "profile"
+                }
+                continue
+            }
+            if key == "prefill_bits", let number = Int(value) {
+                if base.sources[key] != "flag" {
+                    model.prefillBits = number
+                    model.sources[key] = "profile"
+                }
+                continue
+            }
+            if key == "drafting" {
+                let methods = try Configuration.parseAllowedList(
+                    value, allowed: Configuration.allDraftingMethods, key: "models.\(name).drafting")
+                if base.sources[key] != "flag" {
+                    model.drafting = methods
                     model.sources[key] = "profile"
                 }
                 continue
@@ -512,7 +525,7 @@ public struct ModelCapabilities: Equatable, Sendable {
 
 /// Where the engine gets the MTP drafter for a checkpoint, or why none is used.
 public enum DrafterSource: Equatable, Sendable {
-    /// MTP is turned off via `mtp = false`.
+    /// `drafting` leaves out `mtp`.
     case disabled
     /// A separate drafter checkpoint folder set through `draft_model`.
     case configured(directory: URL)

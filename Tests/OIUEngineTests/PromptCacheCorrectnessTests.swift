@@ -481,7 +481,6 @@ struct PromptCacheCorrectnessTests {
             .appendingPathComponent("oiu-mtp-correct-\(UUID().uuidString)").path
         defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
         configuration.ssdCacheGB = 0
-        configuration.mtp = true
         configuration.draftModel = TestCheckpoint.draftModel
         // A draft model that writes a whole block also shows that a wide step can be taken back.
         configuration.mtpDrafts = TestCheckpoint.draftModel == nil ? 2 : 15
@@ -737,7 +736,7 @@ struct PromptCacheCorrectnessTests {
         configuration.expertMemory = .automatic
         configuration.memoryGuard = .off
         configuration.sources["prefill_step_size"] = "test"
-        configuration.mtp = mtp
+        configuration.drafting = mtp ? ["mtp", "copy"] : ["copy"]
         configuration.keepWarmSeconds = 0
         configuration.ssdCacheGB = 0
         // Several parts of the prompt give the experts a moment to leave before the answer.

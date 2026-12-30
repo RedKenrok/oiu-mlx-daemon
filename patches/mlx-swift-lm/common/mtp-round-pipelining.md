@@ -20,7 +20,7 @@ All `MTPSpeculativeTokenIteratorTests` and `Qwen35MTPMetalTests` pass, including
 
 ## Results
 
-On the MacBook Air (M1, 8 GB) on top of `qwen35/vlm-verify-rope-and-kv8`, `qwen35/fused-projections` and `qwen35/shared-gated-delta-net-kernels` (`--mtp true`):
+On the MacBook Air (M1, 8 GB) on top of `qwen35/vlm-verify-rope-and-kv8`, `qwen35/fused-projections` and `qwen35/shared-gated-delta-net-kernels` (`--drafting mtp,copy`):
 
 - `Qwen3.5-0.8B-OptiQ-4bit`: greedy MTP decode rose from 67.5 to 68.5 tok/s (+10.0% over the 62.3 tok/s baseline), and sampled decode (`temperature = 0.7`) rose from 55.0–55.6 to 56.6–59.0 tok/s (+10 to +14.6% over baseline).
 - `Qwen3.5-4B-OptiQ-4bit`: greedy MTP decode rose from 18.9 to 19.6 tok/s (+16.0% over the 16.9 tok/s baseline), and sampled decode (`temperature = 0.7`) rose from 18.5–19.9 to 19.8–20.5 tok/s (+15 to +19.9% over baseline).
