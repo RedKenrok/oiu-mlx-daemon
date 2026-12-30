@@ -69,7 +69,7 @@ settings_of() {
     esac
 }
 
-# 110,000 characters are about 32,000 tokens: 31,000 to 34,000, depending on the model.
+# 110,000 characters are about 32,000 tokens: 31,600 to 35,000, depending on the model.
 prefill_chars=110000
 
 # Runs one row once, for its speed or for its longest prompt. Each kind has a file per row, to which the rounds are added.
@@ -161,7 +161,7 @@ expert_shares() {
 print_section() {
     echo "## Performance"
     echo
-    echo "Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per second. The rows of oiu and oMLX without a note use settings that match as closely as possible: the same checkpoint, prompts read in 16 bits, a 16-bit cache, and the same way of drafting (guessing several tokens ahead). For oiu these are the defaults, apart from the draft model of Muse Glimmer. One difference remains: oiu also drafts by copying repeated text from the conversation, which helps with file edits."
+    echo "Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per second. The rows of oiu and oMLX without a note use settings that match as closely as possible: the same checkpoint, prompts read in 16 bits, a 16-bit cache, and the same way of drafting (guessing several tokens ahead). For oiu these are the defaults, apart from the draft model of Muse Glimmer. One difference remains: oiu also drafts by copying repeated text from the conversation, which helps with file edits. The long prompt has 31,600 to 35,000 tokens, depending on the model, and each speed is the mean of two runs."
     for model in $models; do
         echo
         heading_of "$model"
