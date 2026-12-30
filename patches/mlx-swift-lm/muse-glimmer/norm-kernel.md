@@ -19,7 +19,7 @@ Milliseconds for one norm, addition and norm at a hidden size of 6,656, on the M
 | 512 | 1.07 | 0.18 |
 | 2,048 | 4.41 | 0.73 |
 
-On Muse-Glimmer-1.5-30B-oQ4e, prompts of 1,400 to 18,976 tokens take 2 to 7% less time, and 6 to 7% less with `int8_prefill`.
+On Muse-Glimmer-1.5-30B-oQ4e, prompts of 1,400 to 18,976 tokens take 2 to 7% less time, and 6 to 7% less with `prefill_bits = 8`.
 
 ## Checks
 

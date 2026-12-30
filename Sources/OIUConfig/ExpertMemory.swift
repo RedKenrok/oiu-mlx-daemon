@@ -2,28 +2,30 @@ import Foundation
 
 /// How much memory the routed experts of a mixture-of-experts model may take (`expert_memory_gb`).
 public enum ExpertMemory: Equatable, Sendable {
-    /// All experts stay in memory, always. The setting is 0.
+    /// All experts stay in memory, always.
     case all
     /// All experts may be in memory, and some leave it when a request or another program needs the room.
     case automatic
     /// At most this many GB, and less when a request or another program needs the room.
     case gigabytes(Double)
 
-    /// Reads a number of at least 0 or `auto`, or returns nil.
+    /// Reads `all`, `auto` or a number above 0, or returns nil.
     public init?(_ text: String) {
-        if text == "auto" {
+        if text == "all" {
+            self = .all
+        } else if text == "auto" {
             self = .automatic
-        } else if let number = Double(text), number.isFinite, number >= 0 {
-            self = number == 0 ? .all : .gigabytes(number)
+        } else if let number = Double(text), number.isFinite, number > 0 {
+            self = .gigabytes(number)
         } else {
             return nil
         }
     }
 
-    /// The value as the settings file holds it: a number or `auto`.
+    /// The value as the settings file holds it: `all`, `auto` or a number.
     public var settingValue: any Sendable {
         switch self {
-        case .all: return 0.0
+        case .all: return "all"
         case .automatic: return "auto"
         case .gigabytes(let number): return number
         }
@@ -52,11 +54,11 @@ extension ExpertMemory: Codable, CustomStringConvertible {
         self = value
     }
 
-    /// Writes a number or `auto`, as in the settings file.
+    /// Writes `all`, `auto` or a number, as in the settings file.
     public func encode(to encoder: any Encoder) throws {
         var container = encoder.singleValueContainer()
         switch self {
-        case .all: try container.encode(0.0)
+        case .all: try container.encode("all")
         case .automatic: try container.encode("auto")
         case .gigabytes(let number): try container.encode(number)
         }

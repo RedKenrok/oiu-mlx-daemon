@@ -270,7 +270,7 @@ public enum CalibrationMetadata {
                 reasons.append("checkpoint files changed since calibration")
             }
             if let recordedMTP = mtp, recordedMTP != model.mtp {
-                reasons.append("mtp is \(model.mtp) (calibrated with \(recordedMTP))")
+                reasons.append("drafting \(model.mtp ? "includes" : "leaves out") mtp (not so when calibrated)")
             }
             if let recordedDrafts = mtpDrafts, model.mtp, recordedDrafts != model.mtpDrafts {
                 reasons.append("mtp_drafts is \(model.mtpDrafts) (calibrated with \(recordedDrafts))")
@@ -281,8 +281,8 @@ public enum CalibrationMetadata {
             if let recordedWire = wireMemory, recordedWire != model.wireMemory {
                 reasons.append("wire_memory is \(model.wireMemory) (calibrated with \(recordedWire))")
             }
-            if let recordedKVBits = kvBits, recordedKVBits != (model.kvBits ?? 16) {
-                reasons.append("kv_bits is \(model.kvBits ?? 16) (calibrated with \(recordedKVBits))")
+            if let recordedKVBits = kvBits, let currentKVBits = model.kvBits, recordedKVBits != currentKVBits {
+                reasons.append("kv_bits is \(currentKVBits) (calibrated with \(recordedKVBits))")
             }
             // A record from before this setting was made with all experts in memory.
             if (expertMemory ?? .all) != model.expertMemory,

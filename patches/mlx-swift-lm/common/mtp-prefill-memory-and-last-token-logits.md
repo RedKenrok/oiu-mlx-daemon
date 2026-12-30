@@ -4,7 +4,7 @@ Fixes three memory spikes during MTP prompt prefill on Qwen3.5 VLM and stateful 
 
 ## Why
 
-On the MacBook Air (M1, 8 GB), enabling `mtp = true` cut `Qwen3.5-4B-OptiQ-4bit`'s calibrated context window nearly 4x (from `31,744` tokens down to `8,192` tokens). Inspection showed three causes:
+On the MacBook Air (M1, 8 GB), turning the MTP head on cut `Qwen3.5-4B-OptiQ-4bit`'s calibrated context window nearly 4x (from `31,744` tokens down to `8,192` tokens). Inspection showed three causes:
 
 - `MLXVLM.Qwen35.prepareContinuation` called `asyncEval(typedCache)` between chunks without evaluating the newly appended hidden state in `emittedHiddenStates`. Each chunk's lazy hidden-state graph kept references to intermediate activations and pre-update cache tensors across every earlier chunk, causing quadratic memory growth in chunk count.
 - `MLXVLM.Qwen35.LanguageModel` and `MLXLLM.Qwen35TextModel` disabled `lastTokenOnly` whenever `emitDrafterState` was true, and `prepareContinuation` did not pass `lastTokenOnly: true`. On the final chunk of a prompt, `lm_head` projected all 512 tokens across the 248,320-token vocabulary (~254 MB) even though `MTPSpeculativeTokenIterator.prepare` only reads the final token's logits.
@@ -18,7 +18,7 @@ On the MacBook Air (M1, 8 GB), enabling `mtp = true` cut `Qwen3.5-4B-OptiQ-4bit`
 
 ## Checks
 
-Verified with `make vendor`, `make verify-vendor`, `make test-vendor`, `PromptCacheCorrectnessTests`, and `oiu calibrate --dry-run` on `Qwen3.5-4B-OptiQ-4bit` (`mtp = true`).
+Verified with `make vendor`, `make verify-vendor`, `make test-vendor`, `PromptCacheCorrectnessTests`, and `oiu calibrate --dry-run` on `Qwen3.5-4B-OptiQ-4bit` (with the MTP head).
 
 ## Licence
 

@@ -144,20 +144,17 @@ Memory in MiB for older prompt caches besides the most recent conversation. Defa
 .B snapshot_interval, \-\-snapshot\-interval
 Tokens between extra snapshots during long prefills; zero disables them. Default: 16384.
 .TP
-.B mtp, \-\-mtp
-Draft tokens with the checkpoint's MTP head when one is present. Default: true.
+.B drafting, \-\-drafting
+Ways to draft tokens, comma\-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, and copy repeats spans of the conversation. Default: all.
 .TP
 .B mtp_drafts, \-\-mtp\-drafts
 Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8\-27B. Default: 1 (the whole block with a DFlash 2 draft model).
 .TP
-.B copy_drafts, \-\-copy\-drafts
-Draft tokens by copying repeated spans of the conversation, with or without MTP. Default: true.
-.TP
 .B kv_bits, \-\-kv\-bits
-Bit width for plain attention KV caches (16 default, or opt\-in 8 for more context with small measured drift). Default: 16.
+Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs when the model supports it, and otherwise 16. Default: auto.
 .TP
-.B int8_prefill, \-\-int8\-prefill
-Read long prompts with 8\-bit activations on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer; faster, with small measured drift). Default: false.
+.B prefill_bits, \-\-prefill\-bits
+Bit width of the activations while a prompt is read. 8 reads long prompts faster on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer), with small measured drift. Default: 16.
 .TP
 .B prompt_kernels, \-\-prompt\-kernels
 Enabled Qwen4 prompt\-step Metal kernels, comma\-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). Default: all that beat MLX on this GPU.
@@ -166,7 +163,7 @@ Enabled Qwen4 prompt\-step Metal kernels, comma\-separated or TOML array (or non
 Keep lookup\-only tables in the checkpoint file (backed), in memory (resident), or auto. Default: auto.
 .TP
 .B expert_memory_gb, \-\-expert\-memory\-gb
-Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, or auto for as many as fit. The others are read from the SSD when needed, which is slower. Zero keeps all in memory, unless the weights are larger than the GPU working set. Default: 0.
+Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set. Default: all.
 .TP
 .B wire_memory, \-\-wire\-memory
 Keep MLX weight and cache buffers wired up to the GPU working set between requests. Default: true.

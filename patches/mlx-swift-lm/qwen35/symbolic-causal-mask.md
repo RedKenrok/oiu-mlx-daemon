@@ -12,12 +12,12 @@ The vision versions of Qwen3.5 and Qwen3.8 build the causal mask of a prompt ste
 
 Mac mini (M6, 32 GB), one prompt of 20,291 tokens of source code, with MTP:
 
-| Model | `int8_prefill` | Array mask | Named mask |
+| Model | `prefill_bits` | Array mask | Named mask |
 |---|---|---|---|
-| Qwen3.8-27B | off | 74.6 s | 71.1 s |
-| Qwen3.8-27B | on | 57.1 s | 56.4 s |
-| Qwen3.5-9B | off | 23.2 s | 22.5 s |
-| Qwen3.5-9B | on | 17.1 s | 16.4 s |
+| Qwen3.8-27B | 16 | 74.6 s | 71.1 s |
+| Qwen3.8-27B | 8 | 57.1 s | 56.4 s |
+| Qwen3.5-9B | 16 | 23.2 s | 22.5 s |
+| Qwen3.5-9B | 8 | 17.1 s | 16.4 s |
 
 ## Checks
 

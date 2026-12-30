@@ -436,7 +436,7 @@ struct StructuredOutputTests {
         configuration.ssdCacheGB = 0
         configuration.contextWindow = 4096
         configuration.memoryGuard = .off
-        configuration.mtp = mtp
+        configuration.drafting = mtp ? ["mtp", "copy"] : ["copy"]
 
         let engine = try await Engine.load(configuration)
         let renderer = engine.renderer

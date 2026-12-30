@@ -91,10 +91,14 @@ public struct Configuration: Sendable {
     /// real conversation can be replayed for measurements. Off by default, because
     /// the files hold conversation content.
     public var recordRequests = false
-    /// Drafts the next token with the checkpoint's MTP head (multi-token prediction), when it
-    /// has one that mlx-swift-lm can run, and checks the draft in the same model step as the
-    /// token before it. The answers stay the same, but decoding is faster.
-    public var mtp = true
+    /// Every way to draft tokens. `mtp` drafts with the checkpoint's MTP head (multi-token prediction) or its separate draft model. `copy` drafts up to 15 tokens by copying from the conversation, when the end of the text repeats an earlier part of it, such as a file being edited.
+    public static let allDraftingMethods = ["mtp", "copy"]
+    /// The ways to draft tokens that are on. The model checks each draft in the same step as the token before it, so the answers stay the same, but decoding is faster.
+    public var drafting = Configuration.allDraftingMethods
+    /// Whether an MTP head or a draft model may draft tokens.
+    public var mtp: Bool { drafting.contains("mtp") }
+    /// Whether tokens may be drafted by copying from the conversation.
+    public var copyDrafts: Bool { drafting.contains("copy") }
     /// The most tokens that are drafted per model step, from 1 to 15. An MTP head drafts at most 7, and chains each further draft on its own output, so it is accepted less often. Every drafted token makes the step that checks it longer. Above 1, the engine picks the number for each step from the acceptance and the step times so far. When it is not set, a draft model that writes a whole block at once drafts that whole block.
     public var mtpDrafts = 1
     /// Canonical list of Qwen4 prompt-step Metal kernels that can be toggled at run time.
@@ -102,16 +106,12 @@ public struct Configuration: Sendable {
         "hyper_connections", "experts", "attention", "gated_delta_net", "expert_tiles",
     ]
 
-    /// Drafts up to 15 tokens by copying from the conversation, when the end of the text repeats
-    /// an earlier part of it, such as a file being edited. The model checks every copied token.
-    public var copyDrafts = true
-    /// Opt-in KV cache quantization bit width (`8` for 8-bit affine KV caches on plain attention
-    /// layers, or `nil` for default 16-bit caches).
-    public var kvBits: Int? = nil
-    /// Opt-in 8-bit activations for the prompt steps of quantized models on GPUs with tensor units
-    /// (M5 and newer), for the projections the model family names. It reads long prompts faster
-    /// but changes the answers more than the other kernels, so it is off by default.
-    public var int8Prefill = false
+    /// Bit width of the KV caches of plain attention layers: 8 (affine), 16, or nil for `auto`. `ModelCatalog.configure` replaces nil by the number that `automaticKVBits` gives for the model.
+    public var kvBits: Int?
+    /// Bit width of the activations in the prompt steps of quantized models. 8 bits need a GPU with
+    /// tensor units (M5 and newer), and cover the projections the model family names. They read long
+    /// prompts faster but change the answers more than the other kernels, so 16 is the default.
+    public var prefillBits = 16
     /// The prompt-step kernels that are on by default: all of them. The engine leaves out any
     /// kernel that is not faster than MLX on the Mac's GPU, unless the user names it (see
     /// `Engine.applyPromptKernels`): `attention` runs only on GPUs with tensor units by default.
@@ -448,7 +448,7 @@ public struct Configuration: Sendable {
         // A profile may override the file's global value, but never an explicit flag.
         for key in [
             "context_window", "max_output_tokens", "temperature", "prefill_step_size", "snapshot_interval",
-            "cache_memory_mb", "ssd_cache_gb", "mtp", "mtp_drafts", "copy_drafts", "kv_bits", "int8_prefill",
+            "cache_memory_mb", "ssd_cache_gb", "drafting", "mtp_drafts", "kv_bits", "prefill_bits",
             "prompt_kernels", "embedding_storage", "expert_memory_gb", "wire_memory", "keep_warm_seconds",
             "keep_warm_on_battery", "preload", "model_idle_seconds",
         ] {
@@ -476,9 +476,9 @@ public struct Configuration: Sendable {
             }
             configuration.recordRequests = value
         }
-        if let text = string("mtp") {
-            guard let value = Bool(text) else { throw ConfigurationError(message: "mtp must be true or false") }
-            configuration.mtp = value
+        if let rawMethods = values["drafting"] {
+            configuration.drafting = try parseAllowedList(
+                rawMethods, allowed: Self.allDraftingMethods, key: "drafting")
         }
         if let drafts = try int("mtp_drafts") {
             guard (1...15).contains(drafts) else {
@@ -486,21 +486,17 @@ public struct Configuration: Sendable {
             }
             configuration.mtpDrafts = drafts
         }
-        if let text = string("copy_drafts") {
-            guard let value = Bool(text) else { throw ConfigurationError(message: "copy_drafts must be true or false") }
-            configuration.copyDrafts = value
+        if let text = string("kv_bits"), text != "auto" {
+            guard let bits = Int(text), bits == 8 || bits == 16 else {
+                throw ConfigurationError(message: "kv_bits must be auto, 8 or 16")
+            }
+            configuration.kvBits = bits
         }
-        if let bits = try int("kv_bits") {
+        if let bits = try int("prefill_bits") {
             guard bits == 8 || bits == 16 else {
-                throw ConfigurationError(message: "kv_bits must be 8 or 16")
+                throw ConfigurationError(message: "prefill_bits must be 8 or 16")
             }
-            configuration.kvBits = bits == 8 ? 8 : nil
-        }
-        if let text = string("int8_prefill") {
-            guard let value = Bool(text) else {
-                throw ConfigurationError(message: "int8_prefill must be true or false")
-            }
-            configuration.int8Prefill = value
+            configuration.prefillBits = bits
         }
         if let rawKernels = values["prompt_kernels"] {
             configuration.promptKernels = try parseAllowedList(
@@ -514,7 +510,7 @@ public struct Configuration: Sendable {
         }
         if let text = string("expert_memory_gb") {
             guard let value = ExpertMemory(text) else {
-                throw ConfigurationError(message: "expert_memory_gb must be auto or a number of at least 0")
+                throw ConfigurationError(message: "expert_memory_gb must be all, auto or a number above 0")
             }
             configuration.expertMemory = value
         }
@@ -633,11 +629,10 @@ public struct Configuration: Sendable {
         if old.snapshotInterval != new.snapshotInterval { record("snapshot_interval") }
         if old.ssdCacheGB != new.ssdCacheGB { record("ssd_cache_gb") }
         if old.recordRequests != new.recordRequests { record("record_requests") }
-        if old.mtp != new.mtp { record("mtp") }
+        if old.drafting != new.drafting { record("drafting") }
         if old.mtpDrafts != new.mtpDrafts { record("mtp_drafts") }
-        if old.copyDrafts != new.copyDrafts { record("copy_drafts") }
         if old.kvBits != new.kvBits { record("kv_bits") }
-        if old.int8Prefill != new.int8Prefill { record("int8_prefill") }
+        if old.prefillBits != new.prefillBits { record("prefill_bits") }
         if old.promptKernels != new.promptKernels { record("prompt_kernels") }
         if old.embeddingStorage != new.embeddingStorage { record("embedding_storage") }
         if old.expertMemory != new.expertMemory { record("expert_memory_gb") }

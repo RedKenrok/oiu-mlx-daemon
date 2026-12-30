@@ -35,6 +35,7 @@ struct FeatureSettingsTests {
         #expect(defaults.wireMemory == true)
         #expect(defaults.keepWarmSeconds == 300)
         #expect(defaults.ssdCacheGB == 5)
+        #expect(defaults.drafting == ["mtp", "copy"])
         #expect(defaults.mtp == true)
         #expect(defaults.mtpDrafts == 1)
         #expect(defaults.copyDrafts == true)
@@ -46,9 +47,8 @@ struct FeatureSettingsTests {
             wire_memory = false
             keep_warm_seconds = 120
             ssd_cache_gb = 0
-            mtp = false
+            drafting = []
             mtp_drafts = 3
-            copy_drafts = false
 
             [models."SmallModel"]
             embedding_storage = "resident"
@@ -56,9 +56,8 @@ struct FeatureSettingsTests {
             wire_memory = true
             keep_warm_seconds = 0
             ssd_cache_gb = 4
-            mtp = true
+            drafting = ["copy", "mtp"]
             mtp_drafts = 2
-            copy_drafts = true
             """
         let configFile = root.appendingPathComponent("config.toml")
         try Data(toml.utf8).write(to: configFile)
@@ -97,9 +96,8 @@ struct FeatureSettingsTests {
                 "--wire-memory", "false",
                 "--keep-warm-seconds=45",
                 "--ssd-cache-gb=0",
-                "--mtp", "false",
+                "--drafting", "copy",
                 "--mtp-drafts=5",
-                "--copy-drafts", "false",
             ])
         let flaggedSmall = try #require(try ModelCatalog(withFlags).model(named: "SmallModel"))
         #expect(flaggedSmall.embeddingStorage == .auto)
@@ -109,7 +107,7 @@ struct FeatureSettingsTests {
         #expect(flaggedSmall.ssdCacheGB == 0)
         #expect(flaggedSmall.mtp == false)
         #expect(flaggedSmall.mtpDrafts == 5)
-        #expect(flaggedSmall.copyDrafts == false)
+        #expect(flaggedSmall.copyDrafts == true)
     }
 
     /// Rejects invalid global and per-model values with ConfigurationError.
@@ -120,7 +118,9 @@ struct FeatureSettingsTests {
         for bad in [
             ["embedding_storage": "disk"],
             ["expert_memory_gb": "-1"],
-            ["expert_memory_gb": "all"],
+            ["expert_memory_gb": "0"],
+            ["drafting": "true"],
+            ["prefill_bits": "true"],
             ["wire_memory": "yes"],
             ["keep_warm_seconds": "-5"],
             ["ssd_cache_gb": "-1"],
@@ -132,7 +132,8 @@ struct FeatureSettingsTests {
 
         for (key, value) in [
             ("embedding_storage", "invalid"),
-            ("expert_memory_gb", "-1"),
+            ("expert_memory_gb", "0"),
+            ("drafting", "guess"),
             ("wire_memory", "1"),
             ("keep_warm_seconds", "-1"),
             ("ssd_cache_gb", "-2"),
@@ -158,9 +159,8 @@ struct FeatureSettingsTests {
         try Settings.edit(
             file: configFile,
             arguments: [
-                "models.SmallModel.mtp", "false",
+                "models.SmallModel.drafting", "copy",
                 "models.SmallModel.mtp_drafts", "4",
-                "models.SmallModel.copy_drafts", "false",
                 "models.SmallModel.embedding_storage", "backed",
                 "models.SmallModel.wire_memory", "false",
                 "models.SmallModel.keep_warm_seconds", "0",
@@ -169,9 +169,8 @@ struct FeatureSettingsTests {
 
         let settings = try Settings(explicit: configFile.path)
         let expected: [(key: String, value: String)] = [
-            ("models.SmallModel.mtp", "false"),
+            ("models.SmallModel.drafting", "copy"),
             ("models.SmallModel.mtp_drafts", "4"),
-            ("models.SmallModel.copy_drafts", "false"),
             ("models.SmallModel.embedding_storage", "backed"),
             ("models.SmallModel.wire_memory", "false"),
             ("models.SmallModel.keep_warm_seconds", "0"),
@@ -273,7 +272,7 @@ struct FeatureSettingsTests {
         try fileData.write(to: url)
     }
 
-    /// Resolves drafter sources (none, embedded, optiq/mtp.safetensors, draft_model, and mtp = false) and reports them through Settings.
+    /// Resolves drafter sources (none, embedded, optiq/mtp.safetensors, draft_model, and drafting without mtp) and reports them through Settings.
     /// The markers between the reasoning and the answer are not part of the answer's log-probabilities.
     @Test func answerLogProbabilitiesLeaveOutTheMarkers() {
         /// The tokens whose entries belong to `text`, out of `tokens`.
@@ -333,7 +332,7 @@ struct FeatureSettingsTests {
         try Data("{\"mtp_file\":\"../escape.safetensors\"}".utf8).write(to: small.appendingPathComponent("config.json"))
         #expect(Engine.auxiliaryMTPFile(in: small) == "optiq/mtp.safetensors")
 
-        // Configured draft_model overrides the checkpoint's own head, and mtp = false disables drafting.
+        // Configured draft_model overrides the checkpoint's own head, and `drafting` without `mtp` turns both off.
         let configFile = root.appendingPathComponent("config.toml")
         try Data("models_directory = \"\(root.path)\"\n".utf8).write(to: configFile)
 
@@ -362,12 +361,12 @@ struct FeatureSettingsTests {
         #expect(configuredRow["value"] as? String == externalDrafter.path)
         #expect((configuredRow["source"] as? String)?.contains("[models.\"SmallModel\"]") == true)
 
-        try Settings.edit(file: configFile, arguments: ["models.SmallModel.mtp", "false"], unset: false)
+        try Settings.edit(file: configFile, arguments: ["models.SmallModel.drafting", "copy"], unset: false)
         let disabledSettings = try Settings(explicit: configFile.path)
         let disabledRow = try #require(
             try disabledSettings.report(key: "models.SmallModel.draft_model", describe: false).first)
         #expect(disabledRow["value"] as? String == externalDrafter.path)
-        #expect((disabledRow["source"] as? String)?.contains("off because mtp = false") == true)
+        #expect((disabledRow["source"] as? String)?.contains("off because drafting leaves out mtp") == true)
 
         // Standalone drafter directory without tokenizer files is skipped by ModelCatalog discovery.
         let catalog = try ModelCatalog(configuredSettings.configuration)
@@ -425,7 +424,7 @@ struct FeatureSettingsTests {
         #expect(BuildInfo.parseModelCode("unknown").isEmpty)
     }
 
-    /// Checks `kv_bits`, `int8_prefill` and `prompt_kernels` defaults, layering, validation, and `oiu settings`
+    /// Checks `kv_bits`, `prefill_bits` and `prompt_kernels` defaults, layering, validation, and `oiu settings`
     /// editing.
     @Test func kvBitsAndPromptKernelsLayeringAndValidation() throws {
         let root = try Self.makeDirectory()
@@ -433,18 +432,19 @@ struct FeatureSettingsTests {
 
         let defaults = Configuration()
         #expect(defaults.kvBits == nil)
-        #expect(!defaults.int8Prefill)
+        #expect(SettingDescriptor.byKey["kv_bits"]?.defaultValue() as? String == "auto")
+        #expect(defaults.prefillBits == 16)
         #expect(defaults.promptKernels == Configuration.allPromptKernels)
 
         let toml = """
             models_directory = "\(root.path)"
             kv_bits = 8
-            int8_prefill = true
+            prefill_bits = 8
             prompt_kernels = ["attention", "experts"]
 
             [models."SmallModel"]
             kv_bits = 16
-            int8_prefill = false
+            prefill_bits = 16
             prompt_kernels = []
             """
         let configFile = root.appendingPathComponent("config.toml")
@@ -456,17 +456,17 @@ struct FeatureSettingsTests {
         let large = try #require(catalog.model(named: "LargeModel"))
 
         #expect(large.kvBits == 8)
-        #expect(large.int8Prefill)
-        #expect(!small.int8Prefill)
+        #expect(large.prefillBits == 8)
+        #expect(small.prefillBits == 16)
         #expect(large.promptKernels == ["experts", "attention"])
-        #expect(small.kvBits == nil)
+        #expect(small.kvBits == 16)
         #expect(small.promptKernels.isEmpty)
 
         // Invalid values are rejected cleanly.
         for bad in [
             ["kv_bits": "4"],
             ["kv_bits": "32"],
-            ["int8_prefill": "yes"],
+            ["prefill_bits": "4"],
             ["prompt_kernels": "unknown_kernel"],
         ] {
             #expect(throws: ConfigurationError.self) {
@@ -487,11 +487,11 @@ struct FeatureSettingsTests {
         let kernelsRow = try #require(
             try settings.report(key: "models.LargeModel.prompt_kernels", describe: false).first)
         #expect(String(describing: kernelsRow["value"] ?? "") == "attention,gated_delta_net")
-        try Settings.edit(file: configFile, arguments: ["models.SmallModel.int8_prefill", "true"], unset: false)
+        try Settings.edit(file: configFile, arguments: ["models.SmallModel.prefill_bits", "8"], unset: false)
         let int8Row = try #require(
-            try Settings(explicit: configFile.path).report(key: "models.SmallModel.int8_prefill", describe: false).first
+            try Settings(explicit: configFile.path).report(key: "models.SmallModel.prefill_bits", describe: false).first
         )
-        #expect(String(describing: int8Row["value"] ?? "") == "true")
+        #expect(String(describing: int8Row["value"] ?? "") == "8")
     }
 
     /// Only a family with a measured path, on a GPU with tensor units, turns INT8 prefill on.
@@ -516,7 +516,13 @@ struct FeatureSettingsTests {
 
     /// Only a family that needs the kernels of the speed patches loses its 8-bit cache in a build without them.
     @Test func eightBitCacheFollowsTheFamily() {
-        #expect(Engine.resolveKVBits(requested: nil, family: GenericFamily()) == nil)
+        #expect(Engine.resolveKVBits(requested: 16, family: GenericFamily()) == nil)
+        #expect(Engine.resolveKVBits(requested: 8, family: Mistral5Family()) == nil)
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            // The settings and the engine must agree about the GPU.
+            #expect(GraphicsProcessor.hasTensorUnits == TensorUnits.isAvailable)
+            #expect(Engine.resolveKVBits(requested: nil, family: Qwen4Family()) == (TensorUnits.isAvailable ? 8 : nil))
+        #endif
         #expect(Engine.resolveKVBits(requested: 8, family: GenericFamily()) == 8)
         #expect(Engine.resolveKVBits(requested: 8, family: Qwen35Family()) == 8)
         #if OIU_REQUIRED_PATCHES_ONLY
@@ -524,6 +530,48 @@ struct FeatureSettingsTests {
         #else
             #expect(Engine.resolveKVBits(requested: 8, family: Qwen4Family()) == 8)
         #endif
+    }
+
+    /// `kv_bits = "auto"` gives 8 bits only when the family, the build and the GPU all support it.
+    @Test func automaticKVBitsNeedSupportAndTensorUnits() {
+        for (family, tensorUnits, patches, bits): (any ModelFamily, Bool, Bool, Int) in [
+            (Qwen4Family(), true, true, 8), (Qwen4Family(), false, true, 16), (Qwen4Family(), true, false, 16),
+            (Qwen35Family(), true, true, 8), (Qwen35Family(), true, false, 8), (Qwen35Family(), false, true, 16),
+            (MuseGlimmerFamily(), true, true, 8), (Mistral5Family(), true, true, 16),
+        ] {
+            #expect(
+                Configuration.automaticKVBits(for: family, hasTensorUnits: tensorUnits, hasSpeedPatches: patches)
+                    == bits, "\(family.displayName), tensor units \(tensorUnits), speed patches \(patches)")
+        }
+        for (generation, variant, expected) in [(17, "S", true), (16, "S", false), (18, "P", true), (17, "P", false)] {
+            #expect(
+                GraphicsProcessor.hasTensorUnits(generation: generation, variant: variant) == expected,
+                "\(generation)\(variant)")
+        }
+    }
+
+    /// A number for `kv_bits` wins over `auto`, a profile can go back to `auto`, and `oiu settings` shows the number that each model gets.
+    @Test func numbersWinOverAutomaticKVBits() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let configFile = root.appendingPathComponent("config.toml")
+        try Data(
+            "models_directory = \"\(root.path)\"\nkv_bits = 16\n[models.\"SmallModel\"]\nkv_bits = \"auto\"\n".utf8
+        ).write(to: configFile)
+        let automatic = Configuration.automaticKVBits(for: GenericFamily())
+        let catalog = try ModelCatalog(try Configuration.load(arguments: ["--config", configFile.path]))
+        #expect(catalog.model(named: "LargeModel")?.kvBits == 16)
+        #expect(catalog.model(named: "SmallModel")?.kvBits == automatic)
+        let flagged = try ModelCatalog(
+            try Configuration.load(arguments: ["--config", configFile.path, "--kv-bits", "8"]))
+        #expect(flagged.models.allSatisfy { $0.kvBits == 8 })
+
+        try Settings.edit(file: configFile, arguments: ["kv_bits", "auto"], unset: false)
+        let rows = try Settings(explicit: configFile.path).report(key: nil, describe: false)
+        #expect(rows.first { $0["key"] as? String == "kv_bits" }?["value"] as? String == "auto")
+        let row = try #require(rows.first { $0["key"] as? String == "models.LargeModel.kv_bits" })
+        #expect(row["value"] as? Int == automatic)
+        #expect(row["source"] as? String == "auto")
     }
 
     /// MLX's kernel for sorted experts reads no scale past the end of a matrix, whose width need not be a multiple of 64.

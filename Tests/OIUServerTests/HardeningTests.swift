@@ -470,7 +470,7 @@ struct HardeningTests {
         let config = try Configuration.resolve(
             values: [
                 "models_directory": directory.path,
-                "models": ["DemoModel": ["mtp": false, "mtp_drafts": 3, "copy_drafts": false]],
+                "models": ["DemoModel": ["drafting": [String](), "mtp_drafts": 3]],
             ],
             flags: [:])
         let catalog = try ModelCatalog(config)

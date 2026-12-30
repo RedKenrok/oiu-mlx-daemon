@@ -56,15 +56,15 @@ rows_of() {
 # Prints the settings of a row. "matched" has the settings that both programs share: 16-bit prompts and caches, and the same drafter. For Mistral 5 Nano, oiu keeps as many experts in memory as fit, which is close to the 35% that oMLX gets. oMLX cannot draft while it streams experts, so neither program does.
 settings_of() {
     case $1-$2 in
-    qwen4-matched) echo 'mtp = true' ;;
-    qwen4-optimised) printf 'mtp = true\nkv_bits = 8\nint8_prefill = true\n' ;;
+    qwen4-matched) printf 'drafting = ["mtp", "copy"]\nkv_bits = 16\n' ;;
+    qwen4-optimised) printf 'drafting = ["mtp", "copy"]\nkv_bits = 8\nprefill_bits = 8\n' ;;
     qwen4-omlx) echo '{"a8_prefill_enabled": false, "mtp_enabled": true}' ;;
     qwen4-omlx-optimised) echo '{"a8_prefill_enabled": true, "mtp_enabled": true, "turboquant_kv_enabled": true, "turboquant_kv_scheme": "affine8", "turboquant_kv_bits": 8}' ;;
-    muse-matched) printf 'draft_model = "%s"\n' "$drafter" ;;
-    muse-optimised) printf 'draft_model = "%s"\nkv_bits = 8\nint8_prefill = true\n' "$drafter" ;;
+    muse-matched) printf 'draft_model = "%s"\nkv_bits = 16\n' "$drafter" ;;
+    muse-optimised) printf 'draft_model = "%s"\nkv_bits = 8\nprefill_bits = 8\n' "$drafter" ;;
     muse-omlx) printf '{"a8_prefill_enabled": false, "skip_vision_encoder": true, "dflash_enabled": true, "dflash_draft_model": "%s"}\n' "$drafter" ;;
     muse-omlx-optimised) printf '{"a8_prefill_enabled": true, "skip_vision_encoder": true, "dflash_enabled": true, "dflash_draft_model": "%s", "turboquant_kv_enabled": true, "turboquant_kv_scheme": "affine8", "turboquant_kv_bits": 8}\n' "$drafter" ;;
-    mistral-matched) echo 'mtp = false' ;;
+    mistral-matched) echo 'drafting = ["copy"]' ;;
     mistral-omlx) echo '{"a8_prefill_enabled": false, "mtp_enabled": false, "skip_vision_encoder": true, "moe_expert_offload_enabled": true, "moe_expert_offload_resident_fraction": 0.35}' ;;
     esac
 }
@@ -179,7 +179,7 @@ print_section() {
         fi
     done
     echo
-    echo "<sup>[1]</sup> Reads prompts in 8 bits (\`int8_prefill = true\`), and stores the conversation in 8 bits (\`kv_bits = 8\`). The answers change a little:"
+    echo "<sup>[1]</sup> Reads prompts in 8 bits (\`prefill_bits = 8\`), and stores the conversation in 8 bits (\`kv_bits = 8\`). The answers change a little:"
     echo
     for model in $models; do
         results="$out/answers-$model"
