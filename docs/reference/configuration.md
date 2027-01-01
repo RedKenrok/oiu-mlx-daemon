@@ -156,6 +156,8 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
 
+A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `prefill_bits = 8` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
+
 ## Prompt caches (`memory_cache` and `disk_cache`)
 
 oiu keeps the work of reading a conversation, so that the next turn only reads what is new. Both settings take a [size](#sizes-and-times), globally or inside `[models."FOLDER"]`.
@@ -183,8 +185,6 @@ Both clocks count the time without generation. An open connection, `/health` and
 | `exit_after` | The whole daemon, and the model with it. Only a daemon that launchd started exits. One that you start with `oiu serve` runs until you stop it. | The next request lets launchd start the daemon, which then loads the model. |
 
 `exit_after` is at least 10 seconds, because launchd does not start a program again sooner than that. It is also at least `unload_after`. When you do not set `unload_after`, a shorter `exit_after` lowers it.
-
-A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `prefill_bits = 8` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
 ## 8-bit KV cache (`kv_bits`)
 

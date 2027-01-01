@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-/// disk prompt cache I/O bytes split by kind (block/segment files, point files, and index metadata).
+/// Disk prompt cache I/O bytes split by kind (block/segment files, point files, and index metadata).
 public struct DiskIOStats: Equatable, Sendable {
     public var segmentBytesRead = 0
     public var pointBytesRead = 0
@@ -273,12 +273,12 @@ public final class DaemonState: Sendable {
             "oiu_cache_decisions_total{outcome=\"hit\"} \(counters.cacheHits)",
             "oiu_cache_decisions_total{outcome=\"branch\"} \(counters.cacheBranches)",
             "oiu_cache_decisions_total{outcome=\"disk\"} \(counters.cacheDiskHits)",
-            "# HELP oiu_disk_bytes_read_total disk prompt cache bytes read by kind.",
+            "# HELP oiu_disk_bytes_read_total Disk prompt cache bytes read by kind.",
             "# TYPE oiu_disk_bytes_read_total counter",
             "oiu_disk_bytes_read_total{kind=\"segment\"} \(counters.diskSegmentBytesRead)",
             "oiu_disk_bytes_read_total{kind=\"point\"} \(counters.diskPointBytesRead)",
             "oiu_disk_bytes_read_total{kind=\"index\"} \(counters.diskIndexBytesRead)",
-            "# HELP oiu_disk_bytes_written_total disk prompt cache bytes written by kind.",
+            "# HELP oiu_disk_bytes_written_total Disk prompt cache bytes written by kind.",
             "# TYPE oiu_disk_bytes_written_total counter",
             "oiu_disk_bytes_written_total{kind=\"segment\"} \(counters.diskSegmentBytesWritten)",
             "oiu_disk_bytes_written_total{kind=\"point\"} \(counters.diskPointBytesWritten)",
