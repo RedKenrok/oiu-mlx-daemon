@@ -114,6 +114,8 @@ public protocol ModelFamily: Sendable {
     var eightBitCacheNeedsSpeedPatches: Bool { get }
     /// Whether `kv_bits = 8` works for this family.
     var supportsEightBitCache: Bool { get }
+    /// Whether the attention of this family can use the fast kernels for an 8-bit cache.
+    var usesFastEightBitAttention: Bool { get }
     /// Whether oiu can prepare images for this family.
     var readsImages: Bool { get }
     /// Whether oiu can draft with the MTP head in a checkpoint of this family.
@@ -198,6 +200,9 @@ extension ModelFamily {
 
     /// The attention of most families can read an 8-bit cache.
     public var supportsEightBitCache: Bool { true }
+
+    /// Most families share the attention that picks a fast kernel.
+    public var usesFastEightBitAttention: Bool { true }
 
     /// oiu prepares images for most families with a vision encoder.
     public var readsImages: Bool { true }

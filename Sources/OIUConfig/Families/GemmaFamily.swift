@@ -45,6 +45,9 @@ public struct GemmaFamily: ModelFamily, Equatable, Sendable {
     /// Gemma 3 and Gemma 4 interleave sliding-window attention layers (`RotatingKVCache`) with global layers.
     public var hasSlidingWindowLayers: Bool { true }
 
+    /// Gemma 4 calls the separate quantized products itself, and its heads are too large for the fast kernels.
+    public var usesFastEightBitAttention: Bool { !isGemma4 }
+
     /// Warns at renderer initialization when a Gemma 4 template omits its `enable_thinking` toggle.
     public func validateTemplate(_ templateSource: String, modelName: String) -> [String] {
         guard isGemma4, !templateSource.contains("enable_thinking") else { return [] }

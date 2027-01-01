@@ -654,5 +654,6 @@ case "ssd-read": try ssdRead(arguments)
 case "gpu-wait": gpuWait(arguments)
 case "event-wait": try eventWait(arguments)
 case "sampler": sampler(arguments)
-default: print("usage: oiu-compare render|logits|sequence|products|ssd-read|gpu-wait|event-wait|sampler --name value ...")
+case "cache-attention": cacheAttention(arguments)
+default: print("usage: oiu-compare render|logits|sequence|products|ssd-read|gpu-wait|event-wait|sampler|cache-attention --name value ...")
 }

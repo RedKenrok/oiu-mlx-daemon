@@ -21,7 +21,7 @@ Mac mini (M6, 32 GB), tokens per second over 64 tokens, `kv_bits = 8`:
 | Qwen3.5-9B, with the MTP head | 49,036 | 23.9 | 25.1 | 25.0 |
 | Qwen3.8-27B | 14,569 | 7.2 | 7.5 | 7.6 |
 
-The kernel does not need tensor units. It has not been timed on an M1 to M4.
+The kernel does not need tensor units. On M5 and newer, `common/tensor-unit-decode-attention-over-quantized-cache` replaces it with a faster one, so this kernel now serves M1 to M4. It has not been timed there.
 
 ## Checks
 

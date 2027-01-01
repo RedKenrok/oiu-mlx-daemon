@@ -296,6 +296,23 @@ struct ModelDefaultsTests {
         #expect(!ModelCatalog.isLargeDenseModel(root.appendingPathComponent("Experts")))
     }
 
+    /// A model without a head size or a number of key heads gets them from the other numbers.
+    @Test func readsTheShapeOfTheAttention() throws {
+        let root = try Self.directory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Self.checkpoint(root, "Shape")
+        let folder = root.appendingPathComponent("Shape")
+        /// The head size, the heads and the key heads that oiu reads from `values`.
+        func shape(_ values: [String: Any]) throws -> [Int]? {
+            try JSONSerialization.data(withJSONObject: values).write(to: folder.appendingPathComponent("config.json"))
+            return ModelCatalog.declaredAttentionShape(folder).map { [$0.headDimension, $0.heads, $0.keyHeads] }
+        }
+        let declared = ["num_attention_heads": 32, "num_key_value_heads": 2, "head_dim": 128, "hidden_size": 6144]
+        #expect(try shape(["text_config": declared]) == [128, 32, 2])
+        #expect(try shape(["num_attention_heads": 16, "hidden_size": 4096]) == [256, 16, 16])
+        #expect(try shape(["hidden_size": 4096]) == nil)
+    }
+
     /// A reload reports a set prompt step that equals the general default, because large dense models change.
     @Test func reportsASetPromptStepThatEqualsTheDefault() {
         let unset = Configuration()

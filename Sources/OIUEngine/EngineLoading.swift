@@ -210,6 +210,15 @@ extension Engine {
         // Set on every load, because another model may have turned it on in this process.
         oiu_set_mlx_int8_products(int8Prefill.contains(.dense))
         let effectiveKVBits = resolveKVBits(requested: configuration.kvBits, family: renderer.family)
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            if effectiveKVBits == 8, let shape = ModelCatalog.declaredAttentionShape(directory),
+                !hasFastEightBitDecode(family: renderer.family, shape: shape)
+            {
+                log(
+                    "no fast kernel reads the 8-bit KV cache of this model while it writes; long conversations write faster with kv_bits = 16",
+                    category: .engine)
+            }
+        #endif
         let drafterContainer =
             configuration.mtp
             ? await loadDrafterContainer(
@@ -571,6 +580,19 @@ extension Engine {
         log("KV cache quantization: 8-bit affine (group_size=64)", category: .engine)
         return 8
     }
+
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// Whether a step of one token over a long 8-bit cache has a fast kernel. Without one, each step writes a score for every cached token, which gets slow in a long conversation. A family that needs the speed patches for its 8-bit cache has kernels of its own.
+        static func hasFastEightBitDecode(
+            family: any ModelFamily, shape: ModelCatalog.AttentionShape, hasTensorUnits: Bool = TensorUnits.isAvailable
+        ) -> Bool {
+            family.eightBitCacheNeedsSpeedPatches
+                || family.usesFastEightBitAttention
+                    && hasQuantizedCacheDecodeKernel(
+                        headDim: shape.headDimension, heads: shape.heads, keyHeads: shape.keyHeads, rows: 1,
+                        hasTensorUnits: hasTensorUnits)
+        }
+    #endif
 
     /// Allocates target KV cache layers for `model`, replacing plain `KVCacheSimple` layers with
     /// `QuantizedKVCache` from token zero when `kvBits` is configured so caches never change type

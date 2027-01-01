@@ -282,6 +282,32 @@ public struct ModelCatalog: Sendable {
             .allSatisfy { declaredTextNumber($0, folder) == nil }
     }
 
+    /// The heads of the attention of a text model.
+    public struct AttentionShape: Sendable {
+        /// The number of values in each head.
+        public var headDimension: Int
+        /// The number of query heads.
+        public var heads: Int
+        /// The number of key heads, which the query heads share.
+        public var keyHeads: Int
+
+        /// Takes the three numbers, so a caller can also describe a model that has no folder.
+        public init(headDimension: Int, heads: Int, keyHeads: Int) {
+            (self.headDimension, self.heads, self.keyHeads) = (headDimension, heads, keyHeads)
+        }
+    }
+
+    /// Reads the shape of the attention from config.json, or nil when the file does not declare it.
+    public static func declaredAttentionShape(_ folder: URL) -> AttentionShape? {
+        guard let heads = declaredTextNumber("num_attention_heads", folder),
+            let headDimension = declaredTextNumber("head_dim", folder)
+                ?? declaredTextNumber("hidden_size", folder).map({ $0 / heads })
+        else { return nil }
+        return AttentionShape(
+            headDimension: headDimension, heads: heads,
+            keyHeads: declaredTextNumber("num_key_value_heads", folder) ?? heads)
+    }
+
     /// Reads a positive number of the text model from config.json, which multimodal checkpoints keep in text_config.
     private static func declaredTextNumber(_ key: String, _ folder: URL) -> Int? {
         guard let data = try? Data(contentsOf: folder.appendingPathComponent("config.json")),
