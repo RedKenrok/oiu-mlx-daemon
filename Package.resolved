@@ -1,5 +1,5 @@
 {
-  "originHash" : "5a4a56f0c9f992417aac256ecaeec9db9c06221974b9bad85ab0576de9b893bd",
+  "originHash" : "69174af82b977f9ccf84180e9a1e991f2d4ba0a2b2773f9aa31a29b7e53d1b08",
   "pins" : [
     {
       "identity" : "eventsource",
@@ -15,8 +15,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-asn1.git",
       "state" : {
-        "revision" : "811e7af3a1829600a9bc34e03ff70d2e849c28c7",
-        "version" : "1.7.6"
+        "revision" : "298eca20ac3bff311aea140d21ee221f1cc04460",
+        "version" : "1.8.1"
       }
     },
     {
@@ -51,8 +51,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-crypto.git",
       "state" : {
-        "revision" : "da9d28d69ebe3894b18376c8f2395c2f37b8448f",
-        "version" : "4.5.2"
+        "revision" : "df01f95c89b1e93435419ed15ffd51c9d98293db",
+        "version" : "5.4.0"
       }
     },
     {
@@ -60,8 +60,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/huggingface/swift-huggingface.git",
       "state" : {
-        "revision" : "4937896c2202083ddeb7af4396ab6be909c5b572",
-        "version" : "1.0.2"
+        "revision" : "e0bd24cc1f9ea189dd345a6aaf597926b1460d11",
+        "version" : "1.0.4"
       }
     },
     {
@@ -69,8 +69,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/huggingface/swift-jinja.git",
       "state" : {
-        "revision" : "6221a38fbf4719ef1b5cfe406eedf38d035edfde",
-        "version" : "3.4.0"
+        "revision" : "81ca063d3717d3d0394b8763c5c8aaa3a429242c",
+        "version" : "3.6.0"
       }
     },
     {
@@ -114,8 +114,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/apple/swift-system.git",
       "state" : {
-        "revision" : "640e5755b5826f4437eaeedd366fd776737db62c",
-        "version" : "1.9.0"
+        "revision" : "97add3185a407c9c2a8b5a09578c49bda2706dba",
+        "version" : "1.9.1"
       }
     },
     {
@@ -123,8 +123,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/huggingface/swift-transformers",
       "state" : {
-        "revision" : "402a8a1105f52038b0949d9596981fc9e32bed17",
-        "version" : "1.4.0"
+        "revision" : "5d8d5079ebe2b032dca892239d9b76201e5f9751",
+        "version" : "1.4.1"
       }
     },
     {
