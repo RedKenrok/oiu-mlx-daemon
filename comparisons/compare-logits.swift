@@ -95,6 +95,21 @@ func topTokenMismatches(reference: TeacherForcingRun, candidate: TeacherForcingR
     return count
 }
 
+/// Describes the positions where the candidate puts another token first, and how many of those were clear: the first token of the reference had more than twice the probability of its second.
+func describeChangedChoices(reference: TeacherForcingRun, candidate: TeacherForcingRun) -> String {
+    let changed = zip(reference.topTokenIDs, candidate.topTokenIDs).enumerated()
+        .filter { $0.element.0.first != $0.element.1.first }.map(\.offset)
+    let clear = changed.filter { index in
+        let values = reference.topLogProbabilities[index]
+        return values.count >= 2 && values[0] - values[1] > log(2.0)
+    }
+    let places = clear.map { index in
+        String(format: "%d (%.1f%%)", index, 100 * exp(reference.topLogProbabilities[index][0]))
+    }
+    return "  another token first at \(changed.count) positions, \(clear.count) of them a clear choice"
+        + (places.isEmpty ? "" : ": " + places.joined(separator: ", "))
+}
+
 /// Compares Swift and Python runs for one or more named conversations.
 func compareSwiftWithPython(directory: String, names: [String]) throws -> Int32 {
     var passed = true
@@ -180,6 +195,7 @@ func compareRuns(
         String(
             format: "  largest difference %.4f (limit %.4f), top token mismatches %d: %@",
             difference, 2.0 * noise, mismatches, verdict))
+    print(describeChangedChoices(reference: referenceRun, candidate: candidateRun))
     return success ? 0 : 1
 }
 

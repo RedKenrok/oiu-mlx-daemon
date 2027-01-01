@@ -124,6 +124,8 @@ xcodebuild build -scheme oiu-compare -configuration Release -destination platfor
 
 Its `logits` and `sequence` commands take `--factory vlm` for a model that only MLXVLM has, such as Muse Glimmer.
 
+To see what fewer bits in the cache do to the predictions, `logits` takes `--kv-bits 8`, or `--rounded-bits 4` for a size that has no kernel yet (with `--rotate yes`, it rotates each row first). `--sixteen-bit-layers last` keeps some layers in 16 bits.
+
 `sequence` and `logits` load the tokenizer with swift-transformers, which needs a `tokenizer.json` and a known `tokenizer_class`. The Qwen4 checkpoint has neither. Give them a folder with a copy of the checkpoint (`cp -c` makes an APFS clone, which takes no space), the `tokenizer.json` that oiu writes to `tokenizers/` in its cache directory, and `"tokenizer_class": "PreTrainedTokenizer"` in `tokenizer_config.json`.
 
 For a quick measurement of a running daemon, use `oiu bench`.
