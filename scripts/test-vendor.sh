@@ -42,7 +42,7 @@ suites="Qwen4MoETests Qwen4ExpTests ExpertStreamingTests TensorUnitsTests EightB
 FileBackedEmbeddingTests PagePrefetcherTests XMLFunctionParserLiteralCloseTests Qwen35MTPCompatibilityTests
 Qwen35MTPMetalTests Qwen35MTPRegistrationTests Qwen35CheckpointLoadingTests
 MTPGenerateReadsPromptTests MTPPrefillReportingTests MTPKVCacheConfigurationTests MuseGlimmerPreprocessingTests DFlash2Tests DFlash2ContextCacheTests DFlash2MuseGlimmerTests MuseGlimmerForwardTests MuseGlimmerNormTests PromptLookupTokenIteratorTests
-NemoChonkTests NemoChonkVisionTests NemoChonkPrecisionRegressionTests NemoChonkExpertStreamingTests"
+NemoChonkTests NemoChonkVisionTests NemoChonkPrecisionRegressionTests NemoChonkExpertStreamingTests NemoSparsePromptAttentionTests"
 
 # Tests to skip because they also fail on the pinned upstream base without oiu's patches, one per line
 # as Suite/test, with the reason in this comment. Run them again at every vendor update, and drop a

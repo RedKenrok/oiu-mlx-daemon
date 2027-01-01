@@ -1,0 +1,569 @@
+diff --git a/Libraries/MLXLMCommon/Models/NemoChonk.swift b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+index 9ad48ac..0b919c6 100644
+--- a/Libraries/MLXLMCommon/Models/NemoChonk.swift
++++ b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+@@ -546,6 +546,11 @@ private final class NemoIndexer: Module {
+         }
+         // The two checkpoint formats partition opposite ends. With tied scores
+         // this changes which keys enter attention, not just their order.
++        if !training, t > 2,
++            let best = nemoBestTokens(scores, count: dsa.topK, keepsLastTies: !packed)
++        {
++            return best
++        }
+         if !packed {
+             let start = keys.dim(2) - dsa.topK
+             return argPartition(scores, kth: start, axis: -1)[.ellipsis, start...]
+@@ -691,7 +696,7 @@ private final class NemoAttention: Module {
+                     nemoSelectedPrefillAttention(
+                         queries: q[0..., 0..., range], keys: k[0..., 0..., rows],
+                         values: v[0..., 0..., rows], indices: indices, offset: offset + start,
+-                        width: length, cache: native, scale: scale))
++                        width: length, cache: native, scale: scale, training: training))
+             }
+             y = parts.count == 1 ? parts[0] : concatenated(parts, axis: 2)
+         }
+diff --git a/Libraries/MLXLMCommon/Models/NemoSparseAttention.swift b/Libraries/MLXLMCommon/Models/NemoSparseAttention.swift
+index c41510b..08e6164 100644
+--- a/Libraries/MLXLMCommon/Models/NemoSparseAttention.swift
++++ b/Libraries/MLXLMCommon/Models/NemoSparseAttention.swift
+@@ -171,12 +171,20 @@ func nemoIndexedDecode(
+         outputShapes: [query.shape], outputDTypes: [query.dtype])[0]
+ }
+ 
+-// Run selected sparse queries in cache order with the per-query causal mask.
++// Run selected sparse queries in cache order with the per-query causal mask. The kernel for
++// the picks has no gradient, so training keeps the mask.
+ func nemoSelectedPrefillAttention(
+     queries: MLXArray, keys: MLXArray, values: MLXArray, indices: MLXArray,
+-    offset: Int, width: Int, cache: KVCache?, scale: Float
++    offset: Int, width: Int, cache: KVCache?, scale: Float, training: Bool = false
+ ) -> MLXArray {
+     let rows = queries.dim(2)
++    if cache == nil, !training,
++        let output = nemoSparsePromptAttention(
++            queries: queries, keys: keys, values: values, picks: indices, offset: offset,
++            scale: scale)
++    {
++        return output
++    }
+     let causal = createCausalMask(n: rows, offset: offset)
+     let selected = putAlong(
+         MLXArray.zeros([queries.dim(0), 1, rows, width], dtype: .bool),
+diff --git a/Libraries/MLXLMCommon/Models/NemoSparsePromptAttention.swift b/Libraries/MLXLMCommon/Models/NemoSparsePromptAttention.swift
+new file mode 100644
+index 0000000..4148a24
+--- /dev/null
++++ b/Libraries/MLXLMCommon/Models/NemoSparsePromptAttention.swift
+@@ -0,0 +1,294 @@
++// Copyright © 2026 Apple Inc.
++//
++// The Metal source of the attention in this file derives in part from oMLX
++// (https://github.com/jundot/omlx, `sparse_mqa_nax.py`), Copyright 2025 oMLX contributors, licensed
++// under the Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0). This file is a
++// modified version: the kernel keeps its weights in 32 bits, and reads picks in the order of the
++// tokens.
++
++import MLX
++
++/// Chooses the best scores of each row without a sort.
++///
++/// Three histograms find the lowest score that gets in, and a last pass writes the tokens in order.
++private let pickKernel = MLXFast.metalKernel(
++    name: "nemo_sparse_picks", inputNames: ["scores"], outputNames: ["picks"],
++    source: """
++        const uint lane = thread_position_in_threadgroup.x;
++        const uint row = threadgroup_position_in_grid.y;
++        const uint width = scores_shape[3];
++        const uint share = (width + THREADS - 1) / THREADS;
++        const uint first = min(lane * share, width), last = min(first + share, width);
++        const device T* line = scores + size_t(row) * width;
++        threadgroup atomic_uint bins[2048];
++        threadgroup uint found[2];
++        threadgroup uint counts[THREADS][2];
++
++        // The key has 32 bits: two levels of 11 bits, and one of 10.
++        uint lowest = 0, left = PICKS;
++        for (int level = 0; level < 3; ++level) {
++            const int shift = level == 0 ? 21 : level == 1 ? 10 : 0;
++            const uint size = level == 2 ? 1024 : 2048;
++            for (uint bin = lane; bin < size; bin += THREADS)
++                atomic_store_explicit(&bins[bin], 0, memory_order_relaxed);
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            for (uint i = first; i < last; ++i) {
++                const uint key = score_key(float(line[i]));
++                const int above = level == 1 ? 21 : 10;
++                if (level == 0 || (key >> above) == (lowest >> above))
++                    atomic_fetch_add_explicit(
++                        &bins[(key >> shift) & (size - 1)], 1, memory_order_relaxed);
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            if (lane == 0) {
++                uint passed = 0;
++                int bin = size - 1;
++                for (; bin > 0; --bin) {
++                    const uint here = atomic_load_explicit(&bins[bin], memory_order_relaxed);
++                    if (passed + here >= left) break;
++                    passed += here;
++                }
++                found[0] = bin;
++                found[1] = passed;
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            lowest |= found[0] << shift;
++            left -= found[1];
++        }
++
++        // Every score above the lowest gets in, and only "left" of those that equal it.
++        uint higher = 0, equal = 0;
++        for (uint i = first; i < last; ++i) {
++            const uint key = score_key(float(line[i]));
++            higher += key > lowest;
++            equal += key == lowest;
++        }
++        counts[lane][0] = higher;
++        counts[lane][1] = equal;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        higher = 0;
++        equal = 0;
++        uint all_equal = 0;
++        for (uint i = 0; i < THREADS; ++i) {
++            if (i < lane) {
++                higher += counts[i][0];
++                equal += counts[i][1];
++            }
++            all_equal += counts[i][1];
++        }
++        const uint skipped = LAST_TIES ? all_equal - left : 0;
++        device uint* out = picks + size_t(row) * PICKS;
++        for (uint i = first; i < last; ++i) {
++            const uint key = score_key(float(line[i]));
++            const uint taken = equal < skipped ? 0 : min(equal - skipped, left);
++            if (key > lowest) {
++                out[higher + taken] = i;
++                ++higher;
++            } else if (key == lowest) {
++                if (equal >= skipped && equal - skipped < left) out[higher + taken] = i;
++                ++equal;
++            }
++        }
++        """,
++    header: """
++        // A larger score gives a larger key. Both zeros are equal, as in a sort.
++        static inline uint score_key(float value) {
++            const uint bits = value == 0 ? 0 : as_type<uint>(value);
++            return (bits >> 31) ? ~bits : bits | 0x80000000u;
++        }
++
++        """)
++
++/// The tokens with the `count` best scores of each row, in the order of the tokens.
++///
++/// They are the same as with `argPartition`, also for equal scores: it keeps the last of them when
++/// it takes the end of a sorted row, and the first when it takes the start of the negative scores.
++func nemoBestTokens(_ scores: MLXArray, count: Int, keepsLastTies: Bool) -> MLXArray? {
++    guard Device.defaultDevice().deviceType == .gpu, scores.ndim == 4, scores.dim(0) == 1,
++        scores.dim(1) == 1, scores.dim(3) > count,
++        [.float32, .bfloat16, .float16].contains(scores.dtype)
++    else { return nil }
++    let threads = 256
++    return pickKernel(
++        [scores],
++        template: [
++            ("T", scores.dtype), ("PICKS", count), ("THREADS", threads),
++            ("LAST_TIES", keepsLastTies ? 1 : 0),
++        ],
++        grid: (threads, scores.dim(2), 1), threadGroup: (threads, 1, 1),
++        outputShapes: [[1, 1, scores.dim(2), count]], outputDTypes: [.uint32])[0]
++}
++
++/// Attention over the picked tokens of each row, on the tensor units.
++///
++/// The 16 heads of a row are one matrix. Two simdgroups share the 256 values of a head, and a row
++/// reads 32 of its picks at a time from the cache itself, without a copy or a mask.
++private let attentionKernel = MLXFast.metalKernel(
++    name: "nemo_sparse_prompt_attention",
++    inputNames: ["q", "k", "v", "picks", "scale", "offset"], outputNames: ["out"],
++    source: """
++        // Each lane holds rows (fm, fm + 8) and columns (fn .. fn + 3) of a 16 x 16 fragment.
++        const ushort lane = thread_index_in_simdgroup;
++        const ushort half_index = simdgroup_index_in_threadgroup;
++        const short quad = lane >> 2;
++        const short fm = (quad & 4) | ((lane >> 1) & 3);
++        const short fn = ((quad & 2) | (lane & 1)) * 4;
++        const int row = threadgroup_position_in_grid.x;
++        const int total = k_shape[2], last_visible = offset + row;
++        const short column = half_index * 128 + 2 * fn;
++        const device uint* mine = picks + size_t(row) * PICKS;
++        const device T* qp[2];
++        UNROLL for (short i = 0; i < 2; ++i)
++            qp[i] = q + (fm + 8 * i) * q_strides[1] + row * q_strides[2] + column;
++
++        constexpr auto qk_desc = mpp::tensor_ops::matmul2d_descriptor(
++            16, 32, 32, false, true, true,
++            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++        mpp::tensor_ops::matmul2d<qk_desc, metal::execution_simdgroup> qk;
++        constexpr auto pv_desc = mpp::tensor_ops::matmul2d_descriptor(
++            16, 32, 32, false, false, true,
++            mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
++        mpp::tensor_ops::matmul2d<pv_desc, metal::execution_simdgroup> pv;
++        auto q_tensor = qk.template get_left_input_cooperative_tensor<T, T, float>();
++        auto k_tensor = qk.template get_right_input_cooperative_tensor<T, T, float>();
++        using QT = metal::remove_addrspace_t<decltype(q_tensor)>;
++        using KT = metal::remove_addrspace_t<decltype(k_tensor)>;
++        auto p_tensor = pv.template get_left_input_cooperative_tensor<float, T, float>();
++        auto v_tensor = pv.template get_right_input_cooperative_tensor<float, T, float>();
++        using PT = metal::remove_addrspace_t<decltype(p_tensor)>;
++        using VT = metal::remove_addrspace_t<decltype(v_tensor)>;
++        auto o0 = pv.template get_destination_cooperative_tensor<PT, VT, float>();
++        auto o1 = pv.template get_destination_cooperative_tensor<PT, VT, float>();
++        auto o2 = pv.template get_destination_cooperative_tensor<PT, VT, float>();
++        auto o3 = pv.template get_destination_cooperative_tensor<PT, VT, float>();
++        UNROLL for (short i = 0; i < 16; ++i) { o0[i] = 0; o1[i] = 0; o2[i] = 0; o3[i] = 0; }
++
++        threadgroup float exchange[2][16 * 32];
++        const float log2_scale = scale * 1.44269504089f;
++        float highest[2] = {-FLT_MAX, -FLT_MAX}, sum[2] = {0, 0};
++
++        for (int start = 0; start < PICKS; start += 32) {
++            size_t rows[4];
++            UNROLL for (short r = 0; r < 4; ++r)
++                rows[r] = min(int(mine[start + 16 * (r >> 1) + fm + 8 * (r & 1)]), total - 1);
++
++            auto s_tensor = qk.template get_destination_cooperative_tensor<QT, KT, float>();
++            UNROLL for (short i = 0; i < 16; ++i) s_tensor[i] = 0;
++            UNROLL for (short d = 0; d < 4; ++d) {
++                UNROLL for (short i = 0; i < 2; ++i) {
++                    UNROLL for (short j = 0; j < 4; ++j) {
++                        q_tensor[4 * i + j] = qp[i][32 * d + j];
++                        q_tensor[8 + 4 * i + j] = qp[i][32 * d + 4 + j];
++                    }
++                }
++                UNROLL for (short r = 0; r < 4; ++r) {
++                    const device T* key = k + rows[r] * k_strides[2] + column + 32 * d;
++                    UNROLL for (short j = 0; j < 4; ++j) {
++                        k_tensor[4 * r + j] = key[j];
++                        k_tensor[16 + 4 * r + j] = key[4 + j];
++                    }
++                }
++                qk.run(q_tensor, k_tensor, s_tensor);
++            }
++            float s[16];
++            UNROLL for (short i = 0; i < 16; ++i) {
++                s[i] = s_tensor[i];
++                exchange[half_index][lane * 16 + i] = s[i];
++            }
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++            UNROLL for (short i = 0; i < 16; ++i) s[i] += exchange[1 - half_index][lane * 16 + i];
++            threadgroup_barrier(mem_flags::mem_threadgroup);
++
++            // Element 8 f + 4 i + j is head fm + 8 i and pick 16 f + fn + j.
++            UNROLL for (short f = 0; f < 2; ++f) {
++                UNROLL for (short j = 0; j < 4; ++j) {
++                    const bool seen = int(mine[start + 16 * f + fn + j]) <= last_visible;
++                    UNROLL for (short i = 0; i < 2; ++i)
++                        s[8 * f + 4 * i + j] = seen ? s[8 * f + 4 * i + j] * log2_scale : -INFINITY;
++                }
++            }
++
++            float keep[2];
++            UNROLL for (short i = 0; i < 2; ++i) {
++                float next = -INFINITY;
++                UNROLL for (short j = 0; j < 4; ++j) next = max(next, max(s[4 * i + j], s[8 + 4 * i + j]));
++                next = max(next, simd_shuffle_xor(next, ushort(1)));
++                next = max(next, simd_shuffle_xor(next, ushort(8)));
++                next = max(highest[i], next);
++                float added = 0;
++                UNROLL for (short f = 0; f < 2; ++f) {
++                    UNROLL for (short j = 0; j < 4; ++j) {
++                        s[8 * f + 4 * i + j] = fast::exp2(s[8 * f + 4 * i + j] - next);
++                        added += s[8 * f + 4 * i + j];
++                    }
++                }
++                added += simd_shuffle_xor(added, ushort(1));
++                added += simd_shuffle_xor(added, ushort(8));
++                keep[i] = fast::exp2(highest[i] - next);
++                highest[i] = next;
++                sum[i] = sum[i] * keep[i] + added;
++            }
++            if (simd_any(keep[0] != 1 || keep[1] != 1)) {
++                UNROLL for (short i = 0; i < 16; ++i) {
++                    const float factor = keep[(i >> 2) & 1];
++                    o0[i] *= factor; o1[i] *= factor; o2[i] *= factor; o3[i] *= factor;
++                }
++            }
++
++            UNROLL for (short i = 0; i < 16; ++i) p_tensor[i] = s[i];
++            UNROLL for (short d = 0; d < 4; ++d) {
++                UNROLL for (short r = 0; r < 4; ++r) {
++                    const device T* value = v + rows[r] * v_strides[2] + column + 32 * d;
++                    UNROLL for (short j = 0; j < 4; ++j) {
++                        v_tensor[16 * (r >> 1) + 4 * (r & 1) + j] = value[j];
++                        v_tensor[16 * (r >> 1) + 8 + 4 * (r & 1) + j] = value[4 + j];
++                    }
++                }
++                if (d == 0) pv.run(p_tensor, v_tensor, o0);
++                if (d == 1) pv.run(p_tensor, v_tensor, o1);
++                if (d == 2) pv.run(p_tensor, v_tensor, o2);
++                if (d == 3) pv.run(p_tensor, v_tensor, o3);
++            }
++        }
++
++        UNROLL for (short i = 0; i < 2; ++i) {
++            device T* y = out + (size_t(row) * 16 + fm + 8 * i) * 256 + column;
++            UNROLL for (short h = 0; h < 2; ++h) {
++                UNROLL for (short j = 0; j < 4; ++j) {
++                    const short at = 8 * h + 4 * i + j;
++                    y[4 * h + j] = T(o0[at] / sum[i]);
++                    y[32 + 4 * h + j] = T(o1[at] / sum[i]);
++                    y[64 + 4 * h + j] = T(o2[at] / sum[i]);
++                    y[96 + 4 * h + j] = T(o3[at] / sum[i]);
++                }
++            }
++        }
++        """,
++    header: """
++        #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
++        using namespace metal;
++        #define UNROLL _Pragma("clang loop unroll(full)")
++
++        """,
++    ensureRowContiguous: false)
++
++/// The attention of the rows after `offset` over their own picks, or `nil` when the kernel does not
++/// take the shapes. A pick after the token itself stays hidden.
++///
++/// The values of a head must lie next to each other in memory, so a broadcast last axis does not work.
++func nemoSparsePromptAttention(
++    queries: MLXArray, keys: MLXArray, values: MLXArray, picks: MLXArray, offset: Int, scale: Float
++) -> MLXArray? {
++    let rows = queries.dim(2)
++    guard nemoHasTensorOps, Device.defaultDevice().deviceType == .gpu,
++        queries.shape == [1, 16, rows, 256], keys.shape == [1, 1, keys.dim(2), 256],
++        values.shape == keys.shape, queries.dtype == .bfloat16 || queries.dtype == .float16,
++        keys.dtype == queries.dtype, values.dtype == queries.dtype, picks.dtype == .uint32,
++        picks.shape == [1, 1, rows, picks.dim(3)], picks.dim(3) % 32 == 0
++    else { return nil }
++    return attentionKernel(
++        [queries, keys, values, contiguous(picks), MLXArray(scale), MLXArray(Int32(offset))],
++        template: [("T", queries.dtype), ("PICKS", picks.dim(3))],
++        grid: (rows * 64, 1, 1), threadGroup: (64, 1, 1),
++        outputShapes: [[1, rows, 16, 256]], outputDTypes: [queries.dtype])[0].swappedAxes(1, 2)
++}
+diff --git a/Tests/MLXLMTests/NemoChonkPrecisionRegressionTests.swift b/Tests/MLXLMTests/NemoChonkPrecisionRegressionTests.swift
+index 4eaf307..430d01b 100644
+--- a/Tests/MLXLMTests/NemoChonkPrecisionRegressionTests.swift
++++ b/Tests/MLXLMTests/NemoChonkPrecisionRegressionTests.swift
+@@ -77,7 +77,8 @@ private struct NemoPrecisionFixture {
+         let sparseRows = 1 ..< rows
+         let sparseQ = q[0..., 0..., sparseRows].asType(.bfloat16)
+         let sparseK = k.asType(.bfloat16)
+-        let sparseV = v.asType(.bfloat16)
++        // As in the model, where the values of a token lie next to each other in memory.
++        let sparseV = contiguous(v).asType(.bfloat16)
+         let sparseIndices = indices[0..., 0..., sparseRows]
+         let reference = MLXFast.scaledDotProductAttention(
+             queries: sparseQ, keys: sparseK, values: sparseV, scale: scale,
+@@ -111,6 +112,7 @@ struct NemoChonkPrecisionRegressionTests {
+         #expect(result.maskedGatherError < 5e-4)
+         #expect(result.unmaskedEarlyError > 0.01)
+         #expect(result.unmaskedPastBoundaryError < 5e-4)
+-        #expect(result.prefillError == 0)
++        // The kernel for the picks adds them in another order, so one BF16 step below 1 may differ.
++        #expect(result.prefillError <= 0.00390625)
+     }
+ }
+diff --git a/Tests/MLXLMTests/NemoChonkTests.swift b/Tests/MLXLMTests/NemoChonkTests.swift
+index 660fa40..da96f3a 100644
+--- a/Tests/MLXLMTests/NemoChonkTests.swift
++++ b/Tests/MLXLMTests/NemoChonkTests.swift
+@@ -451,18 +451,24 @@ struct NemoChonkTests {
+         let args = try JSONDecoder().decode(NemoChonkConfiguration.self, from: Data(json.utf8))
+         let model = withRandomState(MLXRandom.RandomState(seed: 29)) { NemoChonkModel(args) }
+         model.apply { $0.asType(.bfloat16) }
++        // Training keeps the mask. The long step has more tokens than one tile.
+         func run(training: Bool) throws -> MLXArray {
+             model.train(training)
+             let cache = try model.newCache(parameters: nil)
+             eval(model(MLXArray(0 ..< 63).reshaped(1, -1), cache: cache))
+-            let logits = model(MLXArray(63 ..< 145).reshaped(1, -1), cache: cache)
++            let tokens = MLXArray((63 ..< 663).map { $0 % 200 }).reshaped(1, -1)
++            let logits = model(tokens, cache: cache)
+             eval(logits)
+             return logits.asType(.float32)
+         }
+         let reference = try run(training: true)
+-        let diff = try run(training: false) - reference
+-        let relative = sqrt((diff * diff).sum() / (reference * reference).sum())
+-        #expect(relative.item(Float.self) < 0.02)
++        Self.expectSameRows(try run(training: false), reference)
++    }
++
++    /// Checks each row alone, because one wrong row among hundreds hardly changes the whole.
++    private static func expectSameRows(_ output: MLXArray, _ reference: MLXArray) {
++        let error = sqrt(square(output - reference).sum(axis: -1) / square(reference).sum(axis: -1))
++        #expect(error.max().item(Float.self) < 0.02, "row \(argMax(error).item(Int.self))")
+     }
+ 
+     @Test("NemoChonk logits match mlx-lm before and after sparse selection")
+diff --git a/Tests/MLXLMTests/NemoSparsePromptAttentionTests.swift b/Tests/MLXLMTests/NemoSparsePromptAttentionTests.swift
+new file mode 100644
+index 0000000..08ba973
+--- /dev/null
++++ b/Tests/MLXLMTests/NemoSparsePromptAttentionTests.swift
+@@ -0,0 +1,155 @@
++// Copyright © 2026 Apple Inc.
++
++import Foundation
++import MLX
++import Testing
++
++@testable import MLXLMCommon
++
++@Suite(.serialized, .enabled(if: Device.defaultDevice().deviceType == .gpu, "Needs a GPU."))
++struct NemoSparsePromptAttentionTests {
++    /// The picks of a row in the order of the tokens, from MLX's sort.
++    private func sortedPicks(_ scores: MLXArray, count: Int, keepsLastTies: Bool) -> MLXArray {
++        let width = scores.dim(-1)
++        let picks =
++            keepsLastTies
++            ? argPartition(scores, kth: width - count, axis: -1)[.ellipsis, (width - count)...]
++            : argPartition(-scores, kth: count - 1, axis: -1)[.ellipsis, ..<count]
++        return sorted(picks, axis: -1)
++    }
++
++    @Test(
++        "The best tokens equal those of a sort, also with equal scores and hidden tokens",
++        arguments: [DType.float32, .bfloat16, .float16], [33, 300, 2049, 20_000])
++    func bestTokens(dtype: DType, width: Int) throws {
++        let rows = 17
++        let offset = width - rows
++        let visible = MLXArray(0 ..< width) .<= MLXArray(offset ..< width).reshaped(rows, 1)
++        let noise = MLXRandom.normal([1, 1, rows, width], key: MLXRandom.key(5))
++        // Random scores, a few different ones, and zeros of both signs next to negative ones.
++        for values in [noise, round(noise), which(noise .> 0.5, noise, noise * 0) * -1] {
++            let scores = which(visible, values, MLXArray(-Float.infinity)).asType(dtype)
++            // With the last count, the first rows have fewer visible tokens than picks.
++            for count in [1, 7, min(2048, offset), min(2048, offset + 8)] {
++                for keepsLastTies in [false, true] {
++                    let best = try #require(
++                        nemoBestTokens(scores, count: count, keepsLastTies: keepsLastTies))
++                    let expected = sortedPicks(scores, count: count, keepsLastTies: keepsLastTies)
++                    #expect(arrayEqual(best, expected).item(Bool.self), "\(count) of \(width)")
++                }
++            }
++        }
++    }
++
++    /// Prints the milliseconds of each part for 2,048 tokens of a prompt, with the old way next to it.
++    /// It runs only with `NEMO_ATTENTION_BENCHMARK=1`.
++    @Test func benchmark() throws {
++        guard ProcessInfo.processInfo.environment["NEMO_ATTENTION_BENCHMARK"] == "1" else { return }
++        for total in [16_000, 40_000, 80_000, 160_000] {
++            let rows = nemoIndexTileSize(rows: 2048, batch: 1, width: total)
++            func tensor(_ shape: [Int]) -> MLXArray { MLXRandom.normal(shape).asType(.bfloat16) }
++            func milliseconds(_ body: () -> MLXArray) -> Double {
++                for _ in 0 ..< 3 { eval(body()) }
++                let start = Date()
++                for _ in 0 ..< 10 { eval(body()) }
++                return Date().timeIntervalSince(start) * 100 * 2048 / Double(rows)
++            }
++            let indexQueries = tensor([1, rows, 4, 128])
++            let indexKeys = tensor([1, 1, total, 128])
++            let weights = MLXRandom.normal([1, rows, 4])
++            let queries = tensor([1, 16, rows, 256])
++            let keys = tensor([1, 1, total, 256])
++            let scores = MLXRandom.normal([1, 1, rows, total])
++            eval(indexQueries, indexKeys, weights, queries, keys, scores)
++            let picks = try #require(nemoBestTokens(scores, count: 2048, keepsLastTies: true))
++            eval(picks)
++            let times: [(String, Double)] = [
++                (
++                    "scores",
++                    milliseconds { nemoCausalIndexScores(indexQueries, indexKeys, weights)! }
++                ),
++                (
++                    "sort",
++                    milliseconds {
++                        argPartition(scores, kth: total - 2048, axis: -1)[
++                            .ellipsis, (total - 2048)...]
++                    }
++                ),
++                (
++                    "picks",
++                    milliseconds { nemoBestTokens(scores, count: 2048, keepsLastTies: true)! }
++                ),
++                (
++                    "masked attention",
++                    milliseconds {
++                        let chosen = putAlong(
++                            MLXArray.zeros([1, 1, rows, total], dtype: .bool), picks,
++                            values: MLXArray(true), axis: -1)
++                        return MLXFast.scaledDotProductAttention(
++                            queries: queries, keys: keys, values: keys, scale: 1 / 16,
++                            mask: .array(chosen & createCausalMask(n: rows, offset: total - rows)))
++                    }
++                ),
++                (
++                    "sparse attention",
++                    milliseconds {
++                        nemoSparsePromptAttention(
++                            queries: queries, keys: keys, values: keys, picks: picks,
++                            offset: total - rows, scale: 1 / 16) ?? queries
++                    }
++                ),
++            ]
++            let line = times.map { String(format: "%@ %.1f", $0.0, $0.1) }.joined(separator: ", ")
++            print("\(total) tokens: \(line)")
++            Memory.clearCache()
++        }
++    }
++
++    @Test(
++        "Attention over the picks matches attention with a mask",
++        .enabled(if: nemoHasTensorOps, "Needs a GPU with tensor units."),
++        arguments: [DType.bfloat16, .float16], [(1, 32), (21, 2048)])
++    func sparseAttention(dtype: DType, shape: (rows: Int, count: Int)) throws {
++        let (rows, count) = shape
++        let total = 5000
++        func tensor(_ shape: [Int], _ seed: UInt64) -> MLXArray {
++            MLXRandom.normal(shape, key: MLXRandom.key(seed))
++        }
++        // The cache holds more room than tokens, so its rows are not contiguous.
++        let cache = KVCacheSimple()
++        let values = tensor([1, 1, total, 256], 3)
++        // The last tokens have large values, so a token that sees a later one gives another output.
++        values[.ellipsis, (total - rows + 1)..., 0...] *= 1000
++        _ = cache.update(
++            keys: tensor([1, 1, total - rows, 256], 2).asType(dtype),
++            values: values[.ellipsis, ..<(total - rows), 0...].asType(dtype))
++        let (keys, cached) = cache.update(
++            keys: tensor([1, 1, rows, 256], 4).asType(dtype),
++            values: values[.ellipsis, (total - rows)..., 0...].asType(dtype))
++        let queries = tensor([1, rows, 16, 256], 1).asType(dtype).swappedAxes(1, 2)
++        // These picks also hold tokens after the row itself, which must stay hidden.
++        let scores = tensor([1, 1, rows, total], 6)
++        scores[.ellipsis, (total - rows)...] = MLXArray(Float(10))
++        let picks = try #require(nemoBestTokens(scores, count: count, keepsLastTies: true))
++        let output = try #require(
++            nemoSparsePromptAttention(
++                queries: queries, keys: keys, values: cached, picks: picks,
++                offset: total - rows, scale: 1 / 16))
++        let chosen = putAlong(
++            MLXArray.zeros([1, 1, rows, total], dtype: .bool), picks, values: MLXArray(true),
++            axis: -1)
++        let mask = chosen & createCausalMask(n: rows, offset: total - rows)
++        let reference = MLXFast.scaledDotProductAttention(
++            queries: queries.asType(.float32), keys: keys.asType(.float32),
++            values: cached.asType(.float32), scale: 1 / 16, mask: .array(mask))
++        #expect(output.dtype == dtype)
++        #expect(output.shape == reference.shape)
++        for row in 0 ..< rows {
++            let expected = reference[0..., 0..., row]
++            let difference = sqrt(
++                square(output[0..., 0..., row].asType(.float32) - expected).mean())
++            let size = sqrt(square(expected).mean())
++            #expect((difference / size).item(Float.self) < 1e-2, "row \(row)")
++        }
++    }
++}
