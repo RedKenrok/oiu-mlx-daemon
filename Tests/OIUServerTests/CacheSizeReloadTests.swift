@@ -53,16 +53,16 @@ extension EngineActor {
         defer { try? FileManager.default.removeItem(at: root) }
         let model = try LazyModelTests.makeCheckpoint(in: root, name: "Alpha")
         let configFile = root.appendingPathComponent("config.toml")
-        func writeSizes(memory: Int, disk: Int) throws {
+        func writeSizes(memory: String, disk: String) throws {
             let text = """
                 model = "\(model.path)"
                 cache_directory = "\(root.appendingPathComponent("cache").path)"
-                cache_memory_mb = \(memory)
-                ssd_cache_gb = \(disk)
+                memory_cache = "\(memory)"
+                disk_cache = "\(disk)"
                 """
             try Data(text.utf8).write(to: configFile)
         }
-        try writeSizes(memory: 16, disk: 0)
+        try writeSizes(memory: "16MB", disk: "0")
         let (engine, _, engineDirectory) = try StoppingTests.makeChunkedEngine()
         defer { try? FileManager.default.removeItem(at: engineDirectory) }
         let host = ModelHost(
@@ -74,24 +74,29 @@ extension EngineActor {
         _ = try await host.loadHosted(for: server.catalog.models[0])
         try await Self.addConversations(to: engine)
 
-        try writeSizes(memory: 64, disk: 2)
+        try writeSizes(memory: "64MB", disk: "2GB")
         #expect(await server.reload())
         await host.waitForPendingDiskWrite()
         #expect(
             try await Self.caches(of: engine)
-                == Caches(budget: 64 << 20, diskLimit: 2_000_000_000, inMemory: 3, onDisk: 0))
+                == Caches(budget: 64_000_000, diskLimit: 2_000_000_000, inMemory: 3, onDisk: 0))
         #expect(engine.hasDiskCache)
-        #expect(await engine.runtime.governedCacheBytes == 64 << 20)
+        #expect(await engine.runtime.governedCacheBytes == 64_000_000)
 
         // The conversations that no longer fit in memory move to the disk that the same reload makes larger.
-        try writeSizes(memory: 0, disk: 3)
+        try writeSizes(memory: "0", disk: "3GB")
         #expect(await server.reload())
         await host.waitForPendingDiskWrite()
         #expect(
             try await Self.caches(of: engine) == Caches(budget: 0, diskLimit: 3_000_000_000, inMemory: 1, onDisk: 2))
         #expect(await engine.runtime.governedCacheBytes == 0)
 
-        try writeSizes(memory: 0, disk: 0)
+        // A limit below the saved conversations removes them from the disk.
+        try writeSizes(memory: "0", disk: "0.000001MB")
+        #expect(await server.reload())
+        #expect(try await Self.caches(of: engine) == Caches(budget: 0, diskLimit: 1, inMemory: 1, onDisk: 0))
+
+        try writeSizes(memory: "0", disk: "0")
         #expect(await server.reload())
         #expect(try await Self.caches(of: engine) == Caches(budget: 0, diskLimit: nil, inMemory: 1, onDisk: 0))
         #expect(!engine.hasDiskCache)

@@ -22,7 +22,7 @@ make smoke
 
 ## Correctness checks
 
-Any change that can alter model output (prompt rendering, prefill, cache reuse, the SSD cache, embeddings or MTP drafting) must pass the checks in [docs/technical/correctness.md](docs/technical/correctness.md). Put new measurements in the pull request, with the exact setup (Mac, commits and versions). When a patch causes the gain, also put the relative gain in the note next to that patch. Raw benchmark output goes in `comparisons/out/`, which git ignores.
+Any change that can alter model output (prompt rendering, prefill, cache reuse, the disk cache, embeddings or MTP drafting) must pass the checks in [docs/technical/correctness.md](docs/technical/correctness.md). Put new measurements in the pull request, with the exact setup (Mac, commits and versions). When a patch causes the gain, also put the relative gain in the note next to that patch. Raw benchmark output goes in `comparisons/out/`, which git ignores.
 
 ## Privacy rule
 

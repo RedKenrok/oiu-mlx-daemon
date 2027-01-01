@@ -158,9 +158,9 @@ struct MLXPromptTokenizer: PromptTokenizer {
     var unknownToken: String? { base.unknownToken }
 }
 
-/// Model loading, drafter discovery, embedding storage policy, and SSD cache setup.
+/// Model loading, drafter discovery, embedding storage policy, and disk cache setup.
 extension Engine {
-    /// Loads a model, optional MTP drafter, SSD cache, and runs warm-up through `MLXProcessSettings`
+    /// Loads a model, optional MTP drafter, disk cache, and runs warm-up through `MLXProcessSettings`
     /// and `EngineActor` so every MLX allocation and process-wide limit has one owner.
     public static func load(
         _ configuration: Configuration, renderer prepared: PromptRenderer? = nil,
@@ -218,7 +218,6 @@ extension Engine {
             : nil
         let drafterLoaded: ContinuousClock.Instant = .now
         let hasDrafter = drafterContainer != nil
-        let cacheBudget = configuration.cacheMemoryMB * 1024 * 1024
         let stepMemory = renderer.family.promptStepMemory
         let expertPlan = streamedExperts.map { experts in
             ExpertPlan(
@@ -235,7 +234,7 @@ extension Engine {
             drafterContainer: drafterContainer,
             configuration: configuration,
             modelDirectory: directory,
-            cacheBudget: cacheBudget,
+            cacheBudget: configuration.memoryCache.bytes,
             backedTableBytes: backedTableBytes,
             residentTokenLimit: residentTokenLimit,
             hasDrafter: hasDrafter,
@@ -254,7 +253,7 @@ extension Engine {
             hasDiskCache: hasDiskCache,
             hasDrafter: hasDrafter,
             kvBits: effectiveKVBits,
-            keepWarmSeconds: configuration.keepWarmSeconds,
+            keepWarm: configuration.keepWarm.duration,
             keepWarmOnBattery: configuration.keepWarmOnBattery)
         // The model is in memory with as few experts as possible, so the free memory shows how many fit.
         await runtime.growExperts(isLoading: true)
@@ -407,9 +406,9 @@ extension Engine {
         }
         let policy: EmbeddingStoragePolicy
         switch mode {
-        case .backed:
+        case .file:
             policy = .backed
-        case .resident:
+        case .memory:
             policy = .resident
         case .auto:
             policy = workingSetBytes.map { bytes > $0 / 4 * 3 } == true ? .backed : .resident
@@ -423,7 +422,7 @@ extension Engine {
         return policy
     }
 
-    /// The memory for the routed experts: `expert_memory_gb`, or `auto` when that setting asks for all experts and the weights are larger than the GPU working set.
+    /// The memory for the routed experts: `expert_memory`, or `auto` when that setting asks for all experts and the weights are larger than the GPU working set.
     ///
     /// Loading such a model whole can use up the memory of the Mac.
     static func expertMemory(
@@ -439,7 +438,7 @@ extension Engine {
             }
             var unloaded = family.unusedWeightNames
             // `embeddingStorage` keeps the tables of a model of this size in the file, unless the setting says otherwise.
-            if configuration.embeddingStorage != .resident, let table = family.lookupTableName {
+            if configuration.embeddingStorage != .memory, let table = family.lookupTableName {
                 unloaded.append(table)
             }
             let bytes = ModelCatalog.weightBytes(in: directory, excluding: unloaded)
@@ -447,7 +446,7 @@ extension Engine {
             log(
                 String(
                     format:
-                        "the weights take %.1f GB and the GPU working set is %.1f GB, so some experts stay on the SSD, as with expert_memory_gb = \"auto\"",
+                        "the weights take %.1f GB and the GPU working set is %.1f GB, so some experts stay on the SSD, as with expert_memory = \"auto\"",
                     Double(bytes) / 1e9, Double(workingSetBytes) / 1e9), category: .engine)
             return .automatic
         #endif
@@ -463,7 +462,7 @@ extension Engine {
         if let expertMemoryBytes {
             #if OIU_REQUIRED_PATCHES_ONLY
                 log(
-                    "expert_memory_gb needs the speed patches; this build keeps all experts in memory",
+                    "expert_memory needs the speed patches; this build keeps all experts in memory",
                     category: .engine)
             #else
                 configuration.expertMemoryBytes = expertMemoryBytes
@@ -492,7 +491,7 @@ extension Engine {
             guard requested else { return nil }
             return await container.perform { context in
                 guard let streaming = expertStreaming(of: context.model) else {
-                    log("expert_memory_gb is not used: all experts of this model are in memory", category: .engine)
+                    log("expert_memory is not used: all experts of this model are in memory", category: .engine)
                     return nil
                 }
                 streaming.onReadFailure = { log($0, category: .engine) }
@@ -592,19 +591,19 @@ extension Engine {
         return layers
     }
 
-    /// The SSD cache for this model, or nil when it is off or cannot store this
+    /// The disk cache for this model, or nil when it is off or cannot store this
     /// model's cache layers.
     static func openDiskCache(
         _ configuration: Configuration, modelDirectory: URL, container: ModelContainer,
         hasLoadedDrafter: Bool = false, effectiveKVBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = []
     ) async throws -> DiskCache? {
-        guard configuration.ssdCacheGB > 0 else { return nil }
+        guard configuration.diskCache != .zero else { return nil }
         let supported = try await container.perform { context in
             let layers = try Engine.newTargetCache(for: context.model, parameters: nil, kvBits: effectiveKVBits)
             return DiskCache.supports(layers, snapshotLayers: PromptCache.Entry(layers: layers).snapshotLayers)
         }
         guard supported else {
-            log("the SSD cache cannot store the cache layers of this model, so it is off")
+            log("the disk cache cannot store the cache layers of this model, so it is off")
             return nil
         }
         let drafterSource =
@@ -634,6 +633,6 @@ extension Engine {
                 modelDirectory: modelDirectory, drafterDirectory: drafterDirectory,
                 drafterAuxiliaryFile: drafterAuxiliaryFile, chatTemplateFile: chatTemplateFile,
                 kvBits: effectiveKVBits, int8Prefill: int8Prefill),
-            limit: configuration.ssdCacheGB * 1_000_000_000)
+            limit: configuration.diskCache.bytes)
     }
 }

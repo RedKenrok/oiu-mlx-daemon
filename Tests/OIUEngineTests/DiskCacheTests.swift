@@ -8,7 +8,7 @@ import Testing
 @testable import OIUPrompt
 @testable import OIUProtocol
 
-/// The SSD cache, with hand-made layers: an attention layer and a recurrent layer, as in Qwen3.5.
+/// The disk cache, with hand-made layers: an attention layer and a recurrent layer, as in Qwen3.5.
 struct DiskCacheTests {
     /// A cache directory of its own for each test, removed by the caller.
     static func temporaryDirectory() throws -> URL {
@@ -285,7 +285,7 @@ struct DiskCacheTests {
         #expect(first.resumableLengths == [2, 4, 6, 10, 12, 14, 16, 18])
     }
 
-    /// Verifies v2 SSD cache guarantees: cache hits write no files, mtime and README changes keep
+    /// Verifies v2 disk cache guarantees: cache hits write no files, mtime and README changes keep
     /// the fingerprint unchanged, orphaned files from a simulated crash are cleaned on startup,
     /// legacy v1 folders are migrated away, persistentPointLengths skips intermediate points, and
     /// I/O counters are split by segment, point, and index.
@@ -426,15 +426,15 @@ struct DiskCacheTests {
         #expect(
             !PromptCache.shouldPreferDisk(
                 diskLength: 19_520, diskBytes: 400_000_000, memoryLength: 19_500,
-                prefillTokensPerSecond: 1_000, ssdReadBytesPerSecond: 2_000_000_000))
+                prefillTokensPerSecond: 1_000, diskReadBytesPerSecond: 2_000_000_000))
         #expect(
             PromptCache.shouldPreferDisk(
                 diskLength: 20_500, diskBytes: 400_000_000, memoryLength: 12_000,
-                prefillTokensPerSecond: 1_000, ssdReadBytesPerSecond: 2_000_000_000))
+                prefillTokensPerSecond: 1_000, diskReadBytesPerSecond: 2_000_000_000))
         #expect(
             PromptCache.shouldPreferDisk(
                 diskLength: 500, diskBytes: 50_000_000, memoryLength: 0,
-                prefillTokensPerSecond: 1_000, ssdReadBytesPerSecond: 2_000_000_000))
+                prefillTokensPerSecond: 1_000, diskReadBytesPerSecond: 2_000_000_000))
 
         // 2. End-to-end plan and lease agreement with a real DiskCache + SQLite index.
         let directory = try Self.temporaryDirectory()
@@ -455,7 +455,7 @@ struct DiskCacheTests {
             tokens: Array(1...12), primedReasoning: false, resumeLength: 12, snapshotPoints: [])
         // Fast prefill (1,000 tok/s -> 2 tokens = 2 ms) beats the 30 ms SSD load floor: stay in memory.
         cache.prefillTokensPerSecond = 1_000
-        cache.ssdReadBytesPerSecond = 1_500_000_000
+        cache.diskReadBytesPerSecond = 1_500_000_000
         let planFastPrefill = cache.plan(
             for: prompt, key: nil, snapshotInterval: 0, maxOptionalSnapshotBytes: 0, preferringDrafter: false)
         #expect(planFastPrefill.decision == .hit)

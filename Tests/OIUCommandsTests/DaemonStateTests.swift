@@ -60,7 +60,7 @@ struct DaemonStateTests {
         let (events, continuation) = AsyncStream<MemoryPressureLevel>.makeStream()
         defer { continuation.finish() }
         server.stop()
-        let reason = await server.watch(events, idleSeconds: nil)
+        let reason = await server.watch(events, exitAfter: nil)
         #expect(reason == .stopRequested(stopRunning: false, deadline: nil))
         server.stoppingOnRequest.withLockedValue { $0 = true }
         #expect(server.stoppingError == .shuttingDown)

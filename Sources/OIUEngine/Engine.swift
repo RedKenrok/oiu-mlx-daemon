@@ -170,7 +170,7 @@ actor EngineActor {
             settings: settings)
     }
 
-    /// Whether this engine has an active SSD cache.
+    /// Whether this engine has an active disk cache.
     var hasDiskCache: Bool { cache.disk != nil }
 
     /// Serializes multi-await operations (generation, warm-up, shed, persist, pending writes) so
@@ -212,7 +212,7 @@ actor EngineActor {
             let written = cache.writeAll(until: deadline)
             log(
                 String(
-                    format: "wrote %d prompt caches to the SSD in %.1f s", written,
+                    format: "wrote %d prompt caches to disk in %.1f s", written,
                     started.duration(to: .now).secondsDouble))
         }
     }
@@ -372,18 +372,18 @@ actor EngineActor {
         if written > 0 {
             log(
                 String(
-                    format: "wrote %d prompt caches to the SSD in %.1f s", written,
+                    format: "wrote %d prompt caches to disk in %.1f s", written,
                     started.duration(to: .now).secondsDouble),
                 category: .cache)
         }
     }
 
-    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns the updated `MemoryFacts`, and whether the SSD cache is on.
+    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns the updated `MemoryFacts`, and whether the disk cache is on.
     ///
-    /// The SSD cache changes first, so that entries that no longer fit in memory can move to it.
+    /// The disk cache changes first, so that entries that no longer fit in memory can move to it.
     func applyCacheSizes(of configuration: Configuration) async -> (facts: MemoryFacts, hasDiskCache: Bool) {
         await withExclusiveTurn {
-            let limit = configuration.ssdCacheGB * 1_000_000_000
+            let limit = configuration.diskCache.bytes
             if limit == 0 {
                 cache.changeDisk(to: nil)
             } else if let disk = cache.disk {
@@ -395,10 +395,10 @@ actor EngineActor {
                         hasLoadedDrafter: drafter != nil, effectiveKVBits: kvBits, int8Prefill: int8Prefill)
                     cache.changeDisk(to: disk)
                 } catch {
-                    log("could not turn the SSD cache on: \(error)", category: .cache)
+                    log("could not turn the disk cache on: \(error)", category: .cache)
                 }
             }
-            let budget = configuration.cacheMemoryMB * 1024 * 1024
+            let budget = configuration.memoryCache.bytes
             if cache.budget != budget {
                 cache.changeBudget(to: budget)
                 memoryGovernor.changeCacheBudget(to: budget)
@@ -409,7 +409,7 @@ actor EngineActor {
         }
     }
 
-    /// Drains accumulated SSD cache read and write byte counts split by kind from the underlying `DiskCache`.
+    /// Drains accumulated disk cache read and write byte counts split by kind from the underlying `DiskCache`.
     func takeDiskIOStats() -> DiskIOStats {
         cache.disk?.takeIOStats() ?? DiskIOStats()
     }
@@ -463,7 +463,7 @@ public final class Engine: Sendable {
     let prefillStepSize: Int
     /// Bytes of lookup tables that stay in the checkpoint file rather than GPU memory.
     public let backedTableBytes: Int
-    /// Whether this engine has an active SSD cache. A reload can turn it on and off.
+    /// Whether this engine has an active disk cache. A reload can turn it on and off.
     public var hasDiskCache: Bool { diskCacheIsOn.withLockedValue { $0 } }
     private let diskCacheIsOn: NIOLockedValueBox<Bool>
     /// Whether this engine loaded a compatible MTP drafter.
@@ -514,8 +514,7 @@ public final class Engine: Sendable {
         hasDiskCache: Bool = false,
         hasDrafter: Bool = false,
         kvBits: Int? = nil,
-        keepWarmSeconds: Int = 300,
-        keepWarmWindowOverride: Duration? = nil,
+        keepWarm: Duration = .seconds(300),
         keepWarmOnBattery: Bool = true,
         isOnBattery: @escaping @Sendable () -> Bool = Engine.isRunningOnBattery
     ) {
@@ -527,7 +526,7 @@ public final class Engine: Sendable {
         self.diskCacheIsOn = NIOLockedValueBox(hasDiskCache)
         self.hasDrafter = hasDrafter
         self.kvBits = kvBits
-        self.keepWarmWindow = keepWarmWindowOverride ?? .seconds(max(0, keepWarmSeconds))
+        self.keepWarmWindow = keepWarm
         self.keepWarmOnBattery = keepWarmOnBattery
         self.isOnBattery = isOnBattery
     }
@@ -547,8 +546,7 @@ public final class Engine: Sendable {
         kvBits: Int? = nil,
         backedTableBytes: Int = 0,
         memoryGuard: MemoryGuard = .balanced,
-        keepWarmSeconds: Int = 300,
-        keepWarmWindowOverride: Duration? = nil,
+        keepWarm: Duration = .seconds(300),
         keepWarmOnBattery: Bool = true,
         isOnBattery: @escaping @Sendable () -> Bool = Engine.isRunningOnBattery
     ) {
@@ -578,8 +576,7 @@ public final class Engine: Sendable {
             hasDiskCache: hasDiskCache,
             hasDrafter: false,
             kvBits: kvBits,
-            keepWarmSeconds: keepWarmSeconds,
-            keepWarmWindowOverride: keepWarmWindowOverride,
+            keepWarm: keepWarm,
             keepWarmOnBattery: keepWarmOnBattery,
             isOnBattery: isOnBattery)
     }
@@ -641,7 +638,7 @@ public final class Engine: Sendable {
         await runtime.writePendingToDisk(stopPendingWrites: { self.shouldStopPendingWrites() })
     }
 
-    /// Drains accumulated SSD cache read and write byte counts split by kind since the previous call.
+    /// Drains accumulated disk cache read and write byte counts split by kind since the previous call.
     public func takeDiskIOStats() async -> DiskIOStats {
         await runtime.takeDiskIOStats()
     }

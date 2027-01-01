@@ -67,7 +67,7 @@ public struct TemplateThinkingResult: Equatable, Sendable {
 }
 
 /// The products of a prompt step that `prefill_bits = 8` runs with 8-bit activations. The raw value is part
-/// of the SSD cache fingerprint.
+/// of the disk cache fingerprint.
 public enum Int8PrefillPath: String, Equatable, Sendable {
     /// The routed experts, with oiu's kernel (`qwen4/int8-prefill-experts`).
     case experts
@@ -120,7 +120,7 @@ public protocol ModelFamily: Sendable {
     var supportsOwnMTPHead: Bool { get }
     /// Parts of the names of the weights that oiu does not load for this family.
     var unusedWeightNames: [String] { get }
-    /// Whether `expert_memory_gb` works for this family.
+    /// Whether `expert_memory` works for this family.
     var streamsExperts: Bool { get }
     /// Part of the names of the lookup tables that can stay in the checkpoint file, or nil without such tables.
     var lookupTableName: String? { get }

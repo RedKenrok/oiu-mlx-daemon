@@ -116,24 +116,24 @@ struct CommandBugTests {
 
         // 1. Single-model mode refuses invalid per-model `mtp_drafts = 16`, leaving file intact.
         let singleConfig = directory.appendingPathComponent("single.toml")
-        let initialSingle = "model = \"/tmp/fake\"\nidle_seconds = 600\n"
+        let initialSingle = "model = \"/tmp/fake\"\nexit_after = 600\n"
         try Data(initialSingle.utf8).write(to: singleConfig)
         #expect(throws: ConfigurationError.self) {
             try Settings.edit(file: singleConfig, arguments: ["models.Example.mtp_drafts", "16"], unset: false)
         }
         #expect(try String(contentsOf: singleConfig, encoding: .utf8) == initialSingle)
 
-        // 2. Unrelated edit (`idle_seconds`) succeeds even when `models_directory` is empty.
+        // 2. Unrelated edit (`exit_after`) succeeds even when `models_directory` is empty.
         let emptyDirConfig = directory.appendingPathComponent("empty-dir.toml")
-        try Data("models_directory = \"\(emptyModels.path)\"\nidle_seconds = 600\n".utf8).write(to: emptyDirConfig)
-        let changed = try Settings.edit(file: emptyDirConfig, arguments: ["idle_seconds", "300"], unset: false)
+        try Data("models_directory = \"\(emptyModels.path)\"\nexit_after = 600\n".utf8).write(to: emptyDirConfig)
+        let changed = try Settings.edit(file: emptyDirConfig, arguments: ["exit_after", "300"], unset: false)
         #expect(changed == true)
 
         // 3. Setting the current value leaves the file untouched and returns unchanged (`false`).
         let beforeBytes = try Data(contentsOf: emptyDirConfig)
         let beforeMtime =
             try FileManager.default.attributesOfItem(atPath: emptyDirConfig.path)[.modificationDate] as? Date
-        let unchanged = try Settings.edit(file: emptyDirConfig, arguments: ["idle_seconds", "300"], unset: false)
+        let unchanged = try Settings.edit(file: emptyDirConfig, arguments: ["exit_after", "300"], unset: false)
         #expect(unchanged == false)
         #expect(try Data(contentsOf: emptyDirConfig) == beforeBytes)
         let afterMtime =
@@ -145,33 +145,33 @@ struct CommandBugTests {
         try FileManager.default.createDirectory(
             at: dotfilesDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         let realFile = dotfilesDir.appendingPathComponent("config.toml")
-        try Data("idle_seconds = 600\n".utf8).write(to: realFile)
+        try Data("exit_after = 600\n".utf8).write(to: realFile)
         let linkedFile = directory.appendingPathComponent("linked.toml")
         try FileManager.default.createSymbolicLink(at: linkedFile, withDestinationURL: realFile)
-        #expect(try Settings.edit(file: linkedFile, arguments: ["idle_seconds", "450"], unset: false) == true)
+        #expect(try Settings.edit(file: linkedFile, arguments: ["exit_after", "450"], unset: false) == true)
         var linkStat = stat()
         #expect(lstat(linkedFile.path, &linkStat) == 0 && (linkStat.st_mode & S_IFMT) == S_IFLNK)
-        #expect(try String(contentsOf: realFile, encoding: .utf8).contains("idle_seconds = 450"))
+        #expect(try String(contentsOf: realFile, encoding: .utf8).contains("exit_after = \"450s\""))
 
         // 5. Symlinked config directory stays a symlink and writes through to its target.
         let linkedFolder = directory.appendingPathComponent("linked-config-dir")
         try FileManager.default.createSymbolicLink(at: linkedFolder, withDestinationURL: dotfilesDir)
         let fileInLinkedFolder = linkedFolder.appendingPathComponent("config.toml")
-        #expect(try Settings.edit(file: fileInLinkedFolder, arguments: ["idle_seconds", "500"], unset: false) == true)
+        #expect(try Settings.edit(file: fileInLinkedFolder, arguments: ["exit_after", "500"], unset: false) == true)
         var dirLinkStat = stat()
         #expect(lstat(linkedFolder.path, &dirLinkStat) == 0 && (dirLinkStat.st_mode & S_IFMT) == S_IFLNK)
-        #expect(try String(contentsOf: realFile, encoding: .utf8).contains("idle_seconds = 500"))
+        #expect(try String(contentsOf: realFile, encoding: .utf8).contains("exit_after = \"500s\""))
 
         // 6. Symlink into a group-writable folder is refused.
         let sharedDir = directory.appendingPathComponent("group-writable")
         try FileManager.default.createDirectory(at: sharedDir, withIntermediateDirectories: true)
         chmod(sharedDir.path, 0o775)
         let unsafeTarget = sharedDir.appendingPathComponent("config.toml")
-        try Data("idle_seconds = 600\n".utf8).write(to: unsafeTarget)
+        try Data("exit_after = 600\n".utf8).write(to: unsafeTarget)
         let unsafeLink = directory.appendingPathComponent("unsafe.toml")
         try FileManager.default.createSymbolicLink(at: unsafeLink, withDestinationURL: unsafeTarget)
         #expect(throws: ConfigurationError.self) {
-            try Settings.edit(file: unsafeLink, arguments: ["idle_seconds", "200"], unset: false)
+            try Settings.edit(file: unsafeLink, arguments: ["exit_after", "200"], unset: false)
         }
     }
 
@@ -231,6 +231,7 @@ struct CommandBugTests {
         #expect(throws: ConfigurationError.self) {
             try LaunchAgent.install(
                 arguments: [
+                    "--config", directory.appendingPathComponent("config.toml").path,
                     "--model", modelDir.path,
                     "--socket", directory.appendingPathComponent("oiu.sock").path,
                     "--cache-directory", directory.appendingPathComponent("cache").path,
@@ -266,6 +267,7 @@ struct CommandBugTests {
         do {
             try LaunchAgent.install(
                 arguments: [
+                    "--config", directory.appendingPathComponent("config.toml").path,
                     "--model", modelDir.path,
                     "--socket", directory.appendingPathComponent("oiu.sock").path,
                     "--cache-directory", directory.appendingPathComponent("cache").path,

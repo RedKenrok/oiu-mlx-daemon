@@ -105,6 +105,7 @@ public struct Settings {
             keys += fields.sorted().map { "models.\(folder).\($0)" }
         }
         if let requested, !keys.contains(requested), Self.profileKey(requested) == nil {
+            if let message = RenamedSettings.message(forKey: requested) { throw ConfigurationError(message: message) }
             throw ConfigurationError(message: "unknown setting: \(requested)")
         }
         let tls = stored["tls"] as? [String: Any] ?? [:]
@@ -145,6 +146,10 @@ public struct Settings {
             if defaultVal is Int, let number = Int(String(describing: value)) { value = number }
             if defaultVal is Double, let number = Double(String(describing: value)) { value = number }
             if defaultVal is Bool, let boolean = Bool(String(describing: value)) { value = boolean }
+            switch descriptor.valueType {
+            case .size, .time: value = descriptor.valueType.canonical(String(describing: value))
+            default: break
+            }
             row["value"] = value
             row["source"] = masked || flags[flag] != nil ? "LaunchAgent" : saved != nil ? file.path : "default"
             if key == "model_id", !configuration.model.isEmpty { row["value"] = configuration.resolvedModelID }
@@ -222,10 +227,10 @@ public struct Settings {
             return (model.prefillStepSize, place(model.sources[name]))
         case "snapshot_interval":
             return (model.snapshotInterval, place(model.sources[name]))
-        case "cache_memory_mb":
-            return (model.cacheMemoryMB, place(model.sources[name]))
-        case "ssd_cache_gb":
-            return (model.ssdCacheGB, place(model.sources[name]))
+        case "memory_cache":
+            return (model.memoryCache.description, place(model.sources[name]))
+        case "disk_cache":
+            return (model.diskCache.description, place(model.sources[name]))
         case "drafting":
             return (
                 model.drafting.isEmpty ? "none" : model.drafting.joined(separator: ","), place(model.sources[name])
@@ -243,18 +248,18 @@ public struct Settings {
             )
         case "embedding_storage":
             return (model.embeddingStorage.rawValue, place(model.sources[name]))
-        case "expert_memory_gb":
-            return (model.expertMemory.settingValue, place(model.sources[name]))
+        case "expert_memory":
+            return (model.expertMemory.description, place(model.sources[name]))
         case "wire_memory":
             return (model.wireMemory, place(model.sources[name]))
-        case "keep_warm_seconds":
-            return (model.keepWarmSeconds, place(model.sources[name]))
+        case "keep_warm":
+            return (model.keepWarm.description, place(model.sources[name]))
         case "keep_warm_on_battery":
             return (model.keepWarmOnBattery, place(model.sources[name]))
         case "preload":
             return (model.preload, place(model.sources[name]))
-        case "model_idle_seconds":
-            return (model.modelIdleSeconds, place(model.sources[name]))
+        case "unload_after":
+            return (model.unloadAfter.description, place(model.sources[name]))
         default:
             return nil
         }
@@ -310,7 +315,9 @@ public struct Settings {
                 let profile = profileKey(key)
                 let name = profile?.field ?? key
                 guard let descriptor = SettingDescriptor.descriptor(for: name, isProfile: profile != nil)
-                else { throw ConfigurationError(message: "unknown setting: \(key)") }
+                else {
+                    throw ConfigurationError(message: RenamedSettings.message(forKey: key) ?? "unknown setting: \(key)")
+                }
                 if key == "model" || key == "models_directory" || profile != nil {
                     touchedModelKeys = true
                 }
@@ -320,7 +327,7 @@ public struct Settings {
                 }
                 text = try replacing(key, with: literal, in: text)
             }
-            let values = try [String: Any](TOMLTable(source: text))
+            let values = try Configuration.parseTOML(text)
             let resolved = try Configuration.resolve(values: values, flags: [:])
             // Always validate every per-model profile setting even in single-model mode so `settings set`
             // never saves a value that `serve` refuses on the next start.
@@ -328,7 +335,7 @@ public struct Settings {
                 try ModelCatalog.validateProfileSettings(folderName: folderName, settings: profileSettings)
             }
             // Only run model directory discovery when the edit touches model selection or per-model profiles,
-            // so an empty ~/Models folder never blocks unrelated edits such as `idle_seconds`.
+            // so an empty ~/Models folder never blocks unrelated edits such as `exit_after`.
             if touchedModelKeys, let directory = resolved.modelsDirectory,
                 values["models_directory"] != nil || manager.fileExists(atPath: directory)
             {

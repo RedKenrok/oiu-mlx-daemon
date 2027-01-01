@@ -256,7 +256,7 @@ func render(_ arguments: Arguments) async throws {
 /// them can be compared with a run without them. `int8` adds the 8-bit expert kernels to `all`,
 /// and `int8-groups` adds them with one activation scale per group of 64. `--factory vlm` loads the
 /// model from MLXVLM, for models that MLXLLM does not have, such as Muse Glimmer. `--expert-memory-mb`
-/// keeps only that much of the routed experts in memory, as `expert_memory_gb` does in the daemon.
+/// keeps only that much of the routed experts in memory, as `expert_memory` does in the daemon.
 func loadForcingModel(_ arguments: Arguments) async throws -> ModelContext {
     let directory = URL(fileURLWithPath: arguments.string("model"))
     switch arguments.values["prompt-kernels"] {

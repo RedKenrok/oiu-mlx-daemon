@@ -1,6 +1,6 @@
 # Correctness checks
 
-Several features must not change the model's output: the n-gram offload, the cache reuse, and the SSD cache. Comparing generated text is a poor test. A different chunk size or a restored cache changes bf16 rounding slightly. One different token then changes everything after it, and a correct change looks broken. So the checks work as follows:
+Several features must not change the model's output: the n-gram offload, the cache reuse, and the disk cache. Comparing generated text is a poor test. A different chunk size or a restored cache changes bf16 rounding slightly. One different token then changes everything after it, and a correct change looks broken. So the checks work as follows:
 
 - **Teacher forcing.** Feed both versions the same full token sequence (a prompt plus a fixed answer). Compare their predictions at each position of the answer. A difference at one position then does not spread to the next ones.
 - **Measure the noise first.** Run the plain path, without any cache, twice with different prefill chunk sizes (for example 512 and 4,096 tokens). The largest difference in log-probabilities between these two runs is the noise level. A change is correct if it stays within this noise.
@@ -63,13 +63,13 @@ The `reused` count in the log is never equal to `prompt`, even for the same requ
 
 The test sorts JSON keys before parsing synthetic and recorded requests. The template includes tool fields in input order, so a change in key order can change the prompt across runs. Live requests keep their original order.
 
-The test also runs the first conversation's entry through the SSD cache into an empty cache, and checks the `disk` path the same way. A correct SSD cache gives exactly the numbers of the memory path. It skips the `disk` path for a model whose cache layers the SSD cache cannot store, because the daemon turns the SSD cache off for such a model. Qwen3.5 and Qwen4 both run it.
+The test also runs the first conversation's entry through the disk cache into an empty cache, and checks the `disk` path the same way. A correct disk cache gives exactly the numbers of the memory path. It skips the `disk` path for a model whose cache layers the disk cache cannot store, because the daemon turns the disk cache off for such a model. Qwen3.5 and Qwen4 both run it.
 
 To run the same check on a real conversation, also set `TEST_RUNNER_OIU_TEST_REQUEST` to a request body that a daemon recorded with `record_requests`. The test then reads the conversation up to its last assistant turn into the cache, and compares the cached and fresh reads of the whole request. A long recording takes a few minutes with the 4B model.
 
 ### Expert streaming
 
-`expert_memory_gb` must not change a single bit, so its checks compare for equality. `ExpertStreamingTests` in mlx-swift-lm (part of `make test-vendor`) compares the logits of a small Qwen4 checkpoint with some and all experts in memory, and `NemoChonkExpertStreamingTests` does the same for Mistral 5. For the full Qwen4 model, write the same `logits` run twice, once with `--expert-memory-mb 4540`, and compare the two files with `cmp`. `TEST_RUNNER_OIU_TEST_EXPERT_MEMORY_GB` runs `PromptCacheCorrectnessTests` with streamed experts, and its tests change the number of experts in memory between requests (`resizedExpertsKeepTheAnswer`) and in the middle of a prompt and an answer (`expertsShrinkDuringARequest`). A model whose experts do not all fit, such as Mistral 5 Nano on a Mac with 32 GB, needs this variable.
+`expert_memory` must not change a single bit, so its checks compare for equality. `ExpertStreamingTests` in mlx-swift-lm (part of `make test-vendor`) compares the logits of a small Qwen4 checkpoint with some and all experts in memory, and `NemoChonkExpertStreamingTests` does the same for Mistral 5. For the full Qwen4 model, write the same `logits` run twice, once with `--expert-memory-mb 4540`, and compare the two files with `cmp`. `TEST_RUNNER_OIU_TEST_EXPERT_MEMORY` runs `PromptCacheCorrectnessTests` with streamed experts, and its tests change the number of experts in memory between requests (`resizedExpertsKeepTheAnswer`) and in the middle of a prompt and an answer (`expertsShrinkDuringARequest`). A model whose experts do not all fit, such as Mistral 5 Nano on a Mac with 32 GB, needs this variable.
 
 ## A saved run
 

@@ -171,7 +171,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
         let engine = Engine(
             container: container, renderer: renderer, sampling: SamplingDefaults(modelDirectory: directory),
             prefillStepSize: prefillStepSize, cacheBudget: 16 * 1024 * 1024, snapshotInterval: snapshotInterval,
-            keepWarmSeconds: 0)
+            keepWarm: .zero)
         return (engine, model, directory)
     }
 
@@ -532,6 +532,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
 
         try LaunchAgent.install(
             arguments: [
+                "--config", directory.appendingPathComponent("config.toml").path,
                 "--model", modelDir.path,
                 "--socket", directory.appending(path: "oiu.sock").path,
                 "--cache-directory", directory.appending(path: "cache").path,

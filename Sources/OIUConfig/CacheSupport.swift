@@ -46,10 +46,10 @@ public final class CacheLock: Sendable {
     }
 }
 
-/// Pure-Foundation helpers for SSD cache format versioning, directory sizing, and semantic checkpoint fingerprinting.
+/// Pure-Foundation helpers for disk cache format versioning, directory sizing, and semantic checkpoint fingerprinting.
 public enum CacheDirectorySupport {
     /// Format version 2: fixed blocks + SQLite WAL index (`prompts/index.sqlite`).
-    public static let ssdCacheFormat = 2
+    public static let diskCacheFormat = 2
     /// Size of each content sample hashed from safetensors weight files.
     public static let weightSampleBytes = 64 * 1024
     /// Maximum safetensors header size hashed into the model fingerprint.
@@ -88,7 +88,7 @@ public enum CacheDirectorySupport {
         return total
     }
 
-    /// Computes the semantic checkpoint fingerprint used for SSD cache isolation and calibration freshness.
+    /// Computes the semantic checkpoint fingerprint used for disk cache isolation and calibration freshness.
     public static func checkpointFingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
         chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = [],
@@ -107,7 +107,7 @@ public enum CacheDirectorySupport {
             int8Prefill.isEmpty ? "" : " int8=\(int8Prefill.map(\.rawValue).sorted().joined(separator: "+"))"
         hasher.update(
             data: Data(
-                "oiu prompt cache \(ssdCacheFormat) code=\(code) kv=\(kvBits ?? 16)\(int8)\n".utf8)
+                "oiu prompt cache \(diskCacheFormat) code=\(code) kv=\(kvBits ?? 16)\(int8)\n".utf8)
         )
         try hashSemanticDirectoryFiles(modelDirectory, into: &hasher)
         if let chatTemplateFile {
@@ -246,12 +246,23 @@ public enum CalibrationMetadata {
             try PrivateFile.write(try encoder.encode(records), to: file.path)
         }
 
-        /// The records of all models, or none when the file is missing or unreadable.
+        /// The records of all models, or none when the file is missing or unreadable. A record that cannot be read is left out, so its model counts as not calibrated and the others keep theirs.
         public static func load(cacheDirectory: String) -> [String: Record] {
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .iso8601
             guard let data = try? Data(contentsOf: file(cacheDirectory: cacheDirectory)) else { return [:] }
-            return (try? decoder.decode([String: Record].self, from: data)) ?? [:]
+            let records = (try? decoder.decode([String: ReadableRecord].self, from: data)) ?? [:]
+            return records.compactMapValues(\.record)
+        }
+
+        /// One record of the file, or nil when it holds something else.
+        private struct ReadableRecord: Decodable {
+            let record: Record?
+
+            /// Reads the record without failing, because a failure would lose the records of all models.
+            init(from decoder: any Decoder) throws {
+                record = try? Record(from: decoder)
+            }
         }
 
         /// Returns human-readable reasons why this calibration record no longer applies to `model`.
@@ -289,7 +300,7 @@ public enum CalibrationMetadata {
                 ModelFamilyRegistry.detect(in: URL(fileURLWithPath: model.model)).streamsExperts
             {
                 reasons.append(
-                    "expert_memory_gb is \(model.expertMemory) (calibrated with \(expertMemory ?? .all))")
+                    "expert_memory is \(model.expertMemory) (calibrated with \(expertMemory ?? .all))")
             }
             return reasons
         }

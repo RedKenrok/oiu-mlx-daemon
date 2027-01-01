@@ -1,13 +1,13 @@
 ---
 name: correctness-checks
-description: Use after a change that can alter the model's output, such as prompt rendering, tokenising, prefill, cache reuse, the SSD cache, MTP drafts, tool call parsing, expert streaming or a kernel, and before you claim that answers stay the same.
+description: Use after a change that can alter the model's output, such as prompt rendering, tokenising, prefill, cache reuse, the disk cache, MTP drafts, tool call parsing, expert streaming or a kernel, and before you claim that answers stay the same.
 ---
 
 # Running correctness checks
 
 Read `docs/technical/correctness.md` for full details before running checks.
 
-1. Run the local engine, turn-cache, SSD-cache, MTP and process-history suites on the generated tiny Qwen3.5, Qwen4 and Gemma3 checkpoints (no downloaded model needed):
+1. Run the local engine, turn-cache, disk-cache, MTP and process-history suites on the generated tiny Qwen3.5, Qwen4 and Gemma3 checkpoints (no downloaded model needed):
    ```sh
    make test-engine
    ```

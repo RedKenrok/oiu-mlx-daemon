@@ -9,7 +9,7 @@ import ImageIO
 ///
 /// Image bytes are prompt content: they are never logged, and their SHA-256 digest provides
 /// deterministic negative cache keys so two prompts with different images never collide in the
-/// turn cache or SSD cache.
+/// turn cache or disk cache.
 ///
 /// Dimensions are inspected from image headers before full decoding so decompression bombs are
 /// refused without allocating a large bitmap. Once scaled for a checkpoint's `ImageSizeRule`,
@@ -304,7 +304,7 @@ public struct InlineImage: Sendable, Equatable {
     }
 
     /// Returns a deterministic negative cache key for one patch position of this image so two
-    /// prompts with different images never collide in the turn cache or SSD cache.
+    /// prompts with different images never collide in the turn cache or disk cache.
     public func cacheKey(patchIndex: Int) -> Int {
         var value = hashSeed ^ (UInt64(bitPattern: Int64(patchIndex)) &* 0x9E37_79B9_7F4A_7C15)
         value = (value ^ (value >> 30)) &* 0xBF58_476D_1CE4_E5B9

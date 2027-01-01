@@ -124,7 +124,7 @@ public enum Commands {
                 "mlx_swift_commit": BuildInfo.mlxSwiftCommit,
                 "mlx_commit": BuildInfo.mlxCommit,
                 "mlx_patches": BuildInfo.mlxPatches,
-                "ssd_cache_format": CacheDirectorySupport.ssdCacheFormat,
+                "disk_cache_format": CacheDirectorySupport.diskCacheFormat,
             ]
         }
         if command == "help" || command == "--help" || words == ["--help"] {

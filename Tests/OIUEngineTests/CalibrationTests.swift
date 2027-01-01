@@ -185,7 +185,7 @@ struct CalibrationTests {
         #expect(reasons.count == 4)
     }
 
-    /// `expert_memory_gb` makes a calibration out of date only for a model that can stream its experts.
+    /// `expert_memory` makes a calibration out of date only for a model that can stream its experts.
     @Test func expertMemoryOnlyMattersForModelsThatStream() throws {
         let record = Calibration.Record(
             contextWindow: 65_536, largestPrompt: 70_000, workingSetBytes: 24_000_000_000)
@@ -196,7 +196,7 @@ struct CalibrationTests {
             try Data(#"{"model_type":"\#(type)"}"#.utf8).write(to: directory.appendingPathComponent("config.json"))
             var model = Configuration()
             model.model = directory.path
-            model.expertMemory = .gigabytes(6)
+            model.expertMemory = .atMost(.gigabytes(6))
             #expect(
                 record.mismatches(for: model, workingSetBytes: nil, currentFingerprint: nil).count == count,
                 "\(type)")
@@ -207,7 +207,7 @@ struct CalibrationTests {
     @Test func recordKeepsTheExpertMemory() throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
-        for memory in [ExpertMemory.automatic, .gigabytes(4.5), .all] {
+        for memory in [ExpertMemory.automatic, .atMost(.megabytes(4500)), .all] {
             let record = Calibration.Record(
                 contextWindow: 65_536, largestPrompt: 70_000, workingSetBytes: 24_000_000_000, expertMemory: memory)
             try record.save(folder: "Model", cacheDirectory: directory.path)
@@ -215,8 +215,21 @@ struct CalibrationTests {
         }
     }
 
-    /// A size in bytes instead of GB asks for more than any model needs, and must not end the process.
-    @Test func hugeExpertMemoryDoesNotOverflow() {
-        #expect(ExpertMemory("1e300")?.mostBytes == .max)
+    /// An older record holds its expert memory as a number of GB. One that cannot be read loses only itself.
+    @Test func readsOlderRecordsAndLeavesOutDamagedOnes() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        /// A record as the file holds it.
+        func record(_ expertMemory: String) -> String {
+            #"{"contextWindow":4096,"largestPrompt":4300,"workingSetBytes":24000000000,"date":"2026-11-02T10:00:00Z","expertMemory":\#(expertMemory)}"#
+        }
+        let text =
+            #"{"Older":\#(record("4.5")),"Words":\#(record(#""auto""#)),"Huge":\#(record("1e300")),"Negative":\#(record("-1")),"Damaged":[1]}"#
+        try Data(text.utf8).write(to: Calibration.Record.file(cacheDirectory: directory.path))
+        let records = Calibration.Record.load(cacheDirectory: directory.path)
+        #expect(records.keys.sorted() == ["Older", "Words"])
+        #expect(records["Older"]?.expertMemory == .atMost(.megabytes(4500)))
+        #expect(records["Words"]?.expertMemory == .automatic)
     }
 }

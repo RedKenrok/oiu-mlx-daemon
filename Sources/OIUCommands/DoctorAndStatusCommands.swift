@@ -247,29 +247,29 @@ extension Commands {
         let loadedSettings = try? Settings(explicit: options.explicitConfig, installed: installed)
         let isTTY = !json && isatty(STDOUT_FILENO) != 0
         let sleepMicros = useconds_t(max(200_000, Int(options.intervalSeconds * 1_000_000)))
-        var previousSSDRead: Int?
-        var previousSSDWritten: Int?
+        var previousDiskRead: Int?
+        var previousDiskWritten: Int?
         var previousAnswerTokens: Int?
         while true {
             var snapshot = status(
                 cacheDirectory: loadedSettings?.configuration.cacheDirectory,
                 configuration: loadedSettings?.configuration)
             if let counters = snapshot["counters"] as? [String: Any] {
-                let ssdRead = counters["ssd_bytes_read"] as? Int ?? 0
-                let ssdWritten = counters["ssd_bytes_written"] as? Int ?? 0
+                let diskRead = counters["disk_bytes_read"] as? Int ?? 0
+                let diskWritten = counters["disk_bytes_written"] as? Int ?? 0
                 let answerTokens = counters["answer_tokens"] as? Int ?? 0
-                if let prevRead = previousSSDRead, let prevWritten = previousSSDWritten,
+                if let prevRead = previousDiskRead, let prevWritten = previousDiskWritten,
                     let prevAnswer = previousAnswerTokens
                 {
-                    let deltaRead = max(0, ssdRead - prevRead)
-                    let deltaWritten = max(0, ssdWritten - prevWritten)
+                    let deltaRead = max(0, diskRead - prevRead)
+                    let deltaWritten = max(0, diskWritten - prevWritten)
                     let deltaAnswer = max(0, answerTokens - prevAnswer)
-                    snapshot["delta_ssd_bytes_read"] = deltaRead
-                    snapshot["delta_ssd_bytes_written"] = deltaWritten
+                    snapshot["delta_disk_bytes_read"] = deltaRead
+                    snapshot["delta_disk_bytes_written"] = deltaWritten
                     snapshot["delta_answer_tokens"] = deltaAnswer
                 }
-                previousSSDRead = ssdRead
-                previousSSDWritten = ssdWritten
+                previousDiskRead = diskRead
+                previousDiskWritten = diskWritten
                 previousAnswerTokens = answerTokens
             }
             if isTTY {
@@ -346,7 +346,8 @@ extension Commands {
         siblingDaemonCheck: () -> (status: String?, warning: String?) = { Commands.siblingDaemonParity() },
         checkMetalToolchain: () -> (available: Bool, detail: String) = Commands.defaultCheckMetalToolchain,
         availableDiskBytes: (URL) -> Int64? = Commands.defaultAvailableDiskBytes,
-        wiredLimitMB: () -> Int = Commands.defaultWiredLimitMB
+        wiredLimitMB: () -> Int = Commands.defaultWiredLimitMB,
+        totalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
     ) throws -> [String: Any] {
         let manager = FileManager.default
         for model in catalog.models {
@@ -405,17 +406,20 @@ extension Commands {
             }
         }
 
-        // Check free disk space in cache_directory against ssd_cache_gb.
-        let requiredCacheGB = max(configuration.ssdCacheGB, catalog.models.map(\.ssdCacheGB).max() ?? 0)
+        warnings.append(contentsOf: catalog.memoryCacheWarnings(totalMemory: totalMemory))
+
+        // Check free disk space in cache_directory against disk_cache.
+        let requiredCacheBytes = max(
+            configuration.diskCache.bytes, catalog.models.map(\.diskCache.bytes).max() ?? 0)
         if let freeBytes = availableDiskBytes(writableCacheParent) {
             let freeGB = (Double(freeBytes) / 1e9 * 10).rounded() / 10
             extra["cache_free_gb"] = freeGB
-            if requiredCacheGB > 0, freeBytes < Int64(requiredCacheGB) * 1_000_000_000 {
+            if freeBytes < Int64(requiredCacheBytes) {
                 warnings.append(
                     String(
                         format:
-                            "free disk space in %@ (%.1f GB) is smaller than ssd_cache_gb (%d GB)",
-                        configuration.cacheDirectory, freeGB, requiredCacheGB))
+                            "free disk space in %@ (%.1f GB) is smaller than disk_cache (%@)",
+                        configuration.cacheDirectory, freeGB, ByteSize(bytes: requiredCacheBytes).description))
             }
         }
 

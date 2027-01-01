@@ -147,9 +147,9 @@ struct PromptCacheCorrectnessTests {
     /// render. `oiu models template` saves the published template, and its path goes here.
     static let testChatTemplate = ProcessInfo.processInfo.environment["OIU_TEST_CHAT_TEMPLATE"]
 
-    /// The `expert_memory_gb` that OIU_TEST_EXPERT_MEMORY_GB sets, to run every test with streamed experts.
+    /// The `expert_memory` that OIU_TEST_EXPERT_MEMORY sets, to run every test with streamed experts.
     static let testExpertMemory =
-        ProcessInfo.processInfo.environment["OIU_TEST_EXPERT_MEMORY_GB"].flatMap(ExpertMemory.init) ?? .all
+        ProcessInfo.processInfo.environment["OIU_TEST_EXPERT_MEMORY"].flatMap(ExpertMemory.init) ?? .all
 
     /// Loads the model that OIU_TEST_MODEL names, with a renderer for its chat template.
     ///
@@ -267,8 +267,8 @@ struct PromptCacheCorrectnessTests {
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-image-encoder-\(UUID().uuidString)").path
         defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
-        configuration.ssdCacheGB = 0
-        configuration.keepWarmSeconds = 0
+        configuration.diskCache = .zero
+        configuration.keepWarm = .zero
         let engine = try await Engine.load(configuration)
 
         /// A request with one image of a single color.
@@ -347,7 +347,7 @@ struct PromptCacheCorrectnessTests {
         let other = try renderer.render(Self.request(Self.otherQuestion))
         let results = try await Self.compare(
             in: container, first: first, cases: [("hit", second, .hit), ("branch", other, .branch)])
-        // The daemon turns the SSD cache off for models whose cache layers it cannot store, so the
+        // The daemon turns the disk cache off for models whose cache layers it cannot store, so the
         // disk path only runs where the daemon would use it.
         let (diskSupported, modelType) = try await container.perform { context in
             let layers = try context.model.newCache(parameters: nil)
@@ -360,13 +360,13 @@ struct PromptCacheCorrectnessTests {
             let raw = configData.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
             return (supported, raw?["model_type"] as? String ?? "")
         }
-        // Qwen3.5, Qwen4, and Gemma3 checkpoints must support SSD cache persistence.
+        // Qwen3.5, Qwen4, and Gemma3 checkpoints must support disk cache persistence.
         let expectsDisk =
             modelType.hasPrefix("qwen3_5") || modelType.hasPrefix("qwen4") || modelType.hasPrefix("gemma3")
         if expectsDisk {
-            #expect(diskSupported, "expected SSD cache support for model_type \(modelType)")
+            #expect(diskSupported, "expected disk cache support for model_type \(modelType)")
         }
-        var diskResults = ["disk: not run (the SSD cache cannot store this model's cache layers)"]
+        var diskResults = ["disk: not run (the disk cache cannot store this model's cache layers)"]
         if diskSupported {
             diskResults = try await Self.compare(
                 in: container, first: first, cases: [("disk", second, .disk)], throughDisk: true)
@@ -480,11 +480,11 @@ struct PromptCacheCorrectnessTests {
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-mtp-correct-\(UUID().uuidString)").path
         defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
-        configuration.ssdCacheGB = 0
+        configuration.diskCache = .zero
         configuration.draftModel = TestCheckpoint.draftModel
         // A draft model that writes a whole block also shows that a wide step can be taken back.
         configuration.mtpDrafts = TestCheckpoint.draftModel == nil ? 2 : 15
-        configuration.keepWarmSeconds = 0
+        configuration.keepWarm = .zero
 
         let engine = try await Engine.load(configuration)
         try #require(engine.hasDrafter, "the checkpoint has an MTP head or a draft model, but the drafter did not load")
@@ -546,8 +546,8 @@ struct PromptCacheCorrectnessTests {
         configA.chatTemplate = Self.testChatTemplate
         configA.expertMemory = Self.testExpertMemory
         configA.cacheDirectory = tempRoot.appendingPathComponent("cache").path
-        configA.ssdCacheGB = 0
-        configA.keepWarmSeconds = 0
+        configA.diskCache = .zero
+        configA.keepWarm = .zero
 
         var configB = configA
         configB.model = brokenDir.path
@@ -657,7 +657,7 @@ struct PromptCacheCorrectnessTests {
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-seed-\(UUID().uuidString)").path
-        configuration.ssdCacheGB = 0
+        configuration.diskCache = .zero
         defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
         let engine = try await Engine.load(configuration)
 
@@ -686,8 +686,8 @@ struct PromptCacheCorrectnessTests {
         configuration.memoryGuard = .off
         // Another length of the prompt steps would round differently.
         configuration.sources["prefill_step_size"] = "test"
-        configuration.keepWarmSeconds = 0
-        configuration.ssdCacheGB = 0
+        configuration.keepWarm = .zero
+        configuration.diskCache = .zero
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-experts-\(UUID().uuidString)").path
@@ -737,8 +737,8 @@ struct PromptCacheCorrectnessTests {
         configuration.memoryGuard = .off
         configuration.sources["prefill_step_size"] = "test"
         configuration.drafting = mtp ? ["mtp", "copy"] : ["copy"]
-        configuration.keepWarmSeconds = 0
-        configuration.ssdCacheGB = 0
+        configuration.keepWarm = .zero
+        configuration.diskCache = .zero
         // Several parts of the prompt give the experts a moment to leave before the answer.
         configuration.snapshotInterval = 16
         configuration.cacheDirectory =
@@ -815,8 +815,8 @@ struct PromptCacheCorrectnessTests {
         configuration.model = directory.path
         configuration.expertMemory = .automatic
         configuration.memoryGuard = .off
-        configuration.keepWarmSeconds = 0
-        configuration.ssdCacheGB = 0
+        configuration.keepWarm = .zero
+        configuration.diskCache = .zero
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-growth-\(UUID().uuidString)").path
@@ -919,7 +919,7 @@ struct PromptCacheCorrectnessTests {
         configuration.cacheDirectory =
             FileManager.default.temporaryDirectory
             .appendingPathComponent("oiu-budget-\(UUID().uuidString)").path
-        configuration.ssdCacheGB = 0
+        configuration.diskCache = .zero
         defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
         let engine = try await Engine.load(configuration)
         let hasReasoningConfig = try await engine.performForTesting { context, _, _ in
@@ -1027,7 +1027,7 @@ struct PromptCacheCorrectnessTests {
         print("chat logprobs check: tokens=\(entries.count) firstLP=\(firstEntry.logprob)")
     }
 
-    /// Measures 8-bit affine KV cache drift, memory per token, decode speed, and SSD cache round-trip
+    /// Measures 8-bit affine KV cache drift, memory per token, decode speed, and disk cache round-trip
     /// parity against 16-bit KV cache on three prompt styles (agent, file edit, story).
     @Test(.enabled(if: TestCheckpoint.hasEightBitCache, "No layer of this model uses an 8-bit cache."))
     func quantizedKVCacheDriftAndDiskReuse() async throws {
@@ -1219,7 +1219,7 @@ struct PromptCacheCorrectnessTests {
     /// Reads `first` with a generated answer into a cache, then reads each case
     /// prompt through that cache and from scratch, and checks that the predictions
     /// agree within the noise. With `throughDisk`, the first entry goes through the
-    /// SSD cache into an empty cache before the cases read it. Returns one line per
+    /// disk cache into an empty cache before the cases read it. Returns one line per
     /// case for the test output.
     static func compare(
         in container: ModelContainer, first: RenderedPrompt,

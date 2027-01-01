@@ -2,7 +2,7 @@
 
 ## Why
 
-oiu's SSD cache splits attention caches into fixed-size token blocks and joins them on load. It needs a reliable way to tell which cache layers store one row per token on the second-to-last axis, including private caches inside `CacheList` and `QuantizedKVCache`.
+oiu's disk cache splits attention caches into fixed-size token blocks and joins them on load. It needs a reliable way to tell which cache layers store one row per token on the second-to-last axis, including private caches inside `CacheList` and `QuantizedKVCache`.
 
 ## The change
 

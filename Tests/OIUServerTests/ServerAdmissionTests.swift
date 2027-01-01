@@ -101,7 +101,7 @@ import Testing
             configuration: daemon.server.configuration, sockets: nil, readTimeout: .seconds(30),
             host: daemon.server.host)
         let (events, send) = AsyncStream<MemoryPressureLevel>.makeStream()
-        let watcher = Task { await launchdServer.watch(events, idleSeconds: 3600) }
+        let watcher = Task { await launchdServer.watch(events, exitAfter: TimeSpan(seconds: 3600)) }
         send.yield(.warning)
         // The shed waits for the model, which the held generation keeps.
         #expect(await daemon.eventually { engine.shedCalls.withLockedValue { $0 } == 1 })

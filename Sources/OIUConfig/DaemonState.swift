@@ -1,7 +1,7 @@
 import Foundation
 import os
 
-/// SSD prompt cache I/O bytes split by kind (block/segment files, point files, and index metadata).
+/// disk prompt cache I/O bytes split by kind (block/segment files, point files, and index metadata).
 public struct DiskIOStats: Equatable, Sendable {
     public var segmentBytesRead = 0
     public var pointBytesRead = 0
@@ -10,7 +10,7 @@ public struct DiskIOStats: Equatable, Sendable {
     public var pointBytesWritten = 0
     public var indexBytesWritten = 0
 
-    /// Creates zeroed or explicit SSD I/O statistics.
+    /// Creates zeroed or explicit disk I/O statistics.
     public init(
         segmentBytesRead: Int = 0, pointBytesRead: Int = 0, indexBytesRead: Int = 0,
         segmentBytesWritten: Int = 0, pointBytesWritten: Int = 0, indexBytesWritten: Int = 0
@@ -23,10 +23,10 @@ public struct DiskIOStats: Equatable, Sendable {
         self.indexBytesWritten = indexBytesWritten
     }
 
-    /// Total SSD bytes read across all kinds.
+    /// Total disk bytes read across all kinds.
     public var totalBytesRead: Int { segmentBytesRead + pointBytesRead + indexBytesRead }
 
-    /// Total SSD bytes written across all kinds.
+    /// Total disk bytes written across all kinds.
     public var totalBytesWritten: Int { segmentBytesWritten + pointBytesWritten + indexBytesWritten }
 }
 
@@ -72,26 +72,26 @@ public final class DaemonState: Sendable {
         public var cacheHits = 0
         public var cacheBranches = 0
         public var cacheDiskHits = 0
-        public var ssdBytesRead = 0
-        public var ssdBytesWritten = 0
-        public var ssdSegmentBytesRead = 0
-        public var ssdPointBytesRead = 0
-        public var ssdIndexBytesRead = 0
-        public var ssdSegmentBytesWritten = 0
-        public var ssdPointBytesWritten = 0
-        public var ssdIndexBytesWritten = 0
+        public var diskBytesRead = 0
+        public var diskBytesWritten = 0
+        public var diskSegmentBytesRead = 0
+        public var diskPointBytesRead = 0
+        public var diskIndexBytesRead = 0
+        public var diskSegmentBytesWritten = 0
+        public var diskPointBytesWritten = 0
+        public var diskIndexBytesWritten = 0
         public var draftsProposed = 0
 
-        /// Adds one drained `DiskIOStats` batch into both the total and per-kind SSD counters.
+        /// Adds one drained `DiskIOStats` batch into both the total and per-kind disk counters.
         public mutating func recordDiskIO(_ stats: DiskIOStats) {
-            ssdSegmentBytesRead += stats.segmentBytesRead
-            ssdPointBytesRead += stats.pointBytesRead
-            ssdIndexBytesRead += stats.indexBytesRead
-            ssdSegmentBytesWritten += stats.segmentBytesWritten
-            ssdPointBytesWritten += stats.pointBytesWritten
-            ssdIndexBytesWritten += stats.indexBytesWritten
-            ssdBytesRead += stats.totalBytesRead
-            ssdBytesWritten += stats.totalBytesWritten
+            diskSegmentBytesRead += stats.segmentBytesRead
+            diskPointBytesRead += stats.pointBytesRead
+            diskIndexBytesRead += stats.indexBytesRead
+            diskSegmentBytesWritten += stats.segmentBytesWritten
+            diskPointBytesWritten += stats.pointBytesWritten
+            diskIndexBytesWritten += stats.indexBytesWritten
+            diskBytesRead += stats.totalBytesRead
+            diskBytesWritten += stats.totalBytesWritten
         }
         public var draftsAccepted = 0
         public var copiesProposed = 0
@@ -263,16 +263,16 @@ public final class DaemonState: Sendable {
             "oiu_cache_decisions_total{outcome=\"hit\"} \(counters.cacheHits)",
             "oiu_cache_decisions_total{outcome=\"branch\"} \(counters.cacheBranches)",
             "oiu_cache_decisions_total{outcome=\"disk\"} \(counters.cacheDiskHits)",
-            "# HELP oiu_ssd_bytes_read_total SSD prompt cache bytes read by kind.",
-            "# TYPE oiu_ssd_bytes_read_total counter",
-            "oiu_ssd_bytes_read_total{kind=\"segment\"} \(counters.ssdSegmentBytesRead)",
-            "oiu_ssd_bytes_read_total{kind=\"point\"} \(counters.ssdPointBytesRead)",
-            "oiu_ssd_bytes_read_total{kind=\"index\"} \(counters.ssdIndexBytesRead)",
-            "# HELP oiu_ssd_bytes_written_total SSD prompt cache bytes written by kind.",
-            "# TYPE oiu_ssd_bytes_written_total counter",
-            "oiu_ssd_bytes_written_total{kind=\"segment\"} \(counters.ssdSegmentBytesWritten)",
-            "oiu_ssd_bytes_written_total{kind=\"point\"} \(counters.ssdPointBytesWritten)",
-            "oiu_ssd_bytes_written_total{kind=\"index\"} \(counters.ssdIndexBytesWritten)",
+            "# HELP oiu_disk_bytes_read_total disk prompt cache bytes read by kind.",
+            "# TYPE oiu_disk_bytes_read_total counter",
+            "oiu_disk_bytes_read_total{kind=\"segment\"} \(counters.diskSegmentBytesRead)",
+            "oiu_disk_bytes_read_total{kind=\"point\"} \(counters.diskPointBytesRead)",
+            "oiu_disk_bytes_read_total{kind=\"index\"} \(counters.diskIndexBytesRead)",
+            "# HELP oiu_disk_bytes_written_total disk prompt cache bytes written by kind.",
+            "# TYPE oiu_disk_bytes_written_total counter",
+            "oiu_disk_bytes_written_total{kind=\"segment\"} \(counters.diskSegmentBytesWritten)",
+            "oiu_disk_bytes_written_total{kind=\"point\"} \(counters.diskPointBytesWritten)",
+            "oiu_disk_bytes_written_total{kind=\"index\"} \(counters.diskIndexBytesWritten)",
             "# HELP oiu_mtp_drafts_total Multi-token prediction draft tokens proposed and accepted.",
             "# TYPE oiu_mtp_drafts_total counter",
             "oiu_mtp_drafts_total{state=\"proposed\"} \(counters.draftsProposed)",
@@ -355,15 +355,15 @@ public final class DaemonState: Sendable {
                 "branch": counters.cacheBranches,
                 "disk": counters.cacheDiskHits,
             ],
-            "ssd_bytes_read": counters.ssdBytesRead,
-            "ssd_bytes_written": counters.ssdBytesWritten,
-            "ssd_io_by_kind": [
-                "segment_read": counters.ssdSegmentBytesRead,
-                "point_read": counters.ssdPointBytesRead,
-                "index_read": counters.ssdIndexBytesRead,
-                "segment_written": counters.ssdSegmentBytesWritten,
-                "point_written": counters.ssdPointBytesWritten,
-                "index_written": counters.ssdIndexBytesWritten,
+            "disk_bytes_read": counters.diskBytesRead,
+            "disk_bytes_written": counters.diskBytesWritten,
+            "disk_io_by_kind": [
+                "segment_read": counters.diskSegmentBytesRead,
+                "point_read": counters.diskPointBytesRead,
+                "index_read": counters.diskIndexBytesRead,
+                "segment_written": counters.diskSegmentBytesWritten,
+                "point_written": counters.diskPointBytesWritten,
+                "index_written": counters.diskIndexBytesWritten,
             ],
             "drafts": [
                 "proposed": counters.draftsProposed,

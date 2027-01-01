@@ -23,20 +23,20 @@ struct SettingsAndReloadTests {
         let medium = Configuration.memoryDefaults(totalRAM: 32 << 30)
         let large = Configuration.memoryDefaults(totalRAM: 64 << 30)
         let huge = Configuration.memoryDefaults(totalRAM: 128 << 30)
-        #expect(small == (32_768, 512, 512))
-        #expect(medium == (65_536, 2048, 2048))
-        #expect(large == (65_536, 4096, 2048))
-        #expect(huge == (65_536, 8192, 2048))
+        #expect(small == (32_768, .megabytes(512), 512))
+        #expect(medium == (65_536, .gigabytes(2), 2048))
+        #expect(large == (65_536, .gigabytes(4), 2048))
+        #expect(huge == (65_536, .gigabytes(8), 2048))
 
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-set-\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let configFile = root.appendingPathComponent("config.toml")
-        try Data("idle_seconds = 900\n".utf8).write(to: configFile)
+        try Data("exit_after = 900\n".utf8).write(to: configFile)
 
         let parsed = try Configuration.load(
             arguments: ["--config=\(configFile.path)", "--max-output-tokens=4096", "--queue-size", "16"])
-        #expect(parsed.idleSeconds == 900)
+        #expect(parsed.exitAfter.seconds == 900)
         #expect(parsed.maxOutputTokens == 4096)
         #expect(parsed.queueSize == 16)
 

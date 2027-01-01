@@ -44,7 +44,7 @@ extension HostedEngine {
     public func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void) { handler(nil) }
     /// Default for engines without prompt caches.
     public func applyCacheSizes(of configuration: Configuration) async {}
-    /// Default SSD byte counter drain for engines without a disk cache.
+    /// Default disk byte counter drain for engines without a disk cache.
     public func takeDiskIOStats() async -> DiskIOStats { DiskIOStats() }
     /// Default exact memory check for test doubles using `memoryPlan` and `shed`.
     public func checkMemory(for prompt: RenderedPrompt, key: String?, memoryGuard: MemoryGuard) async throws {
@@ -83,7 +83,7 @@ extension Engine: HostedEngine {
 public actor ModelHost {
     public typealias EngineLoader = @Sendable (Configuration, PromptRenderer?, Int) async throws -> any HostedEngine
     public typealias EmbeddingLoader = @Sendable (Configuration) async throws -> any HostedEmbeddingEngine
-    /// Default time allowed for SSD cache writes when switching away from a loaded model.
+    /// Default time allowed for disk cache writes when switching away from a loaded model.
     public static let defaultSwitchWriteBudget: Duration = .seconds(15)
 
     private var current: (any HostedEngine)?
@@ -170,15 +170,13 @@ public actor ModelHost {
     public var hasAnyLoadedModel: Bool { current != nil || currentEmbedding != nil }
 
     /// The idle duration before the currently loaded model(s) should unload, or nil when none is loaded
-    /// or `model_idle_seconds` is 0.
+    /// or `unload_after` is 0.
     public func loadedModelIdleDuration(override: Duration? = nil) -> Duration? {
         guard current != nil || currentEmbedding != nil else { return nil }
         if let override { return override > .zero ? override : nil }
-        let chatSeconds = current != nil ? (loadedConfiguration?.modelIdleSeconds ?? 0) : 0
-        let embedSeconds = currentEmbedding != nil ? (embeddingConfiguration?.modelIdleSeconds ?? 0) : 0
-        let positives = [chatSeconds, embedSeconds].filter { $0 > 0 }
-        guard let shortest = positives.min() else { return nil }
-        return .seconds(shortest)
+        let chatTime = current != nil ? loadedConfiguration?.unloadAfter : nil
+        let embeddingTime = currentEmbedding != nil ? embeddingConfiguration?.unloadAfter : nil
+        return [chatTime, embeddingTime].compactMap { $0 }.filter { $0 > .zero }.min()?.duration
     }
 
     /// Produces a safe, non-sensitive summary of a model load error for `daemon.json` and `oiu status`.
@@ -275,10 +273,10 @@ public actor ModelHost {
     private func applyReloadedCacheSizes() async {
         guard let engine = current, var model = loadedConfiguration,
             let reloaded = reloadedCatalog?.models.first(where: { $0.resolvedModelID == model.resolvedModelID }),
-            (reloaded.cacheMemoryMB, reloaded.ssdCacheGB) != (model.cacheMemoryMB, model.ssdCacheGB)
+            (reloaded.memoryCache, reloaded.diskCache) != (model.memoryCache, model.diskCache)
         else { return }
-        model.cacheMemoryMB = reloaded.cacheMemoryMB
-        model.ssdCacheGB = reloaded.ssdCacheGB
+        model.memoryCache = reloaded.memoryCache
+        model.diskCache = reloaded.diskCache
         loadedConfiguration = model
         await engine.applyCacheSizes(of: model)
         schedulePendingDiskWrite(for: engine)

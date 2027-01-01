@@ -24,12 +24,12 @@ oiu logs [--follow]
 
 SETTINGS: [--config FILE] [--model DIR | --models-directory DIR] [--model-id NAME] [--socket PATH]
           [--context-window N] [--max-output-tokens N] [--temperature T] [--queue-size N] [--prefill-step-size N]
-          [--idle-seconds N] [--model-idle-seconds N] [--preload true|false] [--cache-directory DIR]
-          [--cache-memory-mb N] [--snapshot-interval N] [--ssd-cache-gb N]
+          [--exit-after TIME] [--unload-after TIME] [--preload true|false] [--cache-directory DIR]
+          [--memory-cache SIZE] [--snapshot-interval N] [--disk-cache SIZE]
           [--drafting LIST] [--mtp-drafts N] [--kv-bits auto|8|16] [--prefill-bits 8|16]
           [--prompt-kernels LIST]
-          [--embedding-storage auto|backed|resident] [--wire-memory true|false]
-          [--keep-warm-seconds N] [--keep-warm-on-battery true|false]
+          [--embedding-storage auto|file|memory] [--expert-memory all|auto|SIZE]
+          [--wire-memory true|false] [--keep-warm TIME] [--keep-warm-on-battery true|false]
           [--record-requests true|false] [--memory-guard safe|balanced|aggressive|off]
           [--tls-address ADDRESS --tls-port PORT --tls-certificate FILE
            --tls-key FILE --tls-api-key-file FILE [--tls-bonjour true|false]]
@@ -38,11 +38,11 @@ SETTINGS: [--config FILE] [--model DIR | --models-directory DIR] [--model-id NAM
 
 | Command | What it does |
 |---|---|
-| `serve` | Runs the daemon. When launchd started it, the daemon takes over launchd's sockets and exits after `idle_seconds` without a connection. Otherwise it creates its own Unix socket and TCP listener and runs until a signal. |
+| `serve` | Runs the daemon. When launchd started it, the daemon takes over launchd's sockets, and exits when it has not generated anything for the time in [`exit_after`](#idle-times-exit_after-and-unload_after). Otherwise it creates its own Unix socket and TCP listener and runs until a signal. |
 | `install` | Checks the settings, copies `oiu`, sibling `oiud`, and `.bundle` folders to `~/Library/Application Support/oiu/bin`, writes `~/Library/LaunchAgents/local.oiu.plist` (pointing launchd at `oiud serve`), removes any legacy `~/Library/Logs/oiu.log`, writes `~/Library/Application Support/oiu/endpoint.json` (mode `0600`) and loads the job with `launchctl bootstrap gui/UID`. It creates the socket directory and the cache directory with mode `0700`. A running LaunchAgent is unloaded with the `unload` timeout before `bootout`. The previous binary and plist backup stay until launchd creates the Unix socket with mode `0600`; if the socket does not appear, `install` rolls back and reports any rollback failure too. |
 | `uninstall` | Unloads the LaunchAgent, and removes it, its socket file, `~/Library/Application Support/oiu/endpoint.json` and the installed program. The cache directory stays. |
-| `help`, `--version` | Print help or the build metadata (version, git revision, pinned `mlx-swift-lm`, `mlx-swift`, and `mlx` commits, patch series hashes, and `ssd_cache_format`). Running `oiu` alone prints help. |
-| `status` | Inspect the LaunchAgent or a foreground `oiu serve` daemon without waking it. Add `--watch` (`--interval SECONDS`, default `1.0`, minimum `0.2`) to stream live ticks with SSD I/O and answer-token deltas. Warns when the installed LaunchAgent program or sibling `oiud` binary is missing or differs in version or revision from `oiu`. See [status output](#status-output) below. |
+| `help`, `--version` | Print help or the build metadata (version, git revision, pinned `mlx-swift-lm`, `mlx-swift`, and `mlx` commits, patch series hashes, and `disk_cache_format`). Running `oiu` alone prints help. |
+| `status` | Inspect the LaunchAgent or a foreground `oiu serve` daemon without waking it. Add `--watch` (`--interval SECONDS`, default `1.0`, minimum `0.2`) to stream live ticks with disk I/O and answer-token deltas. Warns when the installed LaunchAgent program or sibling `oiud` binary is missing or differs in version or revision from `oiu`. See [status output](#status-output) below. |
 | `load` | Warms a configured chat or embedding model into memory through `POST /v1/oiu/load` on the daemon's Unix socket. Omit `MODEL` when serving a single model. |
 | `bench` | Preloads the target chat model through `POST /v1/oiu/load` and runs `--runs` (default 1) pairs of cold and cached streaming turns over the Unix socket (`--prompt-tokens`, default 512; `--output-tokens`, default 64) to measure cold prefill throughput, cold TTFT, cached TTFT, and decode throughput without linking MLX into `oiu`. |
 | `unload` | Stops a running daemon (`SIGTERM`, then `SIGUSR1` after `--timeout` seconds, 60 by default) so macOS reclaims all model memory without waking a waiting service. Add `--weights-only` (and optionally `--if-idle`) to call `POST /v1/oiu/unload` on the Unix socket instead, persisting caches and dropping weights while keeping the daemon running. See [unload behaviour](#unload-behaviour) below. |
@@ -61,21 +61,49 @@ Use `--json` with help, version, status, load, bench, unload, models, doctor, se
 
 By default, models, doctor, settings, cache and env use the installed LaunchAgent's saved settings when present. Add `--config FILE` (or `--config=FILE`) to inspect or edit a specific file without saved flags. `settings set` and `settings unset` automatically send `SIGHUP` (`oiu reload`) to a running LaunchAgent so live settings apply without stopping a running answer, and tell you when a change needs a restart or `oiu install`. Saved flags continue to override the file until you reinstall without them.
 
-The LaunchAgent runs `oiud serve` with the settings flags given to `install`, in the directory `install` ran in. So the daemon reads the same configuration file and flags. It declares the Unix socket (named `unix`, mode `0600`), one TCP socket per resolved TLS address (named `https`, optionally advertising Bonjour `_oiu._tcp` when `tls.bonjour = true`), and one TCP socket per resolved HTTP address (named `http`) when `http.port` is set. It sets no `KeepAlive`, so launchd does not start the daemon again after an idle exit, sets `ProcessType` to `Interactive`, so macOS does not slow the daemon down, sets `ExitTimeOut` to 120 seconds, so a running answer and SSD cache writes are not cut off by launchd's 20-second default, and raises `SoftResourceLimits.NumberOfFiles` to 4096. Operational logs go to the macOS unified log (subsystem `local.oiu`) instead of a growing text file, and crash reports still go to the system crash log. After a change of `socket`, `tls` or `http`, run `install` again (or use `oiu remote`), because launchd holds the sockets.
+The LaunchAgent runs `oiud serve` with the settings flags given to `install`, in the directory `install` ran in. So the daemon reads the same configuration file and flags. It declares the Unix socket (named `unix`, mode `0600`), one TCP socket per resolved TLS address (named `https`, optionally advertising Bonjour `_oiu._tcp` when `tls.bonjour = true`), and one TCP socket per resolved HTTP address (named `http`) when `http.port` is set. It sets no `KeepAlive`, so launchd does not start the daemon again after an idle exit, sets `ProcessType` to `Interactive`, so macOS does not slow the daemon down, sets `ExitTimeOut` to 120 seconds, so a running answer and disk cache writes are not cut off by launchd's 20-second default, and raises `SoftResourceLimits.NumberOfFiles` to 4096. Operational logs go to the macOS unified log (subsystem `local.oiu`) instead of a growing text file, and crash reports still go to the system crash log. After a change of `socket`, `tls` or `http`, run `install` again (or use `oiu remote`), because launchd holds the sockets.
 
 ### Status output
 
-`oiu status` reports states `not installed`, `inactive` (installed but not loaded in launchd), `waiting`, `running`, or `running (foreground)` (detected from `daemon.json` without connecting to the socket). A running daemon also reports `pid`, `memory_mb`, `model_state` (`configured`, `loading`, `loaded`, or `unloading`), `model`, `last_load_error` (when a load failed), `experts_in_memory`, `expert_memory_mb` and `other_model_memory_mb` (with [expert streaming](#expert-streaming-expert_memory_gb): the experts per layer in memory, their size, and the rest of the model without prompt caches), `queued`, `segmentation_fallbacks`, `stopping`, the active `request` (`reading prompt`, `generating`, or `none`, with `request_prompt_tokens` and `request_seconds`), and accumulated `counters` (compact summary in text mode; full structured counts for requests, tokens, cache decisions, SSD bytes, drafts, copies, loop stops, model loads/switches, peak memory, and pressure events in `--json`). The daemon flushes `daemon.json` in `cache_directory` at most once per second and never writes prompt or answer text there. With `--watch`, terminal output redraws in place and `--json` prints one JSON object per line with per-tick SSD and answer-token deltas.
+`oiu status` reports states `not installed`, `inactive` (installed but not loaded in launchd), `waiting`, `running`, or `running (foreground)` (detected from `daemon.json` without connecting to the socket). A running daemon also reports `pid`, `memory_mb`, `model_state` (`configured`, `loading`, `loaded`, or `unloading`), `model`, `last_load_error` (when a load failed), `experts_in_memory`, `expert_memory_mb` and `other_model_memory_mb` (with [expert streaming](#expert-streaming-expert_memory): the experts per layer in memory, their size, and the rest of the model without prompt caches), `queued`, `segmentation_fallbacks`, `stopping`, the active `request` (`reading prompt`, `generating`, or `none`, with `request_prompt_tokens` and `request_seconds`), and accumulated `counters` (compact summary in text mode; full structured counts for requests, tokens, cache decisions, disk bytes, drafts, copies, loop stops, model loads/switches, peak memory, and pressure events in `--json`). The daemon flushes `daemon.json` in `cache_directory` at most once per second and never writes prompt or answer text there. With `--watch`, terminal output redraws in place and `--json` prints one JSON object per line with per-tick disk and answer-token deltas.
 
 ### Unload behaviour
 
-Without `--weights-only`, `oiu unload` sends `SIGTERM` via `launchctl` and gives the running request up to `--timeout` seconds (default 60) to finish while queued requests receive 503 `server_shutting_down`. If the request is still running after `--timeout` seconds (or immediately with `--timeout 0`), `unload` sends `SIGUSR1` so the daemon stops after its current prefill chunk or token, writes its newest prompt caches to SSD within the stop deadline, and exits while launchd keeps the socket open. When no daemon is running, it reports `not loaded` without connecting to the socket. With `--weights-only` (and optional `--if-idle`), it sends `POST /v1/oiu/unload` over the Unix socket while still skipping the socket if neither a LaunchAgent nor a foreground daemon is running.
+Without `--weights-only`, `oiu unload` sends `SIGTERM` via `launchctl` and gives the running request up to `--timeout` seconds (default 60) to finish while queued requests receive 503 `server_shutting_down`. If the request is still running after `--timeout` seconds (or immediately with `--timeout 0`), `unload` sends `SIGUSR1` so the daemon stops after its current prefill chunk or token, writes its newest prompt caches to disk within the stop deadline, and exits while launchd keeps the socket open. When no daemon is running, it reports `not loaded` without connecting to the socket. With `--weights-only` (and optional `--if-idle`), it sends `POST /v1/oiu/unload` over the Unix socket while still skipping the socket if neither a LaunchAgent nor a foreground daemon is running.
 
 ## Settings
 
 Both `serve` and `install` read `~/.config/oiu/config.toml`. If it is absent, they look for `~/.config/oiu/config.json`. A malformed TOML file reports an error. The daemon reads only one file. Use `--config FILE` (or `--config=FILE`) to select a different TOML or JSON file. Every CLI flag accepts both `--flag value` and `--flag=value`. A missing file leaves the defaults in place. Flags override individual file settings.
 
 Use underscores in keys and quote string values. Paths may start with `~`. Write `record_requests = false` or `record_requests = true` without quotes. Put the [HTTPS settings](../remote-access.md#manual-tls-configuration) in a `[tls]` table after all top-level keys. Keys stay flat in the TOML regardless of whether `oiu settings` displays them under `basic` or `tuning`. See the [local example](../getting-started.md#run).
+
+### Sizes and times
+
+A size or a time is a number with a unit, such as `32GB`, `512MB`, `90s` or `10m`. Upper and lower case mean the same, and a space before the unit is allowed.
+
+| Kind | Units | Without a unit | Notes |
+|---|---|---|---|
+| Size | `MB`, `GB` | GB | 1 GB is 1,000,000,000 bytes. Decimals are allowed, as in `1.5GB`. |
+| Time | `s`, `m`, `h` | seconds | A whole number with one unit. Write `90m`, not `1h30m` or `1.5h`. |
+
+TOML needs quotes around a value with a unit, and not around a plain number. So `disk_cache = "32GB"` and `disk_cache = 32` mean the same. A flag and `oiu settings set disk_cache 32gb` need no quotes, and `settings set` adds them in the file. `oiu settings` always shows a unit.
+
+### When a change applies
+
+The Reload column of the tables says what a change needs:
+
+- **live**: the daemon keeps running, and takes the new value after `oiu reload` or `oiu settings set`.
+- **restart**: the daemon finishes the running request and exits, and launchd starts it again.
+- **reinstall**: run `oiu install` again.
+
+Some live settings wait for a moment when the daemon reads them:
+
+| Setting | Used from |
+|---|---|
+| `memory_cache`, `disk_cache` | the end of the running request, also for the model that is already loaded |
+| `temperature`, `prefill_step_size`, `snapshot_interval`, `mtp_drafts`, `prompt_kernels`, `keep_warm`, `keep_warm_on_battery`, `unload_after` | the next load of the model |
+| `memory_guard` | the next request and the next pressure event. The room that the engine makes before a request follows at the next load of the model |
+| `exit_after`, `queue_size` | the next start of the daemon |
 
 The tables below are generated from `SettingDescriptor.all` (`make docs` updates them alongside `completions/` and `man/oiu.1`).
 
@@ -90,10 +118,10 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `context_window` | `--context-window` | 32768, or 65536 on a Mac with 32 GB or more | restart | Maximum prompt and answer tokens combined, capped at the checkpoint's limit. |
 | `max_output_tokens` | `--max-output-tokens` | 16384 | live | Default output token limit for requests that send no max_tokens or max_output_tokens. |
 | `temperature` | `--temperature` | checkpoint `generation_config.json`, then 0.7 | live | Sampling temperature when a request sends none. |
-| `idle_seconds` | `--idle-seconds` | 600 | live | Seconds without generation before an idle LaunchAgent exits. |
-| `model_idle_seconds` | `--model-idle-seconds` | 300 (capped at `idle_seconds`) | live | Seconds without generation before unloading model weights; zero disables unloading. |
+| `exit_after` | `--exit-after` | `10m` | live | Time without generation before a daemon that launchd started exits. At least 10s, and at least unload_after. Takes a [time](#sizes-and-times). |
+| `unload_after` | `--unload-after` | `5m` (at most `exit_after`) | live | Time without generation before the model leaves memory, while the daemon keeps running; 0 turns it off. Takes a [time](#sizes-and-times). |
 | `preload` | `--preload` | false | restart | Load the model at startup instead of waiting for the first generation request. |
-| `ssd_cache_gb` | `--ssd-cache-gb` | 5 | live | Shared SSD prompt cache budget in GB; zero disables SSD persistence globally or per model. |
+| `disk_cache` | `--disk-cache` | `5GB` | live | Disk space for saved conversations, shared by all models; 0 turns the disk cache off, for all models or for one. Takes a [size](#sizes-and-times). |
 | `memory_guard` | `--memory-guard` | `balanced` | live | How much memory pressure the daemon accepts before refusing prompts or freeing caches. |
 | `socket` | `--socket` | `~/run/oiu.sock` | reinstall | Unix socket path. |
 | `cache_directory` | `--cache-directory` | `~/Library/Caches/oiu` | restart | Directory for prompt caches, daemon state and recordings. |
@@ -113,20 +141,48 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 |---|---|---|---|---|
 | `queue_size` | `--queue-size` | 32 | live | Waiting requests allowed besides the active request. |
 | `prefill_step_size` | `--prefill-step-size` | 512, or 2048 on a Mac with 32 GB or more (512 for large dense models) | live | Prompt tokens processed per forward pass during prefill. |
-| `cache_memory_mb` | `--cache-memory-mb` | 512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+) | live | Memory in MiB for older prompt caches besides the most recent conversation. |
+| `memory_cache` | `--memory-cache` | `512MB` (`2GB` on 32 GB, `4GB` on 64 GB, `8GB` on 128 GB or more) | live | Memory for older conversations. The most recent one does not count, and stays in memory even with 0. Takes a [size](#sizes-and-times). |
 | `snapshot_interval` | `--snapshot-interval` | 16384 | live | Tokens between extra snapshots during long prefills; zero disables them. |
 | `drafting` | `--drafting` | all | restart | Ways to draft tokens, comma-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, and copy repeats spans of the conversation. |
 | `mtp_drafts` | `--mtp-drafts` | 1 (the whole block with a DFlash 2 draft model) | live | Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8-27B. |
 | `kv_bits` | `--kv-bits` | `auto` | restart | Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs when the model supports it, and otherwise 16. |
 | `prefill_bits` | `--prefill-bits` | 16 | restart | Bit width of the activations while a prompt is read. 8 reads long prompts faster on M5 and newer GPUs (Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer), with small measured drift. |
 | `prompt_kernels` | `--prompt-kernels` | all that beat MLX on this GPU | live | Enabled Qwen4 prompt-step Metal kernels, comma-separated or TOML array (or none/all). By default, all five run on every Apple Silicon GPU (M5 and newer use tensor units; M1 to M4 use simdgroup_matrix). |
-| `embedding_storage` | `--embedding-storage` | `auto` | restart | Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto. |
-| `expert_memory_gb` | `--expert-memory-gb` | `all` | restart | Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set. |
+| `embedding_storage` | `--embedding-storage` | `auto` | restart | Where lookup tables such as the n-gram table of Qwen4 stay: in the checkpoint file, in memory, or auto. |
+| `expert_memory` | `--expert-memory` | `all` | restart | Most memory for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set. Takes a [size](#sizes-and-times). |
 | `wire_memory` | `--wire-memory` | true | restart | Keep MLX weight and cache buffers wired up to the GPU working set between requests. |
-| `keep_warm_seconds` | `--keep-warm-seconds` | 300 | live | Seconds to keep the GPU awake after the last request; zero disables keep-warm ticks. |
+| `keep_warm` | `--keep-warm` | `5m` | live | Time to keep the GPU awake after the last request; 0 turns it off. Takes a [time](#sizes-and-times). |
 | `keep_warm_on_battery` | `--keep-warm-on-battery` | true | live | Run keep-warm GPU ticks while the Mac is on battery power. |
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
+
+## Prompt caches (`memory_cache` and `disk_cache`)
+
+oiu keeps the work of reading a conversation, so that the next turn only reads what is new. Both settings take a [size](#sizes-and-times), globally or inside `[models."FOLDER"]`.
+
+**`memory_cache`** is the memory for older conversations.
+
+- The most recent conversation does not count, and stays in memory even with `0`.
+- Older conversations that no longer fit move to the disk cache. When the disk cache is off, they are dropped, and the model reads them again.
+- Half of the size is also the limit for the extra snapshots of a long prompt (`snapshot_interval`). A conversation can continue from a snapshot when its later text changes.
+- `oiu doctor` and the log warn when the size is larger than the memory of the Mac.
+
+**`disk_cache`** is the disk space for saved conversations, which also survive an exit of the daemon and a restart of the Mac.
+
+- All models share it. When it is full, the conversations that were used the longest ago go first. Inside `[models."FOLDER"]`, `0` turns it off for that model only.
+- The files are in `prompts` in `cache_directory`. Any drive works. A slow drive makes it slower to continue an old conversation.
+- `0` stops reading and writing, and leaves the saved files where they are. `oiu cache clear` removes them.
+
+## Idle times (`exit_after` and `unload_after`)
+
+Both clocks count the time without generation. An open connection, `/health` and `/v1/models` do not keep anything running. Both settings take a [time](#sizes-and-times).
+
+| Setting | What ends | After that |
+|---|---|---|
+| `unload_after` | The model leaves memory, and the daemon keeps running. `0` turns this off. | The next request loads the model again. |
+| `exit_after` | The whole daemon, and the model with it. Only a daemon that launchd started exits. One that you start with `oiu serve` runs until you stop it. | The next request lets launchd start the daemon, which then loads the model. |
+
+`exit_after` is at least 10 seconds, because launchd does not start a program again sooner than that. It is also at least `unload_after`. When you do not set `unload_after`, a shorter `exit_after` lowers it.
 
 A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `prefill_bits = 8` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
 
@@ -142,7 +198,7 @@ The KV cache holds the keys and values of the attention for every token of the c
 
 `oiu settings get models.FOLDER.kv_bits` shows the number that a model gets.
 
-With 8 bits, oiu stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. A build with only the required patches keeps Qwen4 at 16 bits. Mistral 5 always keeps 16 bits, because its attention cannot read an 8-bit cache. A change of the bits separates SSD cache fingerprints automatically and marks existing calibrations as stale.
+With 8 bits, oiu stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide which blocks attention reads. A build with only the required patches keeps Qwen4 at 16 bits. Mistral 5 always keeps 16 bits, because its attention cannot read an 8-bit cache. A change of the bits separates disk cache fingerprints automatically and marks existing calibrations as stale.
 
 **Qwen4.** The cache takes about 40% less memory per token, so the context window grows by about 70% after a new calibration. On M5 and newer, long prompts are also read 5 to 13% faster. The speed on M1 to M4 is not measured.
 
@@ -174,11 +230,11 @@ It works only where all of these hold, and the daemon log says why when it does 
 - The GPU has tensor units (M5 and newer).
 - The build has the speed patches (not `PATCH_SET=required`). On Qwen4, the `experts` prompt kernel is also on.
 
-A cache built with 8-bit activations holds other numbers than one built without, so the setting separates SSD cache fingerprints. The turn cache in memory starts empty after the restart.
+A cache built with 8-bit activations holds other numbers than one built without, so the setting separates disk cache fingerprints. The turn cache in memory starts empty after the restart.
 
 **The answers change a little.** The rounding moves the numbers of the model by less than the limit of the [correctness checks](../technical/correctness.md) on Qwen4, Muse Glimmer, Qwen3.8-27B and Qwen3.5-4B. No token with a clear lead changes. Qwen3.5-9B misses one of the limits, for tokens with a probability below 0.1%.
 
-## Expert streaming (`expert_memory_gb`)
+## Expert streaming (`expert_memory`)
 
 A mixture-of-experts model splits part of each layer into many small networks, called experts, and uses only a few of them per token. oiu can keep some of them in memory, and read the others from the checkpoint file on the SSD when a step needs them. A daemon restart applies a change of the setting.
 
@@ -186,14 +242,14 @@ A mixture-of-experts model splits part of each layer into many small networks, c
 |---|---|
 | `"all"` (default) | All of them, when the weights fit in the GPU working set. Otherwise oiu does the same as with `"auto"`, and the log says so. |
 | `"auto"` | As many as fit. Some leave memory when a request or another program needs the room. |
-| A number above 0 | At most that many GB, and also fewer when the room is needed. |
+| A [size](#sizes-and-times) above 0, such as `"20GB"` | At most that much, and also less when the room is needed. |
 
 Use it for a longer context, or to leave memory for other programs. While some experts are on the SSD, MLX keeps at most 1 GB of freed buffers for reuse. The number of experts in memory does not change the answers: a missing expert is always read, and never skipped.
 
 - **All experts in memory cost no speed.** With `"auto"`, the model is as fast as with `"all"` for as long as they fit.
-- **Shrinking.** Before a request, oiu first moves an unused image encoder and other conversations out of memory. When the request still does not fit, experts leave. The same happens after a memory pressure warning that `memory_guard` reacts to, and when an answer gets longer than the room that oiu made for it. This also works while an answer is being written: the answer pauses for the change and then continues with the same tokens. A change frees at least an eighth of the experts and takes about a second. oiu never goes below a quarter of the experts by itself, or below your number when that is lower.
+- **Shrinking.** Before a request, oiu first moves an unused image encoder and other conversations out of memory. When the request still does not fit, experts leave. The same happens after a memory pressure warning that `memory_guard` reacts to, and when an answer gets longer than the room that oiu made for it. This also works while an answer is being written: the answer pauses for the change and then continues with the same tokens. A change frees at least an eighth of the experts and takes about a second. oiu never goes below a quarter of the experts by itself, or below your size when that is lower.
 - **Growing.** Experts come back after 60 seconds without a request, when there is room for 65,536 tokens of prompts next to them. Prompts in memory count towards that room, but half of it always stays free. Experts that left for longer prompt steps come back sooner, as described below. After a memory pressure warning, that takes at least 10 minutes. When there is no room yet, oiu tries again after the same time. Growing can take several seconds. When all experts come back, a request in the meantime stops it, and finds the number of experts from before. Otherwise growing takes one or two seconds, and the request waits for it.
-- **Fewer experts make the model slower.** With half of the experts of Qwen4 in memory, answers are written about a third slower, and long prompts take 1.3 to 1.4 times as long. Most of that is waiting, and not reading, so even fewer experts cost only a little more. Free memory helps, because macOS keeps recently read experts there. Without it, a quarter of the experts makes answers less than half as fast, and long prompts take 1.6 times as long. On Mistral 5 Nano, keep the default: it has the shortest second turn. A smaller number costs little speed there, and leaves more memory for other programs.
+- **Fewer experts make the model slower.** With half of the experts of Qwen4 in memory, answers are written about a third slower, and long prompts take 1.3 to 1.4 times as long. Most of that is waiting, and not reading, so even fewer experts cost only a little more. Free memory helps, because macOS keeps recently read experts there. Without it, a quarter of the experts makes answers less than half as fast, and long prompts take 1.6 times as long. On Mistral 5 Nano, keep the default: it has the shortest second turn. A smaller size costs little speed there, and leaves more memory for other programs.
 - **Prompt steps grow with the free memory.** A longer step reads the experts fewer times. So oiu reads a prompt in steps of up to 8,192 tokens as long as the memory allows it, and never moves another conversation out of memory for it. Experts do leave memory for longer steps when a prompt has more than 6,144 new tokens, unless your recent answers were long. That makes such a prompt about 30% faster, and its answer 5 to 12% slower. The experts come back right after that answer. A step of 8,192 tokens needs about 4 GB more than one of 2,048 while the prompt is read. Set `prefill_step_size` to choose a fixed step, also when it is the default value; the next load of the model applies it. A request stops only between two steps, so cancelling a long prompt can take several seconds longer. The length of a step changes the rounding, so an answer at temperature 0 can differ when less memory is free.
 - **It covers only the experts.** The rest of the model, the MTP head, the prompt caches and the peak of a step need memory too. All experts of `Qwen4-35B-A3B-oQ4e-mtp` are 18.1 GB, and those of `NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (Mistral 5 Nano) are 47.9 GB. The rest of Mistral 5 Nano takes about 5 GB.
 - **Every layer keeps the same number of experts,** and the one that was used the longest ago leaves first. A token must find all of its experts in memory, so there is a lower limit: 8 per layer for Qwen4, or 0.6 GB, and 10 per layer for Mistral 5 Nano, or 0.9 GB.
@@ -203,7 +259,7 @@ It works for Qwen4 and Mistral 5 Nano. For other models, and in a build with `PA
 
 ## Memory guard
 
-`memory_guard` sets the memory that stays free for macOS and other programs, and what the daemon does on the system's memory pressure events. When a request gets its turn, the daemon counts the free memory: free, inactive, purgeable and speculative pages, plus the tier's share of other programs' active memory (excluding the daemon's own unwired footprint so its weights and prompt caches are not counted as compressible), plus MLX's buffer cache, minus the tier's reserve. macOS compresses memory two to three times, so half of other programs' active memory can go to the compressor without swapping. When the new tokens of a prompt do not fit, the image encoder first leaves memory, unless the request has a new image. Then the daemon moves older conversations out, and then the last one, but never the conversation that the request continues. At last it frees memory of the experts with [expert streaming](#expert-streaming-expert_memory_gb). A prompt that still does not fit gets 503 `insufficient_memory`. A prompt that cannot fit even with every cached prompt out of memory and the fewest experts gets it before it takes a place in the queue.
+`memory_guard` sets the memory that stays free for macOS and other programs, and what the daemon does on the system's memory pressure events. When a request gets its turn, the daemon counts the free memory: free, inactive, purgeable and speculative pages, plus the tier's share of other programs' active memory (excluding the daemon's own unwired footprint so its weights and prompt caches are not counted as compressible), plus MLX's buffer cache, minus the tier's reserve. macOS compresses memory two to three times, so half of other programs' active memory can go to the compressor without swapping. When the new tokens of a prompt do not fit, the image encoder first leaves memory, unless the request has a new image. Then the daemon moves older conversations out, and then the last one, but never the conversation that the request continues. At last it frees memory of the experts with [expert streaming](#expert-streaming-expert_memory). A prompt that still does not fit gets 503 `insufficient_memory`. A prompt that cannot fit even with every cached prompt out of memory and the fewest experts gets it before it takes a place in the queue.
 
 | Value | Reserve | Active memory that may be compressed | Warning | Critical, under launchd | Critical, started by hand |
 |---|---|---|---|---|---|
@@ -212,7 +268,7 @@ It works for Qwen4 and Mistral 5 Nano. For other models, and in a build with `PA
 | `aggressive` | 5% of RAM, 1 to 3 GB | half | ignore | free cold caches | free cold caches |
 | `off` | none, no admission check | | ignore | ignore | ignore |
 
-Use `aggressive` on a Mac that mostly runs the model, such as a 32 GB Mac with a large model. "Free cold caches" moves every prompt cache except the most recent one to the SSD, and frees memory of the experts with [expert streaming](#expert-streaming-expert_memory_gb). "Stop and exit" stops the running request after its current prefill chunk or token with a `memory_pressure` error event, writes the newest prompt caches within a 5-second deadline, and exits, so launchd starts a fresh daemon on the next request.
+Use `aggressive` on a Mac that mostly runs the model, such as a 32 GB Mac with a large model. "Free cold caches" moves every prompt cache except the most recent one to the disk cache, and frees memory of the experts with [expert streaming](#expert-streaming-expert_memory). "Stop and exit" stops the running request after its current prefill chunk or token with a `memory_pressure` error event, writes the newest prompt caches within a 5-second deadline, and exits, so launchd starts a fresh daemon on the next request.
 
 The guard counts system memory. A large model can also run out of GPU memory first: macOS limits the memory the GPU may use (its working set, set by `iogpu.wired_limit_mb`), and above it the prompt fails part way through. The daemon then answers 503 `insufficient_memory`, moves every prompt cache out of memory, and goes on serving. To refuse such prompts before they start, set the context window below the limit with `oiu calibrate`.
 
@@ -221,10 +277,10 @@ The guard counts system memory. A large model can also run out of GPU memory fir
 `oiu calibrate` measures how many tokens fit on this Mac, and saves a context window below that.
 
 1. It asks launchd without connecting to the socket, refuses to start while a LaunchAgent daemon or another oiu, oMLX or mlx-lm runs, and holds the cache directory's lock while it runs so a daemon that launchd starts meanwhile exits at once. It only probes the socket when no LaunchAgent is installed, so an asleep LaunchAgent is never woken.
-2. It loads the model with the SSD cache and the in-memory cache off, and reads two short prompts of random tokens. From their memory use, it works out how many tokens fit. Between tries it frees all memory of the last try. It stops when swap grows by more than 2 GB.
+2. It loads the model with the disk cache and the in-memory cache off, and reads two short prompts of random tokens. From their memory use, it works out how many tokens fit. Between tries it frees all memory of the last try. It stops when swap grows by more than 2 GB.
 3. It takes 95% of that number, prompt and 512-token answer together, rounded down to a multiple of 1,024. It then tries a prompt of that length. When that fails, it tries 10% less, and after that it searches below. It only saves a window that passed. `/v1/models` reports the saved window as `max_model_len`, and clients such as uio keep their own margin below it, so the daemon keeps only a small one. The setting goes into the model's `[models."FOLDER"]` table, so other settings and comments stay as they are. `--dry-run` measures without saving.
 4. With `--thorough`, it searches with full prompts instead: it doubles the length from 32,768 tokens until a prompt fails, and then halves the gap until 4,096 tokens are left. This takes about eight times as long, and gave a 4% larger window on Qwen4.
-5. It records the GPU working set it measured with in `calibration.json` in the cache directory. The daemon also uses the measured limit, the longest prompt that fit plus its answer, as a budget for the prompt caches in memory: before a request, the least recently used caches leave memory until their tokens and the request's new tokens and the room for its answer fit, except the cache the request continues. The room for the answer is the longest of the last 8 answers, at least 4,096 tokens and at most `max_tokens`. When an answer outgrows its room, more caches leave memory while it is written. Without a calibration, only `cache_memory_mb` limits them. When the working set differs at a later start, for example after a change of `iogpu.wired_limit_mb`, the daemon logs that the context window should be calibrated again.
+5. It records the GPU working set it measured with in `calibration.json` in the cache directory. The daemon also uses the measured limit, the longest prompt that fit plus its answer, as a budget for the prompt caches in memory: before a request, the least recently used caches leave memory until their tokens and the request's new tokens and the room for its answer fit, except the cache the request continues. The room for the answer is the longest of the last 8 answers, at least 4,096 tokens and at most `max_tokens`. When an answer outgrows its room, more caches leave memory while it is written. Without a calibration, only `memory_cache` limits them. When the working set differs at a later start, for example after a change of `iogpu.wired_limit_mb`, the daemon logs that the context window should be calibrated again.
 
 It takes 3 to 7 minutes for a large model, and up to 25 minutes when the first estimate does not fit. It fills the GPU's memory on purpose. A `--context-window` flag saved in the LaunchAgent wins over the file, and the command says so. Run `oiu install` again without the flag in that case.
 
@@ -232,7 +288,7 @@ It takes 3 to 7 minutes for a large model, and up to 25 minutes when the first e
 
 The daemon scans visible immediate children at startup. A candidate contains `config.json`, at least one `.safetensors` file, and either `tokenizer.json` or `tiktoken.model` with `tokenizer_config.json`. Discovery checks filenames. Loading the selected model checks whether MLX supports it. Names must be unique after applying IDs. A named profile must match a folder. A command-line model selection replaces the file selection.
 
-Each `[models."FOLDER"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `cache_memory_mb`, `ssd_cache_gb`, `drafting`, `mtp_drafts`, `kv_bits`, `prefill_bits`, `prompt_kernels`, `embedding_storage`, `expert_memory_gb`, `wire_memory`, `keep_warm_seconds`, `keep_warm_on_battery`, `preload` and `model_idle_seconds`. `chat_template` points to a Jinja file for checkpoints whose authors ship Python chat-rendering code instead of a Jinja template. `draft_model` points to a separate MTP drafter folder (such as `Qwen3.8-27B-MTP-4bit`); when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.FOLDER.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table of its folder name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.FOLDER.KEY`. See [the directory example](../getting-started.md#serve-several-models).
+Each `[models."FOLDER"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `memory_cache`, `disk_cache`, `drafting`, `mtp_drafts`, `kv_bits`, `prefill_bits`, `prompt_kernels`, `embedding_storage`, `expert_memory`, `wire_memory`, `keep_warm`, `keep_warm_on_battery`, `preload` and `unload_after`. `chat_template` points to a Jinja file for checkpoints whose authors ship Python chat-rendering code instead of a Jinja template. `draft_model` points to a separate MTP drafter folder (such as `Qwen3.8-27B-MTP-4bit`); when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.FOLDER.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table of its folder name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.FOLDER.KEY`. See [the directory example](../getting-started.md#serve-several-models).
 
 Each value goes through these layers. A later layer wins.
 
@@ -248,12 +304,12 @@ Each value goes through these layers. A later layer wins.
 
 | Event | Result |
 |---|---|
-| `SIGINT` or `SIGTERM` | First signal stops accepting new connections, finishes the running request, writes the newest prompt caches to the SSD within a 15-second deadline, and exits with status 0. A daemon started by hand removes its own socket file if it still owns the path. Under launchd, the socket stays with launchd. A second signal exits at once with status 130 (`SIGINT`) or 143 (`SIGTERM`). |
-| `SIGUSR1` | Stops accepting new connections, stops the running request after its current prefill chunk or token, writes the newest prompt caches to the SSD within a 15-second deadline, and exits with status 0. `oiu unload` sends this when `--timeout` expires (or at once with `--timeout 0`). |
+| `SIGINT` or `SIGTERM` | First signal stops accepting new connections, finishes the running request, writes the newest prompt caches to disk within a 15-second deadline, and exits with status 0. A daemon started by hand removes its own socket file if it still owns the path. Under launchd, the socket stays with launchd. A second signal exits at once with status 130 (`SIGINT`) or 143 (`SIGTERM`). |
+| `SIGUSR1` | Stops accepting new connections, stops the running request after its current prefill chunk or token, writes the newest prompt caches to disk within a 15-second deadline, and exits with status 0. `oiu unload` sends this when `--timeout` expires (or at once with `--timeout 0`). |
 | `SIGHUP` | Reloads settings, API keys, TLS certificates and the model list without dropping active requests. Invalid settings are rejected with one log line and the previous settings stay active. Model-level changes drain any active request and exit cleanly for launchd restart. `oiu reload` sends this signal. |
-| No connection for `idle_seconds`, under launchd | Stops accepting connections, answers the connections it has accepted, writes the newest prompt caches to the SSD within a 15-second deadline, and exits with status 0. |
-| A memory pressure event | Depends on [`memory_guard`](#memory-guard). The daemon moves every prompt cache except the most recent one out of memory, onto the SSD when the SSD cache is on. With [expert streaming](#expert-streaming-expert_memory_gb), it then also frees memory of the experts. A running request does this itself, between two tokens or two parts of its prompt, and then continues. |
-| An exit for critical memory pressure, under launchd | Stops accepting connections, stops the running request after its current prefill chunk or token with a `memory_pressure` error event, answers waiting requests with 503 `memory_pressure`, writes the newest prompt caches to the SSD within a 5-second deadline, and exits with status 0. |
+| No generation for the time in `exit_after`, under launchd | Stops accepting connections, answers the connections it has accepted, writes the newest prompt caches to disk within a 15-second deadline, and exits with status 0. |
+| A memory pressure event | Depends on [`memory_guard`](#memory-guard). The daemon moves every prompt cache except the most recent one out of memory, to the disk cache when that is on. With [expert streaming](#expert-streaming-expert_memory), it then also frees memory of the experts. A running request does this itself, between two tokens or two parts of its prompt, and then continues. |
+| An exit for critical memory pressure, under launchd | Stops accepting connections, stops the running request after its current prefill chunk or token with a `memory_pressure` error event, answers waiting requests with 503 `memory_pressure`, writes the newest prompt caches to disk within a 5-second deadline, and exits with status 0. |
 | A setting is missing or wrong, or the model does not load | Prints `oiu: MESSAGE` and exits with status 1. |
 | Another daemon holds the cache directory, or something answers on the socket of a daemon started by hand | Prints `oiu: MESSAGE` and exits with status 1. |
 | `install` or `uninstall` fails, for example in `launchctl` | Prints `oiu: MESSAGE` and exits with status 1. |
@@ -306,16 +362,16 @@ req=req_4f2a8c19e0b1 request queue=0.00s prompt=20510 reused=19870 prefill=6.10s
 | `finish` | `stop`, `length`, `loop` (the response repeated one block of tokens back to back, and the loop detector stopped it; sent to clients as `length` / `max_tokens` with `oiu_stop_detail`) or `tool_calls`. When the client left during generation, the line ends with `(client left)`. |
 | `drafts` | Only with the MTP head: the guessed tokens the model accepted, and all guessed tokens, copies included. |
 | `copies` | Only when a step checked a copy: the copied tokens the model accepted, and the copied tokens. |
-| `expert_reads` | Only with `expert_memory_gb`: the experts that were read from the SSD, and all experts that the steps used, counted once per layer and step. |
-| `expert_read_gb` | Only with `expert_memory_gb`: the GB of experts that were read. |
-| `cache` | `miss` when nothing was reused. `hit` when the request continues a cache entry. `branch` when the request reuses the start of an entry that another conversation, or an earlier form of this one, still needs, so the request works on a copy. `disk` when the request continues an entry read from the SSD cache. |
+| `expert_reads` | Only with `expert_memory`: the experts that were read from the SSD, and all experts that the steps used, counted once per layer and step. |
+| `expert_read_gb` | Only with `expert_memory`: the GB of experts that were read. |
+| `cache` | `miss` when nothing was reused. `hit` when the request continues a cache entry. `branch` when the request reuses the start of an entry that another conversation, or an earlier form of this one, still needs, so the request works on a copy. `disk` when the request continues an entry read from the disk cache. |
 
 When the client leaves during generation, the counts and times cover the work up to that point.
 
-The SSD cache logs `wrote N prompt caches to the SSD in S s` after it writes entries that no longer fit in memory, and `wrote the prompt caches to the SSD in S s` before an idle exit or a model switch. A failed write or read logs `could not write a prompt cache to the SSD` or `could not read a prompt cache from the SSD`, with the reason. When an entry loads but the MTP head's part of it does not, the daemon logs `could not read the MTP head's cache from the SSD` and continues that conversation without drafts. Such a failure only costs speed. When the model has cache layers the SSD cache cannot store, the daemon logs `the SSD cache cannot store the cache layers of this model, so it is off` at start.
+The disk cache logs `wrote N prompt caches to disk in S s` after it writes entries that no longer fit in memory, and `wrote the prompt caches to disk in S s` before an idle exit or a model switch. A failed write or read logs `could not write a prompt cache to disk` or `could not read a prompt cache from disk`, with the reason. When an entry loads but the MTP head's part of it does not, the daemon logs `could not read the MTP head's cache from disk` and continues that conversation without drafts. Such a failure only costs speed. When the model has cache layers the disk cache cannot store, the daemon logs `the disk cache cannot store the cache layers of this model, so it is off` at start.
 
-Under memory pressure, the daemon logs `memory pressure warning, moving cold prompt caches out of memory` and then `moved N prompt caches out of memory in S s`, which ends with `during a request` when a request was running. Under critical pressure with launchd, it logs `critical memory pressure, stopping the running request and exiting` and `wrote the latest prompt cache to the SSD in S s`. To make room for a request or a long answer, it logs `moved N cached prompts out of memory to stay within the calibrated N tokens` or `moved N cached prompts out of memory to leave G GB for the request`.
+Under memory pressure, the daemon logs `memory pressure warning, moving cold prompt caches out of memory` and then `moved N prompt caches out of memory in S s`, which ends with `during a request` when a request was running. Under critical pressure with launchd, it logs `critical memory pressure, stopping the running request and exiting` and `wrote the latest prompt cache to disk in S s`. To make room for a request or a long answer, it logs `moved N cached prompts out of memory to stay within the calibrated N tokens` or `moved N cached prompts out of memory to leave G GB for the request`.
 
 Other lines report a refused request (`request refused: STATUS CODE: MESSAGE`), a failed request, a client that left while waiting, tool calls the model wrote but that did not parse, and calls to a tool that the request did not declare (`the model called a tool that the request did not declare; passing the call on`). The name of that tool is not logged.
 
-Under launchd, the daemon also logs when it takes over the sockets (`took over the sockets from launchd as MODEL, context window N`), when it exits (`no request for N s, exiting`), and when it drops a connection that the client closed while it waited in the socket's queue.
+Under launchd, the daemon also logs when it takes over the sockets (`took over the sockets from launchd as MODEL, context window N`), when it exits (`no generation for TIME, exiting`), and when it drops a connection that the client closed while it waited in the socket's queue.

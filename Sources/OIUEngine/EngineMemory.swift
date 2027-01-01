@@ -220,7 +220,7 @@ public final class EngineMemoryGovernor {
     let backedTableBytes: Int
     /// Memory held by an optional embedding model (0 when unused).
     private(set) var embeddingModelBytes: Int
-    /// Configured in-memory prompt cache budget (`cache_memory_mb`).
+    /// Configured in-memory prompt cache budget (`memory_cache`).
     private(set) var cacheBudgetBytes: Int
     /// Calibrated resident token ceiling from `oiu calibrate`, or nil without a calibration.
     let residentTokenLimit: Int?

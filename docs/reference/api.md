@@ -207,7 +207,7 @@ Serves the stateless OpenAI Responses API using the same engine, queue, prompt r
 
 ## `POST /v1/embeddings`
 
-Serves OpenAI-compatible embeddings for embedding checkpoints (listed in `/v1/models` with `capabilities.embeddings: true`). Embedding requests share the GPU queue with chat requests so they never run concurrently on the GPU. When memory allows, one embedding model stays loaded alongside the active chat model and unloads on its own `model_idle_seconds` timer; when memory is tight, it replaces the chat model. Chat requests sent to an embedding model, and embedding requests sent to a chat model, receive HTTP 400.
+Serves OpenAI-compatible embeddings for embedding checkpoints (listed in `/v1/models` with `capabilities.embeddings: true`). Embedding requests share the GPU queue with chat requests so they never run concurrently on the GPU. When memory allows, one embedding model stays loaded alongside the active chat model and unloads on its own `unload_after` timer; when memory is tight, it replaces the chat model. Chat requests sent to an embedding model, and embedding requests sent to a chat model, receive HTTP 400.
 
 | Field | Status | Meaning |
 |---|---|---|
@@ -237,7 +237,7 @@ Loads a configured chat or embedding model into memory ahead of the first reques
 
 ### `POST /v1/oiu/unload`
 
-Persists the in-memory prompt cache to the SSD when enabled and drops loaded chat and embedding weights without stopping the daemon.
+Persists the in-memory prompt cache to disk when enabled and drops loaded chat and embedding weights without stopping the daemon.
 
 - Request body: optional JSON object `{"if_idle": true}` (empty body or `{}` defaults to `if_idle: false`).
 - Behaviour: when `if_idle` is `true` and a request is currently running or queued, returns HTTP 409 (`server_busy`) immediately without waiting. When `if_idle` is `false`, waits for active work to finish and then unloads. If no model is loaded, returns `200 OK` with `"model": null`.
@@ -249,7 +249,7 @@ Persists the in-memory prompt cache to the SSD when enabled and drops loaded cha
 
 ### `GET /v1/oiu/metrics`
 
-Exports live daemon state and aggregate operational counters (requests, tokens, cache decisions, SSD bytes read and written by kind, MTP drafts, copies, loop stops, model loads, peak memory, and memory pressure events) without loading model weights or resetting idle timers. Never contains prompt or answer text.
+Exports live daemon state and aggregate operational counters (requests, tokens, cache decisions, disk bytes read and written by kind, MTP drafts, copies, loop stops, model loads, peak memory, and memory pressure events) without loading model weights or resetting idle timers. Never contains prompt or answer text.
 
 - Default response (`200 OK`): Prometheus / OpenMetrics text exposition format (`text/plain; version=0.0.4; charset=utf-8`).
 - JSON response (`Accept: application/json`): returns the structured daemon state and counters JSON snapshot.
