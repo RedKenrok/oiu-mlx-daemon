@@ -538,10 +538,10 @@ public final class PromptCache {
     static let diskLoadOverheadSeconds: Double = 0.03
 
     /// Bytes the entries may use, not counting the most recently used one.
-    let budget: Int
+    private(set) var budget: Int
     /// Where entries go when they leave memory, and where a request looks when no
     /// entry in memory shares as much of its prompt.
-    let disk: DiskCache?
+    private(set) var disk: DiskCache?
     private(set) var entries: [Entry] = []
     /// Entries that left memory and still have to be written to the SSD.
     private var pending: [Entry] = []
@@ -662,6 +662,25 @@ public final class PromptCache {
         }
         entry.materialize()
         if !entries.contains(where: { $0 === entry }) { entries.append(entry) }
+        keepEntriesWithinBudget()
+    }
+
+    /// Changes the memory for older entries, and drops the least recently used ones that no longer fit.
+    func changeBudget(to budget: Int) {
+        self.budget = budget
+        keepEntriesWithinBudget()
+    }
+
+    /// Turns the SSD cache on or off. Entries that wait for their write leave memory when it goes off, and the files stay.
+    func changeDisk(to disk: DiskCache?) {
+        self.disk = disk
+        guard disk == nil, !pending.isEmpty else { return }
+        pending = []
+        Memory.clearCache()
+    }
+
+    /// Drops the least recently used entries while all entries but the newest use more than the budget.
+    private func keepEntriesWithinBudget() {
         entries.sort { $0.lastUse > $1.lastUse }
         var used = 0
         var kept: [Entry] = []

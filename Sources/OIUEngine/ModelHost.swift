@@ -30,6 +30,8 @@ public protocol HostedEngine: AnyObject, Sendable {
     func shrinkExperts() async
     func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void)
     func writePendingToDisk() async
+    /// Changes the sizes of the prompt caches in memory and on disk to those of `configuration`, after the running request.
+    func applyCacheSizes(of configuration: Configuration) async
     func takeDiskIOStats() async -> DiskIOStats
 }
 
@@ -40,6 +42,8 @@ extension HostedEngine {
     public func shrinkExperts() async {}
     /// Default for engines whose experts never leave memory.
     public func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void) { handler(nil) }
+    /// Default for engines without prompt caches.
+    public func applyCacheSizes(of configuration: Configuration) async {}
     /// Default SSD byte counter drain for engines without a disk cache.
     public func takeDiskIOStats() async -> DiskIOStats { DiskIOStats() }
     /// Default exact memory check for test doubles using `memoryPlan` and `shed`.
@@ -86,6 +90,8 @@ public actor ModelHost {
     private var expertMemoryHandler: (@Sendable (ExpertMemoryStatus?) -> Void)?
     private var identifier: String?
     private var loadedConfiguration: Configuration?
+    /// The models as the last reload left them. A request can bring older settings, when it started before that reload.
+    private var reloadedCatalog: ModelCatalog?
     /// One embedding model may stay co-resident alongside the chat model when memory allows.
     private var currentEmbedding: (any HostedEmbeddingEngine)?
     private var embeddingIdentifier: String?
@@ -255,7 +261,27 @@ public actor ModelHost {
         log(
             String(format: "model loaded in %.1f s", started.duration(to: .now).secondsDouble)
                 + " (\(model.resolvedModelID))")
+        await applyReloadedCacheSizes()
         return loaded
+    }
+
+    /// Gives the loaded model the cache sizes of `catalog`, which a reload just read. It waits for the running request.
+    public func applyCacheSizes(of catalog: ModelCatalog) async {
+        reloadedCatalog = catalog
+        await applyReloadedCacheSizes()
+    }
+
+    /// Applies the cache sizes of the last reload when the loaded model has others.
+    private func applyReloadedCacheSizes() async {
+        guard let engine = current, var model = loadedConfiguration,
+            let reloaded = reloadedCatalog?.models.first(where: { $0.resolvedModelID == model.resolvedModelID }),
+            (reloaded.cacheMemoryMB, reloaded.ssdCacheGB) != (model.cacheMemoryMB, model.ssdCacheGB)
+        else { return }
+        model.cacheMemoryMB = reloaded.cacheMemoryMB
+        model.ssdCacheGB = reloaded.ssdCacheGB
+        loadedConfiguration = model
+        await engine.applyCacheSizes(of: model)
+        schedulePendingDiskWrite(for: engine)
     }
 
     /// Loads or reuses one embedding model under the scheduler reservation.

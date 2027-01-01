@@ -729,7 +729,7 @@ public final class Server: Sendable {
     }
 
     /// Applies validated reloaded settings atomically, logs changed setting names (never values),
-    /// trims caches when `cache_memory_mb` shrinks, and drains to exit when model-level settings changed.
+    /// gives the loaded model the new cache sizes, and drains to exit when model-level settings changed.
     func applyReload(
         configuration newConfiguration: Configuration,
         catalog newCatalog: ModelCatalog,
@@ -773,9 +773,8 @@ public final class Server: Sendable {
         if let endpointFile {
             try? EndpointDiscovery.write(for: newConfiguration, to: endpointFile)
         }
-        if newConfiguration.cacheMemoryMB < previous.configuration.cacheMemoryMB {
-            _ = await host.shed()
-        }
+        // A daemon that is about to restart reads the new sizes then.
+        if restartDaemon.isEmpty { await host.applyCacheSizes(of: newCatalog) }
 
         var parts: [String] = []
         if !applied.isEmpty {

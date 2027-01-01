@@ -17,7 +17,7 @@ import Testing
 
 /// Minimal LLMModel that runs chunked prefill through `LLMModel.prepareInChunks` and records each
 /// chunk after a short sleep so tests can cancel or stop prefill mid-segment.
-private final class ChunkCountingLanguageModel: Module, LLMModel, @unchecked Sendable {
+final class ChunkCountingLanguageModel: Module, LLMModel, @unchecked Sendable {
     let vocabularySize = 32
     let chunkDelayMilliseconds: UInt64
     let chunksProcessed = NIOLockedValueBox(0)
@@ -151,7 +151,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
 /// `unload --timeout`, `ExitTimeOut = 120`, and forced exit status codes.
 @Suite(.serialized) struct StoppingTests {
     /// Builds a real `Engine` around `ChunkCountingLanguageModel` with a small prefill chunk size.
-    private static func makeChunkedEngine(
+    static func makeChunkedEngine(
         prefillStepSize: Int = 4, snapshotInterval: Int = 1000, onChunk: (@Sendable (Int) -> Void)? = nil
     ) throws -> (Engine, ChunkCountingLanguageModel, URL) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(

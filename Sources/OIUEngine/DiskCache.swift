@@ -104,7 +104,8 @@ public final class DiskCache {
     let blocksDirectory: URL
     let pointsDirectory: URL
     let fingerprint: String
-    let limit: Int
+    /// The bytes that the files of all models may take together.
+    private(set) var limit: Int
     let blockSize: Int
     let saveArrays: FileSaver
     let index: DiskCacheIndex
@@ -1006,6 +1007,12 @@ public final class DiskCache {
         for url in filesToDelete {
             try? FileManager.default.removeItem(at: url)
         }
+    }
+
+    /// Changes the shared byte budget, and removes the oldest files that no longer fit.
+    func changeLimit(to limit: Int) {
+        self.limit = limit
+        trim()
     }
 
     /// Enforces the shared byte budget across all models using SQLite's running byte total and

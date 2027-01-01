@@ -70,6 +70,8 @@ actor EngineActor {
     let mtpDrafts: Int
     let copyDrafts: Bool
     let kvBits: Int?
+    /// The products that run with 8-bit prompt activations, which decide which saved prompts this engine can use.
+    let int8Prefill: Set<Int8PrefillPath>
     let family: any ModelFamily
     let settings: MLXProcessSettings
 
@@ -93,6 +95,7 @@ actor EngineActor {
         mtpDrafts: Int = 1,
         copyDrafts: Bool = true,
         kvBits: Int? = nil,
+        int8Prefill: Set<Int8PrefillPath> = [],
         family: any ModelFamily = GenericFamily(),
         settings: MLXProcessSettings = .shared
     ) {
@@ -106,6 +109,7 @@ actor EngineActor {
         self.mtpDrafts = mtpDrafts
         self.copyDrafts = copyDrafts
         self.kvBits = kvBits
+        self.int8Prefill = int8Prefill
         self.family = family
         self.settings = settings
     }
@@ -161,6 +165,7 @@ actor EngineActor {
             mtpDrafts: configuration.mtpDrafts,
             copyDrafts: configuration.copyDrafts,
             kvBits: effectiveKVBits,
+            int8Prefill: int8Prefill,
             family: family,
             settings: settings)
     }
@@ -373,6 +378,37 @@ actor EngineActor {
         }
     }
 
+    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns the updated `MemoryFacts`, and whether the SSD cache is on.
+    ///
+    /// The SSD cache changes first, so that entries that no longer fit in memory can move to it.
+    func applyCacheSizes(of configuration: Configuration) async -> (facts: MemoryFacts, hasDiskCache: Bool) {
+        await withExclusiveTurn {
+            let limit = configuration.ssdCacheGB * 1_000_000_000
+            if limit == 0 {
+                cache.changeDisk(to: nil)
+            } else if let disk = cache.disk {
+                if disk.limit != limit { disk.changeLimit(to: limit) }
+            } else {
+                do {
+                    let disk = try await Engine.openDiskCache(
+                        configuration, modelDirectory: URL(fileURLWithPath: configuration.model), container: container,
+                        hasLoadedDrafter: drafter != nil, effectiveKVBits: kvBits, int8Prefill: int8Prefill)
+                    cache.changeDisk(to: disk)
+                } catch {
+                    log("could not turn the SSD cache on: \(error)", category: .cache)
+                }
+            }
+            let budget = configuration.cacheMemoryMB * 1024 * 1024
+            if cache.budget != budget {
+                cache.changeBudget(to: budget)
+                memoryGovernor.changeCacheBudget(to: budget)
+                // Before the warm-up has measured the model, the size of the pool would be a guess.
+                if memoryGovernor.residentModelBytes > 0 { memoryGovernor.applyBufferCacheLimit(to: settings) }
+            }
+            return (memoryGovernor.facts(from: cache), cache.disk != nil)
+        }
+    }
+
     /// Drains accumulated SSD cache read and write byte counts split by kind from the underlying `DiskCache`.
     func takeDiskIOStats() -> DiskIOStats {
         cache.disk?.takeIOStats() ?? DiskIOStats()
@@ -427,8 +463,9 @@ public final class Engine: Sendable {
     let prefillStepSize: Int
     /// Bytes of lookup tables that stay in the checkpoint file rather than GPU memory.
     public let backedTableBytes: Int
-    /// Whether this engine has an active SSD cache.
-    public let hasDiskCache: Bool
+    /// Whether this engine has an active SSD cache. A reload can turn it on and off.
+    public var hasDiskCache: Bool { diskCacheIsOn.withLockedValue { $0 } }
+    private let diskCacheIsOn: NIOLockedValueBox<Bool>
     /// Whether this engine loaded a compatible MTP drafter.
     public let hasDrafter: Bool
     /// Effective KV cache quantization bit width (`8` when enabled and supported by the loaded model, else `nil`).
@@ -487,7 +524,7 @@ public final class Engine: Sendable {
         self.sampling = sampling
         self.prefillStepSize = prefillStepSize
         self.backedTableBytes = backedTableBytes
-        self.hasDiskCache = hasDiskCache
+        self.diskCacheIsOn = NIOLockedValueBox(hasDiskCache)
         self.hasDrafter = hasDrafter
         self.kvBits = kvBits
         self.keepWarmWindow = keepWarmWindowOverride ?? .seconds(max(0, keepWarmSeconds))
@@ -590,6 +627,13 @@ public final class Engine: Sendable {
     /// Computes the cache reuse and memory plan for `prompt` without mutating cache state.
     public func memoryPlan(for prompt: RenderedPrompt, key: String?) async -> PromptCache.Plan {
         await runtime.memoryPlan(for: prompt, key: key)
+    }
+
+    /// Gives the loaded model the cache sizes of `configuration`, after the running request.
+    public func applyCacheSizes(of configuration: Configuration) async {
+        let (facts, hasDiskCache) = await runtime.applyCacheSizes(of: configuration)
+        diskCacheIsOn.withLockedValue { $0 = hasDiskCache }
+        publish(facts)
     }
 
     /// Writes any evicted prompt cache entries that are queued for the SSD.
