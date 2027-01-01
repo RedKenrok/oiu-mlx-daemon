@@ -213,19 +213,21 @@ public struct SettingDescriptor: Sendable {
         SettingDescriptor(
             key: "model", flag: "model", valueType: .string(allowEmpty: true), defaultDisplay: "none",
             defaultValue: { "" }, scopes: [.global], group: .basic, reloadBehavior: .restartDaemon,
-            purpose: "Path to one MLX checkpoint folder, with config.json, weights and tokenizer.",
-            placeholderOverride: "DIR"),
+            purpose:
+                "Path to one MLX checkpoint folder, or OWNER/NAME of an entry of the Hugging Face cache in models_directory.",
+            placeholderOverride: "DIR|OWNER/NAME"),
         SettingDescriptor(
             key: "models_directory", flag: "models-directory", valueType: .string(allowEmpty: true),
             defaultDisplay: "`~/Models` when `model` is unset",
             defaultValue: { Configuration.defaultModelsDirectory }, scopes: [.global], group: .basic,
             reloadBehavior: .restartDaemon,
-            purpose: "Parent directory of MLX checkpoints, used when model is unset.",
+            purpose:
+                "Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset.",
             placeholderOverride: "DIR"),
         SettingDescriptor(
             key: "model_id", flag: "model-id", valueType: .string(allowEmpty: false), defaultDisplay: "none",
             defaultValue: { "" }, scopes: [.global, .profile], group: .basic, reloadBehavior: .restartDaemon,
-            purpose: "Alias listed by /v1/models instead of the checkpoint folder name.",
+            purpose: "Alias listed by /v1/models instead of the name of the checkpoint.",
             placeholderOverride: "NAME"),
         SettingDescriptor(
             key: "context_window", flag: "context-window", valueType: .int(min: 1, max: nil),
@@ -461,11 +463,11 @@ public struct SettingDescriptor: Sendable {
         SettingDescriptor(
             key: "chat_template", flag: nil, valueType: .string(allowEmpty: false), defaultDisplay: "none",
             defaultValue: { "" }, scopes: [.profile], group: .basic, reloadBehavior: .restartDaemon,
-            purpose: "Path to a Jinja chat template file for a checkpoint that ships none."),
+            purpose: "Path to a Jinja chat template file. It replaces the template of the checkpoint."),
         SettingDescriptor(
             key: "draft_model", flag: nil, valueType: .string(allowEmpty: false), defaultDisplay: "none",
             defaultValue: { "" }, scopes: [.profile], group: .tuning, reloadBehavior: .restartDaemon,
-            purpose: "Path to a separate MTP drafter checkpoint folder."),
+            purpose: "Path to a separate MTP drafter checkpoint folder, or its OWNER/NAME in the Hugging Face cache."),
     ]
 
     /// Lookup table keyed by canonical `key`.

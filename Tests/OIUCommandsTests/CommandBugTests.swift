@@ -205,7 +205,7 @@ struct CommandBugTests {
         let modelDir = directory.appendingPathComponent("model")
         try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "weights.safetensors"] {
-            try Data("{}".utf8).write(to: modelDir.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appendingPathComponent(file))
         }
         let programDir = directory.appendingPathComponent("bin")
         try FileManager.default.createDirectory(at: programDir, withIntermediateDirectories: true)
@@ -286,7 +286,7 @@ struct CommandBugTests {
         let modelDir = directory.appendingPathComponent("model")
         try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "weights.safetensors"] {
-            try Data("{}".utf8).write(to: modelDir.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appendingPathComponent(file))
         }
         let configFile = directory.appendingPathComponent("config.toml")
         let original = "model = \"\(modelDir.path)\"\n"
@@ -352,7 +352,7 @@ struct CommandBugTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let folder = root.appendingPathComponent("TestTiktoken")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent("config.json"))
         try Data().write(to: folder.appendingPathComponent("model.safetensors"))
 
         var lines: [String] = []
@@ -557,7 +557,7 @@ struct CommandBugTests {
         let modelDir = directory.appendingPathComponent("ModelA")
         try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "model.safetensors"] {
-            try Data("{}".utf8).write(to: modelDir.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appendingPathComponent(file))
         }
         var config = Configuration()
         config.model = modelDir.path

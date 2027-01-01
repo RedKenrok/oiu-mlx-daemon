@@ -151,9 +151,7 @@ extension Commands {
         let catalog = try ModelCatalog(configuration)
         let targetModel: Configuration
         if let requested = options.model {
-            guard let found = catalog.model(named: requested) else {
-                throw ConfigurationError(message: "unknown model: \(requested)")
-            }
+            let found = try catalog.requiredModel(named: requested)
             guard !catalog.capabilities(for: found).embeddings else {
                 throw ConfigurationError(message: "cannot benchmark embedding model: \(found.resolvedModelID)")
             }

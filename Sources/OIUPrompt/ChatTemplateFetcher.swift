@@ -5,7 +5,7 @@ import OIUConfig
 
 /// Fetches a published Jinja chat template for a checkpoint whose authors ship Python chat-rendering code instead of a Jinja template.
 ///
-/// The daemon itself never downloads files from the network. The user runs `oiu models template NAME` explicitly once, which reads `base_model` from `README.md`, downloads only a `.jinja` file from Hugging Face, saves it outside the checkpoint directory so other tools see the checkpoint unchanged, and sets `models.FOLDER.chat_template`.
+/// The daemon itself never downloads files from the network. The user runs `oiu models template NAME` explicitly once, which reads `base_model` from `README.md`, downloads only a `.jinja` file from Hugging Face, saves it outside the checkpoint directory so other tools see the checkpoint unchanged, and sets `models.NAME.chat_template`.
 public enum ChatTemplateFetcher {
     /// Injectable network fetch closure so tests verify Hugging Face discovery and saving offline.
     public typealias DataFetcher = @Sendable (URL) async throws -> (data: Data, statusCode: Int)
@@ -146,16 +146,7 @@ public enum ChatTemplateFetcher {
     }
 
     /// Validates a Hugging Face repository ID (`owner/repo`) so it cannot inject path segments or URL components.
-    public static func isValidRepositoryID(_ value: String) -> Bool {
-        let parts = value.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2 else { return false }
-        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
-        for part in parts {
-            guard !part.isEmpty, part != ".", part != ".." else { return false }
-            guard part.unicodeScalars.allSatisfy({ allowed.contains($0) }) else { return false }
-        }
-        return true
-    }
+    public static func isValidRepositoryID(_ value: String) -> Bool { CheckpointName.isRepository(value) }
 
     /// Validates a git commit hash (7 to 64 lowercase or uppercase hex characters).
     static func isValidCommitHash(_ value: String) -> Bool {
@@ -176,7 +167,7 @@ public enum ChatTemplateFetcher {
         guard let base = baseModel(in: directory) else {
             throw ConfigurationError(
                 message:
-                    "cannot find base_model in \(directory.appendingPathComponent("README.md").path). Pass --from OWNER/REPO or set models.\(model.folderName).chat_template to a Jinja file"
+                    "cannot find base_model in \(directory.appendingPathComponent("README.md").path). Pass --from OWNER/REPO or set models.\(model.settingsName).chat_template to a Jinja file"
             )
         }
         return base
@@ -213,18 +204,18 @@ public enum ChatTemplateFetcher {
     }
 
     /// Builds the guidance message shown in errors and `oiu status` when a checkpoint lacks a Jinja chat template.
-    public static func missingTemplateMessage(for directory: URL, modelName: String, folderName: String) -> String {
+    public static func missingTemplateMessage(for directory: URL, modelName: String, settingsName: String) -> String {
         if let base = baseModel(in: directory) {
             return
-                "This model has no chat template. Its authors render chats with Python code, which oiu does not run. Run `oiu models template \(modelName)` to download the Jinja template that \(base) publishes, or set `models.\(folderName).chat_template`."
+                "This model has no chat template. Its authors render chats with Python code, which oiu does not run. Run `oiu models template \(modelName)` to download the Jinja template that \(base) publishes, or set `models.\(settingsName).chat_template`."
         }
         return
-            "This model has no chat template. Its authors render chats with Python code, which oiu does not run. Set `models.\(folderName).chat_template` to a Jinja template file."
+            "This model has no chat template. Its authors render chats with Python code, which oiu does not run. Set `models.\(settingsName).chat_template` to a Jinja template file."
     }
 
     /// Downloads `chat_template.jinja` from a pinned commit of the checkpoint's `base_model` (or explicit `--from`
     /// repository), stores the template and its `.meta.json` sidecar outside the checkpoint directory, and records
-    /// `models.FOLDER.chat_template` in `settingsFile`.
+    /// `models.NAME.chat_template` in `settingsFile`.
     public static func fetch(
         for model: Configuration,
         settingsFile: URL,
@@ -311,7 +302,9 @@ public enum ChatTemplateFetcher {
         // Save outside the checkpoint folder so oMLX and other tools see the checkpoint untouched.
         let templatesDirectory = settingsFile.deletingLastPathComponent().appendingPathComponent(
             "templates", isDirectory: true)
-        let destination = templatesDirectory.appendingPathComponent("\(model.folderName).jinja")
+        // The full name keeps the templates of two owners apart, and `--` takes the place of the slash as in the Hugging Face cache.
+        let fileName = model.name.fullName.replacingOccurrences(of: "/", with: "--")
+        let destination = templatesDirectory.appendingPathComponent("\(fileName).jinja")
         let metadataPath = destination.path + ".meta.json"
         let previousDigest = (try? Data(contentsOf: destination)).map(sha256Hex(of:))
         let changeStatus: String
@@ -332,7 +325,7 @@ public enum ChatTemplateFetcher {
             withJSONObject: metadataPayload, options: [.prettyPrinted, .sortedKeys])
         try PrivateFile.write(metadataData, to: metadataPath)
 
-        let settingKey = "models.\(model.folderName).chat_template"
+        let settingKey = "models.\(model.settingsName).chat_template"
         try Settings.edit(file: settingsFile, arguments: [settingKey, destination.path], unset: false)
         return FetchResult(
             model: model.resolvedModelID,

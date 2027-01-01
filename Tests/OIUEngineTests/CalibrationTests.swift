@@ -104,11 +104,11 @@ struct CalibrationTests {
         try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(atPath: directory) }
         try Calibration.Record(contextWindow: 90_112, largestPrompt: 98_304, workingSetBytes: 26_800_000_000)
-            .save(folder: "Qwen4", cacheDirectory: directory)
+            .save(name: "Qwen4", cacheDirectory: directory)
         try Calibration.Record(contextWindow: 65_536, largestPrompt: 73_728, workingSetBytes: 26_800_000_000)
-            .save(folder: "Other", cacheDirectory: directory)
+            .save(name: "Other", cacheDirectory: directory)
         try Calibration.Record(contextWindow: 81_920, largestPrompt: 90_112, workingSetBytes: 26_800_000_000)
-            .save(folder: "Qwen4", cacheDirectory: directory)
+            .save(name: "Qwen4", cacheDirectory: directory)
         let records = Calibration.Record.load(cacheDirectory: directory)
         #expect(records.count == 2)
         #expect(records["Qwen4"]?.contextWindow == 81_920)
@@ -244,7 +244,7 @@ struct CalibrationTests {
         for memory in [ExpertMemory.automatic, .atMost(.megabytes(4500)), .all] {
             let record = Calibration.Record(
                 contextWindow: 65_536, largestPrompt: 70_000, workingSetBytes: 24_000_000_000, expertMemory: memory)
-            try record.save(folder: "Model", cacheDirectory: directory.path)
+            try record.save(name: "Model", cacheDirectory: directory.path)
             #expect(Calibration.Record.load(cacheDirectory: directory.path)["Model"]?.expertMemory == memory)
         }
     }

@@ -57,7 +57,10 @@ public struct Settings {
             func absolute(_ path: String) -> String {
                 URL(fileURLWithPath: path, relativeTo: base).standardizedFileURL.path
             }
-            if !resolved.model.isEmpty { resolved.model = absolute(resolved.model) }
+            if !resolved.model.isEmpty, CheckpointName(setting: resolved.model) == nil {
+                resolved.model = absolute(resolved.model)
+            }
+            resolved.searchDirectory = absolute(resolved.searchDirectory)
             resolved.modelsDirectory = resolved.modelsDirectory.map(absolute)
             resolved.cacheDirectory = absolute(resolved.cacheDirectory)
             resolved.socket = absolute(resolved.socket)
@@ -89,14 +92,14 @@ public struct Settings {
     /// everyday options are easy to find and a stored flag cannot silently mask an edit.
     public func report(key requested: String?, describe: Bool) throws -> [[String: Any]] {
         let profiles = stored["models"] as? [String: [String: Any]] ?? [:]
-        let catalog = (try? ModelCatalog(configuration))?.models ?? []
+        let catalog = try? ModelCatalog(configuration)
         let globalDescriptors = SettingDescriptor.all.filter { !$0.scopes.isDisjoint(with: [.global, .tls, .http]) }
         var keys =
             globalDescriptors.filter { $0.group == .basic }.map(\.key)
             + globalDescriptors.filter { $0.group == .tuning }.map(\.key)
         let effective = ["model_id", "context_window", "temperature", "draft_model", "chat_template"]
-        for folder in Set(profiles.keys).union(catalog.map(\.folderName)).sorted() {
-            let model = catalog.first { $0.folderName == folder }
+        for folder in Set(profiles.keys).union(catalog?.models.map(\.settingsName) ?? []).sorted() {
+            let model = catalog?.models.first { $0.settingsName == folder }
             var fields = Set(profiles[folder]?.keys.map { $0 } ?? []).union(model == nil ? [] : effective)
             // The global row shows the default of the Mac, so a model with another default needs its own row.
             if model?.sources["prefill_step_size"] == "large dense model" { fields.insert("prefill_step_size") }
@@ -118,7 +121,7 @@ public struct Settings {
             }
             var row: [String: Any] = ["key": key, "group": descriptor.group.rawValue]
             if describe || requested != nil { row["description"] = descriptor.purpose }
-            if let profile, let model = catalog.first(where: { $0.folderName == profile.folder }),
+            if let profile, let model = catalog?.model(table: profile.folder),
                 let (value, source) = describeEffective(name, of: model)
             {
                 row["value"] = value
@@ -159,14 +162,19 @@ public struct Settings {
             }
             if key == "tls.port", configuration.tls == nil { row["value"] = "" }
             if key == "http.port", configuration.http == nil { row["value"] = "" }
-            if key == "models_directory", !configuration.model.isEmpty { row["value"] = "" }
+            if key == "models_directory", !configuration.model.isEmpty,
+                CheckpointName(setting: configuration.model) == nil
+            {
+                row["value"] = ""
+            }
             return row
         }
     }
 
     /// The value a checkpoint really gets after profiles, flags and its own files, with a readable source.
     func describeEffective(_ name: String, of model: Configuration) -> (Any, String)? {
-        let profile = "\(file.path) [models.\(OrderedJSON.string(model.folderName).serialized)]"
+        let table = model.settingsSources[name] ?? model.settingsName
+        let profile = "\(file.path) [models.\(OrderedJSON.string(table).serialized)]"
         /// Translate the resolver's source names into the place the user can edit.
         func place(_ source: String?) -> String {
             switch source {
@@ -183,7 +191,10 @@ public struct Settings {
         }
         switch name {
         case "model_id":
-            return (model.resolvedModelID, model.modelID == nil ? "folder name" : profile)
+            return (
+                model.resolvedModelID,
+                model.modelID != nil ? profile : model.name.owner == nil ? "folder name" : "repository name"
+            )
         case "context_window":
             return (model.contextWindow, place(model.sources[name]))
         case "temperature":
@@ -316,6 +327,7 @@ public struct Settings {
             let source = String(decoding: originalData, as: UTF8.self)
             var text = source
             var touchedModelKeys = false
+            var tablesToSet: Set<String> = []
             var iterator = arguments.makeIterator()
             while let key = iterator.next() {
                 let profile = profileKey(key)
@@ -330,6 +342,7 @@ public struct Settings {
                 var literal: String?
                 if !unset, let input = iterator.next() {
                     literal = try descriptor.valueType.tomlLiteral(for: input, key: key)
+                    if let profile { tablesToSet.insert(profile.folder) }
                 }
                 text = try replacing(key, with: literal, in: text)
             }
@@ -337,15 +350,20 @@ public struct Settings {
             let resolved = try Configuration.resolve(values: values, flags: [:])
             // Always validate every per-model profile setting even in single-model mode so `settings set`
             // never saves a value that `serve` refuses on the next start.
-            for (folderName, profileSettings) in resolved.profiles {
-                try ModelCatalog.validateProfileSettings(folderName: folderName, settings: profileSettings)
+            for (table, profileSettings) in resolved.profiles {
+                try ModelCatalog.validateProfileSettings(table: table, settings: profileSettings)
             }
             // Only run model directory discovery when the edit touches model selection or per-model profiles,
             // so an empty ~/Models folder never blocks unrelated edits such as `exit_after`.
             if touchedModelKeys, let directory = resolved.modelsDirectory,
                 values["models_directory"] != nil || manager.fileExists(atPath: directory)
             {
-                _ = try ModelCatalog(resolved)
+                let catalog = try ModelCatalog(resolved)
+                // The daemon only warns about such a table, but here the name is most likely a typing mistake.
+                for table in tablesToSet.sorted() {
+                    guard let reason = catalog.unappliedTables[table] else { continue }
+                    throw ConfigurationError(message: "cannot set models.\(table): \(reason)")
+                }
             }
             if existed, text == source {
                 return false

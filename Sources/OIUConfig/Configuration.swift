@@ -11,12 +11,25 @@ public enum EmbeddingStorageMode: String, Sendable, Equatable {
 
 /// The daemon reads ~/.config/oiu/config.toml unless --config names another file. Flags take precedence.
 public struct Configuration: Sendable {
-    /// The directory with config.json, the weights and the tokenizer.
+    /// The directory with config.json, the weights and the tokenizer, or `OWNER/NAME` until `ModelCatalog` has looked that up in `searchDirectory`.
     public var model: String = ""
     public var modelsDirectory: String?
+    /// The folder in which `OWNER/NAME` in `model` and `draft_model` is looked up. It is the `models_directory`, also when `model` selects one model of it.
+    public var searchDirectory = Configuration.expand(Configuration.defaultModelsDirectory)
+    /// The name that discovery found. The path of a snapshot ends in a commit, so the name cannot always come from there.
+    var checkpointName: CheckpointName?
+    /// The `[models."NAME"]` table that applies to this checkpoint, or nil without one.
+    var settingsTable: String?
+    /// The table that each setting of this checkpoint comes from, by key, because the file can have one table under its short name and one under its full name.
+    var settingsSources: [String: String] = [:]
+    /// The name for clients without an alias, when it is not the short name.
+    var listedName: String?
+    /// The names that lead to this checkpoint when the catalog holds several, without those that another checkpoint has.
+    var routedNames: [String]?
+    /// What `ModelCatalog` could not apply to this model, for the log and `oiu doctor`.
+    var warnings: [String] = []
     public var profiles: [String: [String: String]] = [:]
-    /// An optional alias that /v1/models lists instead of the folder name. Requests may
-    /// still use the folder name, or its lowercase spelling that older versions listed.
+    /// An optional alias that /v1/models lists instead of the name of the checkpoint. Requests may still use the other names.
     public var modelID: String?
     /// An optional path to a Jinja chat template file for a checkpoint that ships no template.
     public var chatTemplate: String?
@@ -182,22 +195,29 @@ public struct Configuration: Sendable {
     /// Discovery looks here when the settings name neither a model nor a directory.
     public static let defaultModelsDirectory = "~/Models"
 
-    /// The exact folder name of the checkpoint, which is its name for clients unless an alias is set.
-    public var folderName: String {
-        URL(fileURLWithPath: Configuration.expand(model)).lastPathComponent
+    /// The short name and the owner of the checkpoint.
+    public var name: CheckpointName {
+        checkpointName ?? CheckpointName(path: model)
+    }
+
+    /// The name of the `[models."NAME"]` table for settings of this checkpoint: the one that the file has, or else the full name, because a second owner does not change that one.
+    public var settingsName: String {
+        settingsTable ?? name.fullName
     }
 
     /// The one name /v1/models lists for this checkpoint.
     public var resolvedModelID: String {
-        modelID ?? folderName
+        modelID ?? listedName ?? name.shortName
     }
 
-    /// Every name a request may use. The lowercase folder name keeps clients working
-    /// that saved the names older versions listed.
+    /// Every name a request may use. The lowercase names are for clients that save names in lower case.
     public var acceptedNames: [String] {
+        if let routedNames { return routedNames }
         var names: [String] = []
-        for name in [modelID, folderName, folderName.lowercased()] {
-            if let name, !name.isEmpty, !names.contains(name) { names.append(name) }
+        for candidate in [
+            modelID, name.shortName, name.shortName.lowercased(), name.fullName, name.fullName.lowercased(),
+        ] {
+            if let candidate, !candidate.isEmpty, !names.contains(candidate) { names.append(candidate) }
         }
         return names
     }
@@ -452,6 +472,11 @@ public struct Configuration: Sendable {
         configuration.model = string("model").map(expand) ?? ""
         configuration.modelsDirectory = string("models_directory").map(expand)
         configuration.modelID = string("model_id")
+        // `values` no longer holds the directory of the file when a flag selects a model, but that model can still be in there.
+        if let directory = flags["models_directory"] ?? file["models_directory"].map({ "\($0)" }) {
+            configuration.searchDirectory = expand(directory)
+        }
+        if CheckpointName(setting: configuration.model) != nil { configuration.modelsDirectory = nil }
         if configuration.modelsDirectory != nil {
             guard configuration.model.isEmpty, configuration.modelID == nil else {
                 throw ConfigurationError(message: "choose models_directory or a single model with an optional model_id")
@@ -459,14 +484,14 @@ public struct Configuration: Sendable {
         } else if configuration.model.isEmpty {
             guard configuration.modelID == nil else {
                 throw ConfigurationError(
-                    message: "model_id needs model. In a directory, set models.\"FOLDER\".model_id instead")
+                    message: "model_id needs model. In a directory, set models.\"NAME\".model_id instead")
             }
             configuration.modelsDirectory = expand(defaultModelsDirectory)
         }
         // A single model may have a profile too, so moving a checkpoint into a directory keeps its settings.
         if let profiles = values["models"] {
             guard let tables = profiles as? [String: [String: Any]] else {
-                throw ConfigurationError(message: "models must contain one table per directory name")
+                throw ConfigurationError(message: "models must contain one table per model name")
             }
             for (name, table) in tables.sorted(by: { $0.key < $1.key }) {
                 for key in table.keys.sorted() where !knownProfileKeys.contains(key) {
@@ -653,7 +678,9 @@ public struct Configuration: Sendable {
         }
 
         if old.model != new.model { record("model") }
-        if old.modelsDirectory != new.modelsDirectory { record("models_directory") }
+        if old.modelsDirectory != new.modelsDirectory || old.searchDirectory != new.searchDirectory {
+            record("models_directory")
+        }
         if old.modelID != new.modelID { record("model_id") }
         if old.contextWindow != new.contextWindow { record("context_window") }
         if old.maxOutputTokens != new.maxOutputTokens { record("max_output_tokens") }

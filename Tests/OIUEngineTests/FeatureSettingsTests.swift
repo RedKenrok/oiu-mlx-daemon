@@ -18,10 +18,29 @@ struct FeatureSettingsTests {
             let folder = root.appendingPathComponent(name)
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             for file in ["config.json", "tokenizer.json", "model.safetensors"] {
-                try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+                try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent(file))
             }
         }
         return root
+    }
+
+    /// mlx-swift-lm knows some models only by their name, which the path of a snapshot does not end in.
+    @Test(arguments: ["%@", "models--owner--%@/snapshots/0123abcd"])
+    func recognizesModelsByName(layout: String) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        /// The configuration for a model with this name and type in the layout under test.
+        func configuration(_ name: String, type: String) throws -> ModelConfiguration {
+            let folder = root.appendingPathComponent(String(format: layout, name))
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(#"{"model_type":"\#(type)"}"#.utf8).write(to: folder.appendingPathComponent("config.json"))
+            return Engine.modelConfiguration(directory: folder)
+        }
+        #expect(
+            try configuration("DeepSeek-R1-Distill-Qwen-7B-4bit", type: "qwen2").reasoningConfig == .alwaysOnThinking)
+        #expect(try configuration("LFM2.5-8B-A1B-4bit", type: "lfm2_moe").reasoningConfig != nil)
+        #expect(try configuration("LFM2.5-8B-A1B-Base-4bit", type: "lfm2_moe").reasoningConfig == nil)
+        #expect(try configuration("Qwen2.5-7B-4bit", type: "qwen2").reasoningConfig == nil)
     }
 
     /// Checks defaults, global TOML values, per-model profile overrides, and CLI flag precedence.
@@ -347,7 +366,8 @@ struct FeatureSettingsTests {
         #expect(Engine.hasMTPHead(small))
 
         // Unsafe mtp_file traversal in config.json is ignored in favor of the safe default.
-        try Data("{\"mtp_file\":\"../escape.safetensors\"}".utf8).write(to: small.appendingPathComponent("config.json"))
+        try Data(#"{"model_type":"llama","mtp_file":"../escape.safetensors"}"#.utf8).write(
+            to: small.appendingPathComponent("config.json"))
         #expect(Engine.auxiliaryMTPFile(in: small) == "optiq/mtp.safetensors")
 
         // Configured draft_model overrides the checkpoint's own head, and `drafting` without `mtp` turns both off.
@@ -599,26 +619,28 @@ struct FeatureSettingsTests {
         }
     }
 
-    /// Mistral 5 drafts with its head only when a setting asks for drafts of the model.
-    @Test func mistralDraftsWithItsHeadOnlyOnRequest() throws {
-        let root = try Self.makeDirectory()
-        defer { try? FileManager.default.removeItem(at: root) }
-        try Data(#"{"model_type":"mistral_large5"}"#.utf8).write(
-            to: root.appendingPathComponent("SmallModel/config.json"))
-        let configFile = root.appendingPathComponent("config.toml")
-        for (settings, flags, small, large) in [
-            ("", [String](), ["copy"], ["mtp", "copy"]),
-            ("[models.\"SmallModel\"]\ndrafting = \"all\"\n", [], ["mtp", "copy"], ["mtp", "copy"]),
-            ("[models.\"SmallModel\"]\ndraft_model = \"/drafter\"\n", [], ["mtp", "copy"], ["mtp", "copy"]),
-            ("", ["--drafting", "mtp"], ["mtp"], ["mtp"]),
-        ] {
-            try Data("models_directory = \"\(root.path)\"\n\(settings)".utf8).write(to: configFile)
-            let catalog = try ModelCatalog(
-                try Configuration.load(arguments: ["--config", configFile.path] + flags))
-            #expect(catalog.model(named: "SmallModel")?.drafting == small, "\(settings) \(flags)")
-            #expect(catalog.model(named: "LargeModel")?.drafting == large, "\(settings) \(flags)")
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// Mistral 5 drafts with its head only when a setting asks for drafts of the model. Discovery skips the model in a build that cannot load it.
+        @Test func mistralDraftsWithItsHeadOnlyOnRequest() throws {
+            let root = try Self.makeDirectory()
+            defer { try? FileManager.default.removeItem(at: root) }
+            try Data(#"{"model_type":"mistral_large5"}"#.utf8).write(
+                to: root.appendingPathComponent("SmallModel/config.json"))
+            let configFile = root.appendingPathComponent("config.toml")
+            for (settings, flags, small, large) in [
+                ("", [String](), ["copy"], ["mtp", "copy"]),
+                ("[models.\"SmallModel\"]\ndrafting = \"all\"\n", [], ["mtp", "copy"], ["mtp", "copy"]),
+                ("[models.\"SmallModel\"]\ndraft_model = \"/drafter\"\n", [], ["mtp", "copy"], ["mtp", "copy"]),
+                ("", ["--drafting", "mtp"], ["mtp"], ["mtp"]),
+            ] {
+                try Data("models_directory = \"\(root.path)\"\n\(settings)".utf8).write(to: configFile)
+                let catalog = try ModelCatalog(
+                    try Configuration.load(arguments: ["--config", configFile.path] + flags))
+                #expect(catalog.model(named: "SmallModel")?.drafting == small, "\(settings) \(flags)")
+                #expect(catalog.model(named: "LargeModel")?.drafting == large, "\(settings) \(flags)")
+            }
         }
-    }
+    #endif
 
     /// A number for `kv_bits` wins over `auto`, a profile can go back to `auto`, and `oiu settings` shows the number that each model gets.
     @Test func numbersWinOverAutomaticKVBits() throws {

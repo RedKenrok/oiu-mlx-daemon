@@ -181,7 +181,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
         let folder = root.appendingPathComponent("models/Alpha")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "model.safetensors"] {
-            try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent(file))
         }
         var configuration = Configuration()
         configuration.modelsDirectory = root.appendingPathComponent("models").path
@@ -496,8 +496,8 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
         defer { try? FileManager.default.removeItem(at: directory) }
         let modelDir = directory.appending(path: "model")
         try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: modelDir.appending(path: "config.json"))
-        try Data("{}".utf8).write(to: modelDir.appending(path: "tokenizer.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appending(path: "config.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appending(path: "tokenizer.json"))
         try Data().write(to: modelDir.appending(path: "weights.safetensors"))
 
         let source = directory.appending(path: "oiu-bin")

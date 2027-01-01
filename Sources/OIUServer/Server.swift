@@ -454,7 +454,7 @@ public final class Server: Sendable {
         if let endpointFile {
             try? EndpointDiscovery.write(for: configuration, to: endpointFile)
         }
-        for warning in catalog.memoryCacheWarnings() { log(warning, category: .config) }
+        for warning in catalog.warnings + catalog.memoryCacheWarnings() { log(warning, category: .config) }
         // The stream keeps every event. Keeping only the newest could let a warning replace a
         // critical event that the watcher has not read yet.
         let (pressureEvents, pressureContinuation) = AsyncStream<MemoryPressureLevel>.makeStream()
@@ -775,7 +775,7 @@ public final class Server: Sendable {
         if let endpointFile {
             try? EndpointDiscovery.write(for: newConfiguration, to: endpointFile)
         }
-        for warning in newCatalog.memoryCacheWarnings() { log(warning, category: .config) }
+        for warning in newCatalog.warnings + newCatalog.memoryCacheWarnings() { log(warning, category: .config) }
         // A daemon that is about to restart reads the new sizes then.
         if restartDaemon.isEmpty {
             await host.applyCacheSizes(

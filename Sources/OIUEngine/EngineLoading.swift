@@ -201,7 +201,8 @@ extension Engine {
             try prepared
             ?? PromptRenderer(
                 modelDirectory: directory, tokenizer: promptTokenizer, chatTemplate: configuration.chatTemplate,
-                modelName: configuration.resolvedModelID, cacheDirectory: cacheDirectory)
+                modelName: configuration.resolvedModelID, settingsName: configuration.settingsName,
+                cacheDirectory: cacheDirectory)
         log("model family: \(renderer.family.identifier)", category: .engine)
         let int8Prefill = resolveInt8Prefill(requested: configuration.prefillBits == 8, family: renderer.family)
         applyPromptKernels(
@@ -471,11 +472,19 @@ extension Engine {
 
     /// What mlx-swift-lm needs to load `directory`: where its lookup tables stay, and how much memory its
     /// routed experts may take (`expertMemoryBytes`, nil when they never leave memory).
+    ///
+    /// Some models do not say themselves that they reason, such as DeepSeek-R1, and mlx-swift-lm knows them by their name. It takes the last two parts of the path as the name, which are `snapshots/COMMIT` for an entry of the Hugging Face cache. So the lookup happens here, with the name of the entry.
     static func modelConfiguration(
         directory: URL, embeddingStorage mode: EmbeddingStorageMode = .auto, expertMemoryBytes: Int? = nil
     ) -> ModelConfiguration {
         var configuration = ModelConfiguration(
             directory: directory, embeddingStorage: embeddingStorage(for: directory, mode: mode))
+        let name = CheckpointName(path: directory.path).fullName
+        let values = (try? Data(contentsOf: directory.appendingPathComponent("config.json")))
+            .flatMap { try? JSONSerialization.jsonObject(with: $0, options: .json5Allowed) as? [String: Any] }
+        let type = values?["model_type"] as? String ?? ""
+        configuration.toolCallFormat = ChatConventionsRegistry.shared.toolCallFormat(modelId: name, modelType: type)
+        configuration.reasoningConfig = ChatConventionsRegistry.shared.reasoningConfig(modelId: name, modelType: type)
         if let expertMemoryBytes {
             #if OIU_REQUIRED_PATCHES_ONLY
                 log(

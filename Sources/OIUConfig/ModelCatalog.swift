@@ -1,67 +1,163 @@
 import Foundation
 import OIUProtocol
 
-/// Scan once so discovery and request routing agree until the next daemon start.
+/// Scan once so discovery and request routing agree until the next scan.
 public struct ModelCatalog: Sendable {
     public let models: [Configuration]
+    /// The checkpoints in the directory that oiu does not serve, each with its reason.
+    public let skipped: [DiscoveredModel]
+    /// The names that fit more than one model, with the full names that a request can use instead.
+    public let ambiguousNames: [String: [String]]
+    /// The `[models."NAME"]` tables that apply to no model, each with the reason. The user did not cause this when the folder is a cache that other programs share, so it does not stop the daemon.
+    public let unappliedTables: [String: String]
     private let modelCapabilities: [String: ModelCapabilities]
 
-    /// Use the exact folder name for configuration and, unless an alias is set, for clients.
+    /// Finds the models, applies their settings and decides which names lead to them.
     public init(_ configuration: Configuration) throws {
-        let resolvedModels: [Configuration]
+        var resolvedModels: [Configuration] = []
+        var skipped: [DiscoveredModel] = []
+        var unappliedTables: [String: String] = [:]
         if let path = configuration.modelsDirectory {
-            let root = URL(fileURLWithPath: path)
-            let folders: [URL]
-            do {
-                folders = try FileManager.default.contentsOfDirectory(
-                    at: root, includingPropertiesForKeys: [.isDirectoryKey], options: .skipsHiddenFiles)
-            } catch {
-                throw Self.nothingFound(in: path)
-            }
-            var found: [Configuration] = []
-            var remaining = Set(configuration.profiles.keys)
-            for folder in folders.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
-                let name = folder.lastPathComponent
-                let settings = configuration.profiles[name] ?? [:]
-                remaining.remove(name)
-                guard let enabled = Bool(settings["enabled"] ?? "true") else {
-                    throw ConfigurationError(message: "models.\(name).enabled must be true or false")
-                }
-                if !enabled { continue }
-                guard Self.isCheckpoint(folder) else {
-                    if !settings.isEmpty { throw ConfigurationError(message: "incomplete checkpoint: \(folder.path)") }
-                    continue
-                }
+            guard let discovered = try? ModelDiscovery.models(in: path) else { throw Self.nothingFound(in: path) }
+            skipped = discovered.filter { $0.skipReason != nil }
+            let usable = discovered.filter { $0.skipReason == nil }
+            let assigned = try Self.assignTables(
+                configuration.profiles, to: usable.map(\.name), skipped: skipped)
+            unappliedTables = assigned.unapplied
+            for (found, table) in zip(usable, assigned.tables) where table.isEnabled {
                 var model = configuration
-                model.model = folder.path
+                model.model = found.path
                 model.modelsDirectory = nil
-                found.append(try Self.configure(model, folder: folder))
+                resolvedModels.append(
+                    try Self.configure(
+                        model, folder: URL(fileURLWithPath: found.path), name: found.name, table: table))
             }
-            if let missing = remaining.sorted().first {
-                throw ConfigurationError(message: "missing model folder: \(missing)")
-            }
-            guard !found.isEmpty else { throw Self.nothingFound(in: path) }
-            // A name that could select two checkpoints would make routing depend on the folder order.
-            var owners: [String: String] = [:]
-            for model in found {
-                for name in model.acceptedNames {
-                    if let other = owners[name], other != model.folderName {
-                        throw ConfigurationError(
-                            message: "ambiguous model name \(name): it matches \(other) and \(model.folderName)")
-                    }
-                    owners[name] = model.folderName
-                }
-            }
-            resolvedModels = found
+            guard !resolvedModels.isEmpty else { throw Self.nothingFound(in: path, skipped: skipped) }
         } else {
-            resolvedModels = [try Self.configure(configuration, folder: URL(fileURLWithPath: configuration.model))]
+            var model = configuration
+            if let name = CheckpointName(setting: configuration.model) {
+                model.model = try ModelDiscovery.folder(
+                    of: name, in: configuration.searchDirectory, needsTokenizer: true
+                ).path
+            }
+            resolvedModels = [try Self.configure(model, folder: URL(fileURLWithPath: model.model))]
         }
+        ambiguousNames = try Self.assignNames(to: &resolvedModels)
         models = resolvedModels
+        self.skipped = skipped
+        self.unappliedTables = unappliedTables
         var capabilitiesMap: [String: ModelCapabilities] = [:]
         for model in resolvedModels {
             capabilitiesMap[model.resolvedModelID] = Self.capabilities(for: model)
         }
         modelCapabilities = capabilitiesMap
+    }
+
+    /// The settings for one model, from its `[models."NAME"]` tables.
+    struct SettingsTable {
+        /// The name of the table, or nil when the file has none for this model.
+        var name: String?
+        /// The values by key.
+        var settings: [String: String] = [:]
+        /// The name of the table that each value comes from, by key. The file can have a table for both names.
+        var sources: [String: String] = [:]
+        /// Whether the user left the model on.
+        var isEnabled = true
+
+        /// Takes the table with the full name and the one with the short name. The full name is the more exact one, so its values win.
+        init(name: CheckpointName, full: [String: String]?, short: [String: String]?) throws {
+            self.name = full != nil ? name.fullName : short != nil ? name.shortName : nil
+            settings = (short ?? [:]).merging(full ?? [:]) { $1 }
+            sources = settings.keys.reduce(into: [:]) { $0[$1] = full?[$1] != nil ? name.fullName : name.shortName }
+            guard let isEnabled = Bool(settings["enabled"] ?? "true") else {
+                throw ConfigurationError(message: "models.\(sources["enabled"] ?? "").enabled must be true or false")
+            }
+            self.isEnabled = isEnabled
+        }
+    }
+
+    /// Finds the table of each model in `names`, and the reason for each table that fits none.
+    ///
+    /// A full name always fits one model. A short name fits when only one model has it that is still on, so a user can turn off one of two owners and keep the short name for the other.
+    private static func assignTables(
+        _ profiles: [String: [String: String]], to names: [CheckpointName], skipped: [DiscoveredModel]
+    ) throws -> (tables: [SettingsTable], unapplied: [String: String]) {
+        var tables = try names.map { try SettingsTable(name: $0, full: profiles[$0.fullName], short: nil) }
+        var unapplied: [String: String] = [:]
+        let fullNames = Set(names.map(\.fullName))
+        for (table, settings) in profiles where !fullNames.contains(table) {
+            let named = names.indices.filter { names[$0].shortName == table }
+            let fitting = named.filter { tables[$0].isEnabled }
+            if fitting.count == 1, let index = fitting.first {
+                tables[index] = try SettingsTable(
+                    name: names[index], full: profiles[names[index].fullName], short: settings)
+            } else if fitting.count > 1 {
+                let owners = fitting.map { names[$0].fullName }.joined(separator: " and ")
+                unapplied[table] = "the name fits \(owners), so use the full name"
+            } else if settings == ["enabled": "false"],
+                !named.isEmpty || skipped.contains(where: { [$0.name.fullName, $0.name.shortName].contains(table) })
+            {
+                // The user wants this model off, and it is.
+                continue
+            } else if !named.isEmpty {
+                let owners = named.map { names[$0].fullName }.joined(separator: " and ")
+                unapplied[table] = "enabled = false turns off \(owners)"
+            } else if let model = skipped.first(where: { [$0.name.fullName, $0.name.shortName].contains(table) }) {
+                unapplied[table] = "oiu does not serve this model (\(model.skipReason ?? ""))"
+            } else {
+                unapplied[table] = "no model has this name"
+            }
+        }
+        return (tables, unapplied)
+    }
+
+    /// Decides which names lead to each model, and returns the names that fit several.
+    ///
+    /// Aliases come first, then full names, short names and lowercase names. A plain folder has no owner, so its short name is its full name, and wins over the short name of a cache entry. Two names that the user chose, an alias or a plain folder, must not clash, because the routing would then depend on the order. A cache entry can appear at any time, so it gives way and keeps its full name.
+    private static func assignNames(to models: inout [Configuration]) throws -> [String: [String]] {
+        let levels: [(Configuration) -> [String]] = [
+            { $0.modelID.map { [$0] } ?? [] },
+            { [$0.name.fullName] },
+            { [$0.name.shortName] },
+            { [$0.name.fullName.lowercased(), $0.name.shortName.lowercased()] },
+        ]
+        var holders: [String: Int] = [:]
+        var ambiguous: [String: [String]] = [:]
+        for names in levels {
+            var claims: [String: [Int]] = [:]
+            for index in models.indices {
+                for name in Set(names(models[index])) { claims[name, default: []].append(index) }
+            }
+            for (name, claimants) in claims.sorted(by: { $0.key < $1.key }) where ambiguous[name] == nil {
+                let all = Set(claimants + (holders[name].map { [$0] } ?? [])).sorted()
+                let chosen = all.filter { models[$0].name.owner == nil || models[$0].modelID == name }
+                if chosen.count > 1 {
+                    throw ConfigurationError(
+                        message:
+                            "ambiguous model name \(name): it matches \(chosen.map { models[$0].name.fullName }.joined(separator: " and "))"
+                    )
+                }
+                guard holders[name] == nil else { continue }
+                if claimants.count == 1 {
+                    holders[name] = claimants[0]
+                } else {
+                    ambiguous[name] = claimants.map { models[$0].name.fullName }.sorted()
+                }
+            }
+        }
+        for index in models.indices {
+            let model = models[index]
+            models[index].routedNames = model.acceptedNames.filter { holders[$0] == index }
+            if holders[model.name.shortName] != index { models[index].listedName = model.name.fullName }
+        }
+        return ambiguous
+    }
+
+    /// What the log and `oiu doctor` report about tables and settings that do not apply.
+    public var warnings: [String] {
+        unappliedTables.sorted { $0.key < $1.key }.map { table, reason in
+            "the settings in [models.\(OrderedJSON.string(table).serialized)] do not apply: \(reason)"
+        } + models.flatMap(\.warnings)
     }
 
     /// Returns the cached startup capabilities snapshot for `model`.
@@ -79,16 +175,18 @@ public struct ModelCatalog: Sendable {
     }
 
     /// Name the searched path and the fix, because a new user may not know discovery exists.
-    public static func nothingFound(in path: String) -> ConfigurationError {
-        ConfigurationError(
+    public static func nothingFound(in path: String, skipped: [DiscoveredModel] = []) -> ConfigurationError {
+        let reasons = skipped.map { "\($0.name.fullName) (\($0.skipReason ?? ""))" }.joined(separator: ", ")
+        return ConfigurationError(
             message:
                 "no enabled MLX checkpoints in \(path). Put a checkpoint folder there, or run: oiu settings set models_directory DIR"
+                + (reasons.isEmpty ? "" : ". Skipped: \(reasons)")
         )
     }
 
     /// Validates all per-model profile settings through `SettingDescriptor` without touching the filesystem.
     /// Shared by `Settings.edit`, `ModelCatalog.configure`, `install`, `doctor`, and `serve`.
-    public static func validateProfileSettings(folderName name: String, settings: [String: String]) throws {
+    public static func validateProfileSettings(table name: String, settings: [String: String]) throws {
         for (key, value) in settings {
             guard let descriptor = SettingDescriptor.descriptor(for: key, isProfile: true) else {
                 throw ConfigurationError(message: "invalid setting models.\(name).\(key)")
@@ -97,12 +195,29 @@ public struct ModelCatalog: Sendable {
         }
     }
 
-    /// Apply the checkpoint's profile, cap the context window and record where each value came from.
+    /// Applies the tables in `base` to the checkpoint in `folder`, for a model that the user selected by its path or name.
     public static func configure(_ base: Configuration, folder: URL) throws -> Configuration {
+        let name = CheckpointName(path: folder.path)
+        let table = try SettingsTable(
+            name: name, full: base.profiles[name.fullName],
+            short: name.owner == nil ? nil : base.profiles[name.shortName])
+        return try configure(base, folder: folder, name: name, table: table)
+    }
+
+    /// Apply the checkpoint's profile, cap the context window and record where each value came from.
+    private static func configure(
+        _ base: Configuration, folder: URL, name checkpointName: CheckpointName, table: SettingsTable
+    ) throws -> Configuration {
         var model = base
-        let name = folder.lastPathComponent
-        let settings = base.profiles[name] ?? [:]
-        try validateProfileSettings(folderName: name, settings: settings)
+        model.checkpointName = checkpointName
+        model.settingsTable = table.name
+        model.settingsSources = table.sources
+        let settings = table.settings
+        /// The full key of a setting, with the table that it comes from, for a message about its value.
+        func fullKey(_ key: String) -> String { "models.\(table.sources[key] ?? model.settingsName).\(key)" }
+        for (key, value) in settings {
+            try validateProfileSettings(table: table.sources[key] ?? model.settingsName, settings: [key: value])
+        }
         model.profiles = [:]
         if model.modelID == nil, let alias = settings["model_id"] {
             model.modelID = alias
@@ -112,8 +227,16 @@ public struct ModelCatalog: Sendable {
             model.sources["chat_template"] = "profile"
         }
         if let draftPath = settings["draft_model"] {
-            model.draftModel = Configuration.expand(draftPath)
-            model.sources["draft_model"] = "profile"
+            do {
+                model.draftModel =
+                    try CheckpointName(setting: draftPath).map {
+                        try ModelDiscovery.folder(of: $0, in: base.searchDirectory, needsTokenizer: false).path
+                    } ?? Configuration.expand(draftPath)
+                model.sources["draft_model"] = "profile"
+            } catch {
+                // The model also works without its draft model, which another program can remove from a shared cache.
+                model.warnings.append("\(fullKey("draft_model")) does not apply: \(error)")
+            }
         }
         let fields: [String: WritableKeyPath<Configuration, Int>] = [
             "context_window": \.contextWindow, "max_output_tokens": \.maxOutputTokens,
@@ -186,7 +309,7 @@ public struct ModelCatalog: Sendable {
             }
             if key == "drafting" {
                 let methods = try Configuration.parseAllowedList(
-                    value, allowed: Configuration.allDraftingMethods, key: "models.\(name).drafting")
+                    value, allowed: Configuration.allDraftingMethods, key: fullKey(key))
                 if base.sources[key] != "flag" {
                     model.drafting = methods
                     model.sources[key] = "profile"
@@ -195,7 +318,7 @@ public struct ModelCatalog: Sendable {
             }
             if key == "prompt_kernels" {
                 let kernels = try Configuration.parseAllowedList(
-                    value, allowed: Configuration.allPromptKernels, key: "models.\(name).prompt_kernels")
+                    value, allowed: Configuration.allPromptKernels, key: fullKey(key))
                 if base.sources[key] != "flag" {
                     model.promptKernels = kernels
                     model.sources[key] = "profile"
@@ -218,7 +341,7 @@ public struct ModelCatalog: Sendable {
         guard model.exitAfter >= model.unloadAfter else {
             throw ConfigurationError(
                 message:
-                    "exit_after (\(model.exitAfter)) must be at least models.\(name).unload_after (\(model.unloadAfter))"
+                    "exit_after (\(model.exitAfter)) must be at least \(fullKey("unload_after")) (\(model.unloadAfter))"
             )
         }
         // The declared limit is what the model was trained for. It says nothing about
@@ -326,9 +449,25 @@ public struct ModelCatalog: Sendable {
         return number.map(\.intValue).flatMap { $0 > 0 ? $0 : nil }
     }
 
-    /// Requests may use the alias, the folder name or its lowercase spelling.
+    /// The model that a request means with `name`, or nil when no model or more than one has that name.
     public func model(named name: String) -> Configuration? {
         models.first { $0.acceptedNames.contains(name) }
+    }
+
+    /// The model that a command means with `name`, or an error that says what is wrong with the name.
+    public func requiredModel(named name: String) throws -> Configuration {
+        if let model = model(named: name) { return model }
+        if let names = ambiguousNames[name] {
+            throw ConfigurationError(
+                message: "the name \(name) fits more than one model, use one of: \(names.joined(separator: ", "))")
+        }
+        throw ConfigurationError(message: "unknown model: \(name)")
+    }
+
+    /// The model to which the settings in `[models."table"]` belong.
+    public func model(table: String) -> Configuration? {
+        models.first { $0.settingsName == table } ?? models.first { $0.name.fullName == table }
+            ?? models.first { $0.name.shortName == table && $0.acceptedNames.contains(table) }
     }
 
     /// Whether `folder` contains a supported tokenizer definition (`tokenizer.json` or `tiktoken.model`).
@@ -338,11 +477,9 @@ public struct ModelCatalog: Sendable {
             || fileManager.fileExists(atPath: folder.appendingPathComponent("tiktoken.model").path)
     }
 
-    /// Directory discovery must work without reading model weights into memory.
+    /// Whether `folder` has `config.json`, a tokenizer and every weight file. This reads no weights.
     public static func isCheckpoint(_ folder: URL) -> Bool {
-        guard let files = try? FileManager.default.contentsOfDirectory(atPath: folder.path) else { return false }
-        return files.contains("config.json") && hasSupportedTokenizerFiles(in: folder)
-            && files.contains { $0.hasSuffix(".safetensors") }
+        ModelDiscovery.missingPart(of: folder) == nil
     }
 
     /// Resolves where a checkpoint's MTP drafter comes from without loading weights.

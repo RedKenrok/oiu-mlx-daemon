@@ -103,7 +103,7 @@ struct TestDaemon {
         let folder = root.appendingPathComponent("models/Alpha")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "model.safetensors"] {
-            try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent(file))
         }
         var configuration = Configuration()
         configuration.modelsDirectory = root.appendingPathComponent("models").path

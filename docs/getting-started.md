@@ -94,7 +94,7 @@ temperature = 0.2
 enabled = false
 ```
 
-By default, each eligible folder appears under its exact folder name. A `model_id` in its table sets an alias, which `/v1/models` lists instead. Requests may use the alias, the folder name or the folder name in lower case. A table only holds the settings that differ from the global ones. Without a `temperature`, each checkpoint uses its own `generation_config.json`. A context window above the checkpoint's declared limit is lowered to that limit. Use the exact folder name in the table header. Quote names containing dots. Disable any checkpoint that would be too large for this Mac. The daemon lists available models without loading their weights. A chat request chooses a model by ID. Changing models saves the previous prompt caches when disk caching is enabled, releases the old weights and loads the requested model. Switching takes time. All models share one queue.
+By default, a plain folder appears under its folder name. A model from the Hugging Face cache appears under its repository name. A `model_id` in its table sets an alias, which `/v1/models` lists instead. Requests may use the alias or the name, also in lower case. `models_directory` may also be a Hugging Face cache, such as `~/.cache/huggingface/hub`, where `hf download` puts its models. Those have an owner as well ([names](reference/configuration.md#names)). `oiu models` lists the models, and those that oiu skips with the reason. A table only holds the settings that differ from the global ones. Without a `temperature`, each checkpoint uses its own `generation_config.json`. A context window above the checkpoint's declared limit is lowered to that limit. Use the exact name in the table header, and put quotes around it. Disable any checkpoint that would be too large for this Mac. The daemon lists available models without loading their weights. A chat request chooses a model by ID. Changing models saves the previous prompt caches when disk caching is enabled, releases the old weights and loads the requested model. Switching takes time. All models share one queue.
 
 ```sh
 oiu models --config ~/.config/oiu/config.toml
@@ -103,7 +103,7 @@ oiu settings set 'models.Qwen3.5-4B-OptiQ-4bit.context_window' 32768 --config ~/
 oiu settings get 'models.Qwen3.5-4B-OptiQ-4bit.temperature' --config ~/.config/oiu/config.toml
 ```
 
-`oiu settings` shows the value each checkpoint really gets and where it came from, for example `temperature = 0.7 (generation_config.json)` or `draft_model = .../optiq/mtp.safetensors (checkpoint (optiq/mtp.safetensors))`. Runtime features such as `drafting`, `mtp_drafts`, `embedding_storage`, `wire_memory`, `keep_warm` and `disk_cache` can also be configured both globally and per model in `[models."FOLDER"]` or with `oiu settings set`. To pair a model with a separate MTP drafter folder instead of its own head, set `models."FOLDER".draft_model`:
+`oiu settings` shows the value each checkpoint really gets and where it came from, for example `temperature = 0.7 (generation_config.json)` or `draft_model = .../optiq/mtp.safetensors (checkpoint (optiq/mtp.safetensors))`. Runtime features such as `drafting`, `mtp_drafts`, `embedding_storage`, `wire_memory`, `keep_warm` and `disk_cache` can also be configured both globally and per model in `[models."NAME"]` or with `oiu settings set`. To pair a model with a separate MTP drafter folder instead of its own head, set `models."NAME".draft_model`:
 
 ```sh
 oiu settings set 'models.Qwen3.8-27B-OptiQ-4bit.draft_model' ~/Models/Qwen3.8-27B-MTP-4bit
@@ -132,12 +132,12 @@ Some checkpoints ship `tiktoken.model` instead of `tokenizer.json`, and render c
 
 oiu uses the first chat template that it finds:
 
-1. The file that `models."FOLDER".chat_template` names in your settings
+1. The file that `models."NAME".chat_template` names in your settings
 2. `chat_template.jinja` in the checkpoint
 3. `chat_template` in `tokenizer_config.json`
 4. `tokenizer-compat/chat_template.jinja` in the checkpoint
 
-Qwen publishes the last one for programs that do not run its Python code, so a recent download of Qwen4 needs no extra step. oiu takes only the template from that folder. `oiu settings get models.FOLDER.chat_template` shows which file is in use.
+Qwen publishes the last one for programs that do not run its Python code, so a recent download of Qwen4 needs no extra step. oiu takes only the template from that folder. `oiu settings get models.NAME.chat_template` shows which file is in use.
 
 The daemon itself never downloads files from the network. When a checkpoint has none of these templates, such as an older download of Qwen4, run:
 
@@ -145,7 +145,7 @@ The daemon itself never downloads files from the network. When a checkpoint has 
 oiu models template MODEL_NAME
 ```
 
-This reads `base_model` from the checkpoint's `README.md`, prints the Hugging Face repository and asks before downloading (pass `--from OWNER/REPO` to choose a repository explicitly, or `--yes` to skip the prompt). It pins the download to the commit returned by the tree API, saves only `chat_template.jinja` plus a `.meta.json` sidecar (commit hash and SHA-256) into `~/.config/oiu/templates/` (leaving the checkpoint folder unchanged), and sets `models."FOLDER".chat_template` in your settings file. `oiu settings get models.FOLDER.chat_template` displays both the commit and SHA-256, and re-running the command reports whether the template changed. You can also point `models."FOLDER".chat_template` at any local Jinja file of your own.
+This reads `base_model` from the checkpoint's `README.md`, prints the Hugging Face repository and asks before downloading (pass `--from OWNER/REPO` to choose a repository explicitly, or `--yes` to skip the prompt). It pins the download to the commit returned by the tree API, saves only `chat_template.jinja` plus a `.meta.json` sidecar (commit hash and SHA-256) into `~/.config/oiu/templates/` (leaving the checkpoint folder unchanged), and sets `models."NAME".chat_template` in your settings file. `oiu settings get models.NAME.chat_template` displays both the commit and SHA-256, and re-running the command reports whether the template changed. You can also point `models."NAME".chat_template` at any local Jinja file of your own.
 
 In directory mode, adding a new checkpoint folder under `models_directory` makes it available on the next `/v1/models` call or request without restarting the daemon or unloading the active model. For settings edits, run `oiu reload` (or `oiu settings set`, which reloads a running LaunchAgent automatically). For an installed service after rebuilding `oiu`, run `oiu install` from the new build to replace the saved binary. Check the service with `oiu status`. To free the model's memory now, run `oiu unload`: the next request starts it again. Then run `uio models refresh local` after connecting the provider below.
 
