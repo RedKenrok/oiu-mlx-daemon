@@ -776,7 +776,15 @@ public final class Server: Sendable {
         }
         for warning in newCatalog.memoryCacheWarnings() { log(warning, category: .config) }
         // A daemon that is about to restart reads the new sizes then.
-        if restartDaemon.isEmpty { await host.applyCacheSizes(of: newCatalog) }
+        if restartDaemon.isEmpty {
+            await host.applyCacheSizes(
+                of: newCatalog,
+                onStart: { self.idleMonitor.generationStarted() },
+                onFinish: { writtenStats in
+                    self.state.recordCounters { $0.recordDiskIO(writtenStats) }
+                    self.idleMonitor.generationFinished()
+                })
+        }
 
         var parts: [String] = []
         if !applied.isEmpty {

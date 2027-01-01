@@ -19,6 +19,9 @@ final class Gate: Sendable {
         opened.withLockedValue { $0 = true }
     }
 
+    /// Whether the gate is open.
+    var isOpen: Bool { opened.withLockedValue { $0 } }
+
     /// Waits until the gate opens or the task is cancelled.
     func wait() async throws {
         while !opened.withLockedValue({ $0 }) {
@@ -233,8 +236,8 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
         pendingWritesStopped.withLockedValue { $0 = true }
     }
 
-    /// Records that keep-warm ticks were stopped (no-op on the fake engine).
-    func stopKeepingWarm() {}
+    /// Does nothing, because the fake engine has no ticks and no caches to resize.
+    func beginUnload() {}
 
     /// Records a persist call and writes `cache` until `deadline` when configured.
     func persist(until deadline: ContinuousClock.Instant? = nil) async {

@@ -152,7 +152,8 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
 @Suite(.serialized) struct StoppingTests {
     /// Builds a real `Engine` around `ChunkCountingLanguageModel` with a small prefill chunk size.
     static func makeChunkedEngine(
-        prefillStepSize: Int = 4, snapshotInterval: Int = 1000, onChunk: (@Sendable (Int) -> Void)? = nil
+        prefillStepSize: Int = 4, snapshotInterval: Int = 1000, disk: sending DiskCache? = nil,
+        onChunk: (@Sendable (Int) -> Void)? = nil
     ) throws -> (Engine, ChunkCountingLanguageModel, URL) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "oiu-chunk-test-\(UUID().uuidString)")
@@ -171,7 +172,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
         let engine = Engine(
             container: container, renderer: renderer, sampling: SamplingDefaults(modelDirectory: directory),
             prefillStepSize: prefillStepSize, cacheBudget: 16 * 1024 * 1024, snapshotInterval: snapshotInterval,
-            keepWarm: .zero)
+            disk: disk, diskCacheFingerprint: "chunked-engine", keepWarm: .zero)
         return (engine, model, directory)
     }
 

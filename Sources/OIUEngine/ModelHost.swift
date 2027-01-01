@@ -21,7 +21,8 @@ public protocol HostedEngine: AnyObject, Sendable {
     ) async throws -> GenerationSummary
     func requestStop(reason: EngineStopReason)
     func stopPendingWrites()
-    func stopKeepingWarm()
+    /// Tells the engine that the model is leaving memory, before its caches are written. It stops keep-warm ticks, and new cache sizes no longer apply.
+    func beginUnload()
     func persist(until deadline: ContinuousClock.Instant?) async
     func shed(includingLatest: Bool, reason: String?) async -> Int
     /// Asks for memory without waiting. The running request frees it between two of its steps.
@@ -30,8 +31,8 @@ public protocol HostedEngine: AnyObject, Sendable {
     func shrinkExperts() async
     func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void)
     func writePendingToDisk() async
-    /// Changes the sizes of the prompt caches in memory and on disk to those of `configuration`, after the running request.
-    func applyCacheSizes(of configuration: Configuration) async
+    /// Changes the sizes of the prompt caches in memory and on disk to those of `configuration`, after the running request. Returns whether the disk cache has its new size. It changes nothing after `beginUnload`.
+    func applyCacheSizes(of configuration: Configuration) async -> Bool
     func takeDiskIOStats() async -> DiskIOStats
 }
 
@@ -43,7 +44,7 @@ extension HostedEngine {
     /// Default for engines whose experts never leave memory.
     public func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void) { handler(nil) }
     /// Default for engines without prompt caches.
-    public func applyCacheSizes(of configuration: Configuration) async {}
+    public func applyCacheSizes(of configuration: Configuration) async -> Bool { true }
     /// Default disk byte counter drain for engines without a disk cache.
     public func takeDiskIOStats() async -> DiskIOStats { DiskIOStats() }
     /// Default exact memory check for test doubles using `memoryPlan` and `shed`.
@@ -109,6 +110,8 @@ public actor ModelHost {
     private var stopReason: EngineStopReason?
     /// Tracks the background SSD write of evicted caches so unloads and exits wait for it.
     private var pendingDiskWriteTask: Task<Void, Never>?
+    /// The last change of the cache sizes. Changes run one after another, and an unload waits for them.
+    private var cacheSizeChange: Task<Void, Never>?
 
     /// Creates a ModelHost backed by `MLXProcessSettings.shared`, `Engine.load`, and `EmbeddingEngine.load`.
     public init(
@@ -221,18 +224,7 @@ public actor ModelHost {
         try Task.checkCancellation()
         if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
         if identifier == model.resolvedModelID, let current { return current }
-        if current != nil {
-            current?.stopKeepingWarm()
-            let deadline = ContinuousClock.now.advanced(by: switchWriteBudget)
-            await persist(until: deadline)
-            current = nil
-            identifier = nil
-            loadedConfiguration = nil
-            // A background read of a file-backed table keeps the table mapped until the read
-            // ends. Waiting for it means the next model loads without the old table in memory.
-            await waitForPagePrefetchesIfAvailable()
-            await restoreLimits()
-        }
+        if current != nil { await unloadChatModelOnly(until: .now.advanced(by: switchWriteBudget)) }
         try Task.checkCancellation()
         if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
         let started: ContinuousClock.Instant = .now
@@ -259,27 +251,55 @@ public actor ModelHost {
         log(
             String(format: "model loaded in %.1f s", started.duration(to: .now).secondsDouble)
                 + " (\(model.resolvedModelID))")
-        await applyReloadedCacheSizes()
+        await changeCacheSizes()
         return loaded
     }
 
-    /// Gives the loaded model the cache sizes of `catalog`, which a reload just read. It waits for the running request.
-    public func applyCacheSizes(of catalog: ModelCatalog) async {
+    /// Gives the loaded model the cache sizes of `catalog`, which a reload just read. It waits for the running request. When the sizes differ, `onStart` runs before the change, and `onFinish` after the conversations that no longer fit in memory are written. `onFinish` gets the bytes that the disk cache read and wrote since they were last counted.
+    public func applyCacheSizes(
+        of catalog: ModelCatalog,
+        onStart: (@Sendable () -> Void)? = nil,
+        onFinish: (@Sendable (DiskIOStats) -> Void)? = nil
+    ) async {
         reloadedCatalog = catalog
-        await applyReloadedCacheSizes()
+        await changeCacheSizes(onStart: onStart, onFinish: onFinish)
+    }
+
+    /// Applies the cache sizes of the last reload after the changes that still run. Otherwise a second reload compares its sizes with those from before the first.
+    private func changeCacheSizes(
+        onStart: (@Sendable () -> Void)? = nil, onFinish: (@Sendable (DiskIOStats) -> Void)? = nil
+    ) async {
+        let previous = cacheSizeChange
+        let change = Task {
+            await previous?.value
+            await applyReloadedCacheSizes(onStart: onStart, onFinish: onFinish)
+        }
+        cacheSizeChange = change
+        await change.value
     }
 
     /// Applies the cache sizes of the last reload when the loaded model has others.
-    private func applyReloadedCacheSizes() async {
+    private func applyReloadedCacheSizes(
+        onStart: (@Sendable () -> Void)?, onFinish: (@Sendable (DiskIOStats) -> Void)?
+    ) async {
         guard let engine = current, var model = loadedConfiguration,
             let reloaded = reloadedCatalog?.models.first(where: { $0.resolvedModelID == model.resolvedModelID }),
             (reloaded.memoryCache, reloaded.diskCache) != (model.memoryCache, model.diskCache)
         else { return }
         model.memoryCache = reloaded.memoryCache
         model.diskCache = reloaded.diskCache
-        loadedConfiguration = model
-        await engine.applyCacheSizes(of: model)
-        schedulePendingDiskWrite(for: engine)
+        // Before the change, because conversations that it moves out of memory wait for their write from that moment.
+        onStart?()
+        let hasNewDiskSize = await engine.applyCacheSizes(of: model)
+        guard engine === current else {
+            onFinish?(DiskIOStats())
+            return
+        }
+        loadedConfiguration?.memoryCache = model.memoryCache
+        // With the old size, the next reload still sees a difference and tries again.
+        if hasNewDiskSize { loadedConfiguration?.diskCache = model.diskCache }
+        // Also without a disk cache, because the one that was just turned off can have bytes that are not counted yet.
+        startPendingDiskWrite(for: engine, onFinish: onFinish)
     }
 
     /// Loads or reuses one embedding model under the scheduler reservation.
@@ -308,7 +328,7 @@ public actor ModelHost {
             if let available = availableMemoryBytes(model.memoryGuard),
                 !MemoryBudget.fits(neededBytes: estimatedWeightBytes, available: available)
             {
-                _ = await unloadChatModelOnly(until: ContinuousClock.now.advanced(by: switchWriteBudget))
+                await unloadChatModelOnly(until: ContinuousClock.now.advanced(by: switchWriteBudget))
             }
         }
         try Task.checkCancellation()
@@ -329,17 +349,24 @@ public actor ModelHost {
     }
 
     /// Unloads only the chat model (leaving any co-resident embedding model intact) when switching away.
-    @discardableResult
-    private func unloadChatModelOnly(until deadline: ContinuousClock.Instant) async -> String? {
-        guard let loadedID = identifier, let engine = current else { return nil }
-        engine.stopKeepingWarm()
+    private func unloadChatModelOnly(until deadline: ContinuousClock.Instant) async {
+        await releaseChatModel(until: deadline)
+        await restoreLimits()
+    }
+
+    /// Writes the prompt caches of the chat model until `deadline` and lets go of the model. The caller restores the limits of MLX.
+    private func releaseChatModel(until deadline: ContinuousClock.Instant) async {
+        guard let engine = current else { return }
+        engine.beginUnload()
+        // A change that already runs must end first, because it can set a limit of MLX.
+        await cacheSizeChange?.value
         await persist(until: deadline)
         current = nil
         identifier = nil
         loadedConfiguration = nil
+        // A background read of a file-backed table keeps the table mapped until the read
+        // ends. Waiting for it means the next model loads without the old table in memory.
         await waitForPagePrefetchesIfAvailable()
-        await restoreLimits()
-        return loadedID
     }
 
     /// Persists prompt caches and drops all loaded models (chat and embedding) so weights and wired
@@ -351,15 +378,7 @@ public actor ModelHost {
         // A renderer keeps the text of recent conversations, so it goes away as well.
         prepared = nil
         guard hadChat != nil || hadEmbedding != nil else { return nil }
-        if let engine = current {
-            engine.stopKeepingWarm()
-            let writeDeadline = deadline ?? ContinuousClock.now.advanced(by: switchWriteBudget)
-            await persist(until: writeDeadline)
-            current = nil
-            identifier = nil
-            loadedConfiguration = nil
-            await waitForPagePrefetchesIfAvailable()
-        }
+        await releaseChatModel(until: deadline ?? .now.advanced(by: switchWriteBudget))
         if currentEmbedding != nil {
             currentEmbedding = nil
             embeddingIdentifier = nil
@@ -370,19 +389,26 @@ public actor ModelHost {
         return hadChat ?? hadEmbedding
     }
 
-    /// Schedules a tracked SSD write for evicted prompt caches after a request completes.
+    /// Schedules a tracked SSD write for evicted prompt caches after a request completes. `onFinish` gets the bytes that the disk cache read and wrote since they were last counted.
     public func schedulePendingDiskWrite(
         for hosted: any HostedEngine,
         onStart: (@Sendable () -> Void)? = nil,
-        onFinish: (@Sendable () -> Void)? = nil
+        onFinish: (@Sendable (DiskIOStats) -> Void)? = nil
     ) {
         guard hosted.hasDiskCache else { return }
         onStart?()
+        startPendingDiskWrite(for: hosted, onFinish: onFinish)
+    }
+
+    /// Starts the write of `schedulePendingDiskWrite`, after the writes that still run.
+    private func startPendingDiskWrite(
+        for hosted: any HostedEngine, onFinish: (@Sendable (DiskIOStats) -> Void)?
+    ) {
         let previous = pendingDiskWriteTask
         pendingDiskWriteTask = Task {
-            defer { onFinish?() }
             await previous?.value
             await hosted.writePendingToDisk()
+            if let onFinish { onFinish(await hosted.takeDiskIOStats()) }
         }
     }
 

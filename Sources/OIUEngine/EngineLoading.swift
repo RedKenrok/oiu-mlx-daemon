@@ -591,11 +591,10 @@ extension Engine {
         return layers
     }
 
-    /// The disk cache for this model, or nil when it is off or cannot store this
+    /// The disk cache for the model that `fingerprint` names, or nil when it is off or cannot store this
     /// model's cache layers.
     static func openDiskCache(
-        _ configuration: Configuration, modelDirectory: URL, container: ModelContainer,
-        hasLoadedDrafter: Bool = false, effectiveKVBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = []
+        _ configuration: Configuration, fingerprint: String?, container: ModelContainer, effectiveKVBits: Int? = nil
     ) async throws -> DiskCache? {
         guard configuration.diskCache != .zero else { return nil }
         let supported = try await container.perform { context in
@@ -606,6 +605,19 @@ extension Engine {
             log("the disk cache cannot store the cache layers of this model, so it is off")
             return nil
         }
+        guard let fingerprint else {
+            throw ConfigurationError(message: "the files of the model could not be read when it was loaded")
+        }
+        return try DiskCache(
+            cacheDirectory: configuration.cacheDirectory, fingerprint: fingerprint, limit: configuration.diskCache.bytes
+        )
+    }
+
+    /// The name of the disk cache folder for the model files as they are now, with everything else that decides what a saved prompt holds.
+    static func diskCacheFingerprint(
+        for configuration: Configuration, modelDirectory: URL, hasLoadedDrafter: Bool, effectiveKVBits: Int?,
+        int8Prefill: Set<Int8PrefillPath>
+    ) throws -> String {
         let drafterSource =
             hasLoadedDrafter
             ? resolveDrafterSource(
@@ -627,12 +639,9 @@ extension Engine {
         let chatTemplateFile = configuration.chatTemplate.flatMap {
             $0.isEmpty ? nil : URL(fileURLWithPath: Configuration.expand($0))
         }
-        return try DiskCache(
-            cacheDirectory: configuration.cacheDirectory,
-            fingerprint: try DiskCache.fingerprint(
-                modelDirectory: modelDirectory, drafterDirectory: drafterDirectory,
-                drafterAuxiliaryFile: drafterAuxiliaryFile, chatTemplateFile: chatTemplateFile,
-                kvBits: effectiveKVBits, int8Prefill: int8Prefill),
-            limit: configuration.diskCache.bytes)
+        return try DiskCache.fingerprint(
+            modelDirectory: modelDirectory, drafterDirectory: drafterDirectory,
+            drafterAuxiliaryFile: drafterAuxiliaryFile, chatTemplateFile: chatTemplateFile,
+            kvBits: effectiveKVBits, int8Prefill: int8Prefill)
     }
 }

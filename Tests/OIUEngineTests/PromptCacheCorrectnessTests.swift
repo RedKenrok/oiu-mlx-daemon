@@ -465,6 +465,45 @@ struct PromptCacheCorrectnessTests {
         }
     #endif
 
+    /// A disk cache that a reload turns on belongs to the files that the model was loaded from, also when the folder changed after that. Otherwise a later load of the new files continues from the state of the old ones.
+    @Test func diskCacheOfAReloadBelongsToTheLoadedFiles() async throws {
+        let checkpoint = try #require(TestCheckpoint.directory)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-changed-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent(checkpoint.lastPathComponent)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for name in try FileManager.default.contentsOfDirectory(atPath: checkpoint.path) {
+            try FileManager.default.createSymbolicLink(
+                at: folder.appendingPathComponent(name), withDestinationURL: checkpoint.appendingPathComponent(name))
+        }
+        var configuration = Configuration()
+        configuration.model = folder.path
+        configuration.chatTemplate = Self.testChatTemplate
+        configuration.expertMemory = Self.testExpertMemory
+        configuration.cacheDirectory = root.appendingPathComponent("cache").path
+        configuration.diskCache = .zero
+        configuration.drafting = ["copy"]
+        configuration.prefillBits = 16
+        configuration.keepWarm = .zero
+        let engine = try await Engine.load(configuration)
+        let template = Self.testChatTemplate.map { URL(fileURLWithPath: Configuration.expand($0)) }
+        let loaded = try DiskCache.fingerprint(
+            modelDirectory: folder, chatTemplateFile: template, kvBits: engine.kvBits)
+
+        let changedFile = folder.appendingPathComponent("config.json")
+        let changed = try Data(contentsOf: changedFile) + Data("\n".utf8)
+        try FileManager.default.removeItem(at: changedFile)
+        try changed.write(to: changedFile)
+        #expect(
+            try DiskCache.fingerprint(modelDirectory: folder, chatTemplateFile: template, kvBits: engine.kvBits)
+                != loaded)
+
+        configuration.diskCache = Configuration().diskCache
+        _ = await engine.applyCacheSizes(of: configuration)
+        let used = try await engine.performForTesting { _, cache, _ in cache.disk?.fingerprint }
+        #expect(used == loaded)
+    }
+
     /// Exercises MTP drafting (zero, partial, and full acceptance across rewind steps) and checks
     /// that the next cached turn still matches a fresh read, plus checks that 10 MTP-rewind turns
     /// do not leak GPU active memory after the second turn.

@@ -28,6 +28,16 @@ public struct DiskIOStats: Equatable, Sendable {
 
     /// Total disk bytes written across all kinds.
     public var totalBytesWritten: Int { segmentBytesWritten + pointBytesWritten + indexBytesWritten }
+
+    /// Adds the bytes of `other`.
+    public mutating func add(_ other: DiskIOStats) {
+        segmentBytesRead += other.segmentBytesRead
+        pointBytesRead += other.pointBytesRead
+        indexBytesRead += other.indexBytesRead
+        segmentBytesWritten += other.segmentBytesWritten
+        pointBytesWritten += other.pointBytesWritten
+        indexBytesWritten += other.indexBytesWritten
+    }
 }
 
 /// What the daemon is doing, kept in a small file so `oiu status` can show it.
