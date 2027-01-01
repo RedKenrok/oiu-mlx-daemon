@@ -721,15 +721,20 @@ public final class PromptCache {
 
     /// Pops and writes ONE pending entry to the SSD, immediately releasing its MLX memory so
     /// `EngineActor` can yield the model lock between entries when another request is waiting.
-    /// Returns true if an entry was written, false if no pending entry remains or `stop` became true.
+    /// Returns true if an entry was written, false if no pending entry remains, or `stop` or `pause` became true.
+    ///
+    /// `stop` drops the entries that still wait. `pause` keeps them, so that `writeAll` can write them newest first until its deadline.
     @discardableResult
-    func writeNextPending(stoppingWhen stop: () -> Bool = { false }) -> Bool {
+    func writeNextPending(
+        stoppingWhen stop: () -> Bool = { false }, pausingWhen pause: () -> Bool = { false }
+    ) -> Bool {
         guard let disk, !pending.isEmpty else { return false }
         if stop() {
             pending = []
             Memory.clearCache()
             return false
         }
+        if pause() { return false }
         let entry = pending.removeFirst()
         write(entry, to: disk)
         Memory.clearCache()

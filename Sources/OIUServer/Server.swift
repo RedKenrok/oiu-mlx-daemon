@@ -461,6 +461,7 @@ public final class Server: Sendable {
         let monitor = MemoryPressureMonitor { pressureContinuation.yield($0) }
         let state = self.state
         await host.observeExpertMemory { experts in state.update { $0.expertMemory = experts } }
+        await host.observeDiskIO { stats in state.recordCounters { $0.recordDiskIO(stats) } }
         if let preloaded = catalog.models.first(where: \.preload) {
             let loadStarted: ContinuousClock.Instant = .now
             state.update {

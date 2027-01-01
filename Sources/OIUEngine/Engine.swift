@@ -141,7 +141,9 @@ actor EngineActor {
                 effectiveKVBits: effectiveKVBits, int8Prefill: int8Prefill)
         } catch {
             guard configuration.diskCache == .zero else { throw error }
-            log("could not read the model files for the disk cache: \(error)", category: .cache)
+            log(
+                "could not read the model files for the disk cache, the model must load again before a reload can turn it on: \(error)",
+                category: .cache)
             fingerprint = nil
         }
         let disk = try await Engine.openDiskCache(
@@ -369,13 +371,17 @@ actor EngineActor {
     /// Writes evicted prompt cache entries to the SSD one entry per exclusive turn, freeing each
     /// entry's memory right after its write and yielding between entries so waiting requests can
     /// acquire the model lock without waiting behind multiple SSD writes.
-    func writePendingToDisk(stopPendingWrites: @escaping @Sendable () -> Bool) async {
+    ///
+    /// `stopPendingWrites` ends the writes and leaves the other entries to `persist`. `dropPendingWrites` also drops those entries.
+    func writePendingToDisk(
+        stopPendingWrites: @escaping @Sendable () -> Bool, dropPendingWrites: @escaping @Sendable () -> Bool
+    ) async {
         guard cache.disk != nil else { return }
         let started: ContinuousClock.Instant = .now
         var written = 0
         while true {
             let wroteOne = await withExclusiveTurn {
-                cache.writeNextPending(stoppingWhen: stopPendingWrites)
+                cache.writeNextPending(stoppingWhen: dropPendingWrites, pausingWhen: stopPendingWrites)
             }
             guard wroteOne else { break }
             written += 1
@@ -390,16 +396,17 @@ actor EngineActor {
         }
     }
 
-    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns the updated `MemoryFacts`, whether the disk cache is on, and whether it has the new size. Returns nil and changes nothing once `isUnloading` is true.
+    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns the updated `MemoryFacts`, whether the disk cache is on, and which sizes are now in use. Returns nil and changes nothing once `isUnloading` is true.
     ///
-    /// The disk cache changes first, so that entries that no longer fit in memory can move to it.
+    /// The disk cache changes first, so that entries that no longer fit in memory can move to it. When it cannot open, the memory does not get smaller, because those entries would be lost.
     func applyCacheSizes(
         of configuration: Configuration, isUnloading: @escaping @Sendable () -> Bool
-    ) async -> (facts: MemoryFacts, hasDiskCache: Bool, hasNewDiskSize: Bool)? {
+    ) async -> (facts: MemoryFacts, hasDiskCache: Bool, applied: AppliedCacheSizes)? {
         await withExclusiveTurn {
             // The unload can have started while this waited, and the limits of MLX then belong to the next model.
             guard !isUnloading() else { return nil }
-            var hasNewDiskSize = true
+            var applied = AppliedCacheSizes(memory: true, disk: true)
+            let budget = configuration.memoryCache.bytes
             let limit = configuration.diskCache.bytes
             if limit == 0 {
                 if let disk = cache.disk { closedDiskIOStats.add(disk.takeIOStats()) }
@@ -413,18 +420,22 @@ actor EngineActor {
                         effectiveKVBits: kvBits)
                     cache.changeDisk(to: disk)
                 } catch {
-                    log("could not turn the disk cache on, the next reload tries again: \(error)", category: .cache)
-                    hasNewDiskSize = false
+                    applied.disk = false
+                    applied.memory = budget >= cache.budget
+                    // Without the fingerprint of the loaded files, no reload can open the disk cache of this model.
+                    let remedy =
+                        diskCacheFingerprint == nil ? "the model must load again first" : "the next reload tries again"
+                    let kept = applied.memory ? "" : ", and memory_cache does not get smaller until then"
+                    log("could not turn the disk cache on, \(remedy)\(kept): \(error)", category: .cache)
                 }
             }
-            let budget = configuration.memoryCache.bytes
-            if cache.budget != budget {
+            if applied.memory, cache.budget != budget {
                 cache.changeBudget(to: budget)
                 memoryGovernor.changeCacheBudget(to: budget)
                 // Before the warm-up has measured the model, the size of the pool would be a guess.
                 if memoryGovernor.residentModelBytes > 0 { memoryGovernor.applyBufferCacheLimit(to: settings) }
             }
-            return (memoryGovernor.facts(from: cache), cache.disk != nil, hasNewDiskSize)
+            return (memoryGovernor.facts(from: cache), cache.disk != nil, applied)
         }
     }
 
@@ -651,13 +662,13 @@ public final class Engine: Sendable {
         await runtime.memoryPlan(for: prompt, key: key)
     }
 
-    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns whether the disk cache has its new size. Once the model is being unloaded, it changes nothing.
-    public func applyCacheSizes(of configuration: Configuration) async -> Bool {
+    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns which sizes are now in use. Once the model is being unloaded, it returns nil and changes nothing.
+    public func applyCacheSizes(of configuration: Configuration) async -> AppliedCacheSizes? {
         guard let change = await runtime.applyCacheSizes(of: configuration, isUnloading: { self.isUnloading })
-        else { return false }
+        else { return nil }
         diskCacheIsOn.withLockedValue { $0 = change.hasDiskCache }
         publish(change.facts)
-        return change.hasNewDiskSize
+        return change.applied
     }
 
     /// Ends the changes that only make sense for a model that stays: keep-warm ticks and new cache sizes.
@@ -671,7 +682,8 @@ public final class Engine: Sendable {
 
     /// Writes any evicted prompt cache entries that are queued for the SSD.
     public func writePendingToDisk() async {
-        await runtime.writePendingToDisk(stopPendingWrites: { self.shouldStopPendingWrites() })
+        await runtime.writePendingToDisk(
+            stopPendingWrites: { self.shouldStopPendingWrites() }, dropPendingWrites: { self.isStoppingForPressure })
     }
 
     /// Drains accumulated disk cache read and write byte counts split by kind since the previous call.
@@ -708,6 +720,11 @@ public final class Engine: Sendable {
     /// Whether a stop was requested for the running request.
     var isStopRequested: Bool {
         stopState.withLockedValue { $0.requested }
+    }
+
+    /// Whether the daemon stops under critical memory pressure. Only the latest prompt cache is then worth the time of a write.
+    private var isStoppingForPressure: Bool {
+        stopState.withLockedValue { $0.requested && $0.reason == .memoryPressure }
     }
 
     /// Whether background writes of cold prompt caches should stop before the next entry.

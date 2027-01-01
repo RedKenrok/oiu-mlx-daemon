@@ -165,7 +165,7 @@ oiu keeps the work of reading a conversation, so that the next turn only reads w
 **`memory_cache`** is the memory for older conversations.
 
 - The most recent conversation does not count, and stays in memory even with `0`.
-- Older conversations that no longer fit move to the disk cache. When the disk cache is off, they are dropped, and the model reads them again.
+- Older conversations that no longer fit move to the disk cache. When the disk cache is off, they are dropped, and the model reads them again. When a reload makes `memory_cache` smaller and turns the disk cache on, but the disk cache cannot open, `memory_cache` keeps its old size. The log then says whether the next reload tries again, or the model must load again first.
 - Half of the size is also the limit for the extra snapshots of a long prompt (`snapshot_interval`). A conversation can continue from a snapshot when its later text changes.
 - `oiu doctor` and the log warn when the size is larger than the memory of the Mac.
 

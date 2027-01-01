@@ -5,6 +5,14 @@ import OIUConfig
 import OIUPrompt
 import OIUProtocol
 
+/// Which of the two new cache sizes an engine uses after a reload.
+public struct AppliedCacheSizes: Equatable, Sendable {
+    /// Whether the cache in memory has its new size.
+    public var memory: Bool
+    /// Whether the disk cache has its new size.
+    public var disk: Bool
+}
+
 /// Minimal interface an engine provides to ModelHost so lifecycle, memory limits, stop flags,
 /// and tracked disk writes can be tested with a fake engine loader.
 public protocol HostedEngine: AnyObject, Sendable {
@@ -31,8 +39,8 @@ public protocol HostedEngine: AnyObject, Sendable {
     func shrinkExperts() async
     func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void)
     func writePendingToDisk() async
-    /// Changes the sizes of the prompt caches in memory and on disk to those of `configuration`, after the running request. Returns whether the disk cache has its new size. It changes nothing after `beginUnload`.
-    func applyCacheSizes(of configuration: Configuration) async -> Bool
+    /// Changes the sizes of the prompt caches in memory and on disk to those of `configuration`, after the running request. Returns which sizes are now in use. After `beginUnload`, it returns nil and changes nothing.
+    func applyCacheSizes(of configuration: Configuration) async -> AppliedCacheSizes?
     func takeDiskIOStats() async -> DiskIOStats
 }
 
@@ -44,7 +52,9 @@ extension HostedEngine {
     /// Default for engines whose experts never leave memory.
     public func observeExpertMemory(_ handler: @escaping @Sendable (ExpertMemoryStatus?) -> Void) { handler(nil) }
     /// Default for engines without prompt caches.
-    public func applyCacheSizes(of configuration: Configuration) async -> Bool { true }
+    public func applyCacheSizes(of configuration: Configuration) async -> AppliedCacheSizes? {
+        AppliedCacheSizes(memory: true, disk: true)
+    }
     /// Default disk byte counter drain for engines without a disk cache.
     public func takeDiskIOStats() async -> DiskIOStats { DiskIOStats() }
     /// Default exact memory check for test doubles using `memoryPlan` and `shed`.
@@ -89,6 +99,8 @@ public actor ModelHost {
 
     private var current: (any HostedEngine)?
     private var expertMemoryHandler: (@Sendable (ExpertMemoryStatus?) -> Void)?
+    /// Gets the bytes that `persist` wrote.
+    private var diskIOHandler: (@Sendable (DiskIOStats) -> Void)?
     private var identifier: String?
     private var loadedConfiguration: Configuration?
     /// The models as the last reload left them. A request can bring older settings, when it started before that reload.
@@ -290,14 +302,13 @@ public actor ModelHost {
         model.diskCache = reloaded.diskCache
         // Before the change, because conversations that it moves out of memory wait for their write from that moment.
         onStart?()
-        let hasNewDiskSize = await engine.applyCacheSizes(of: model)
-        guard engine === current else {
+        guard let applied = await engine.applyCacheSizes(of: model), engine === current else {
             onFinish?(DiskIOStats())
             return
         }
-        loadedConfiguration?.memoryCache = model.memoryCache
-        // With the old size, the next reload still sees a difference and tries again.
-        if hasNewDiskSize { loadedConfiguration?.diskCache = model.diskCache }
+        // With an old size, the next reload still sees a difference and tries again.
+        if applied.memory { loadedConfiguration?.memoryCache = model.memoryCache }
+        if applied.disk { loadedConfiguration?.diskCache = model.diskCache }
         // Also without a disk cache, because the one that was just turned off can have bytes that are not counted yet.
         startPendingDiskWrite(for: engine, onFinish: onFinish)
     }
@@ -364,6 +375,8 @@ public actor ModelHost {
         current = nil
         identifier = nil
         loadedConfiguration = nil
+        // A change that came during the write changes nothing, but holds the engine until it ends. A later one finds no model. No change waits for an unload, so this cannot block for ever.
+        await cacheSizeChange?.value
         // A background read of a file-backed table keeps the table mapped until the read
         // ends. Waiting for it means the next model loads without the old table in memory.
         await waitForPagePrefetchesIfAvailable()
@@ -424,11 +437,18 @@ public actor ModelHost {
         current?.stopPendingWrites()
     }
 
+    /// Calls `handler` with the bytes that the disk cache read and wrote, each time the prompt caches are written for an unload, a model switch or a stop.
+    public func observeDiskIO(_ handler: @escaping @Sendable (DiskIOStats) -> Void) {
+        diskIOHandler = handler
+    }
+
     /// Writes the loaded model's prompt caches to the SSD, newest first, until `deadline` expires.
     public func persist(until deadline: ContinuousClock.Instant? = nil) async {
         current?.stopPendingWrites()
         await waitForPendingDiskWrite()
-        await current?.persist(until: deadline)
+        guard let engine = current else { return }
+        await engine.persist(until: deadline)
+        diskIOHandler?(await engine.takeDiskIOStats())
     }
 
     /// Under a memory warning, keep only the prompt cache the next request most likely needs.

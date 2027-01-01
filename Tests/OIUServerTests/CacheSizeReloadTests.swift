@@ -1,6 +1,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
+import NIOConcurrencyHelpers
 import Testing
 
 @testable import OIUConfig
@@ -68,13 +69,16 @@ extension EngineActor {
         /// The cache directory of the settings file.
         var cacheDirectory: URL { root.appendingPathComponent("cache") }
 
-        /// Starts with `memory_cache = "16MB"` and the given `disk_cache`. `disk` is the disk cache that the engine already has.
-        init(diskSize: String = "0", disk: sending DiskCache? = nil) async throws {
+        /// Starts with `memory_cache = "16MB"` and the given `disk_cache`. `disk` is the disk cache that the engine already has. Without a `fingerprint`, the files of the model could not be read at the load.
+        init(
+            diskSize: String = "0", disk: sending DiskCache? = nil, fingerprint: String? = "chunked-engine"
+        ) async throws {
             root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-sizes-\(UUID().uuidString)")
             let model = try LazyModelTests.makeCheckpoint(in: root, name: "Alpha")
             let configFile = root.appendingPathComponent("config.toml")
             try Self.write(memory: "16MB", disk: diskSize, model: model, root: root)
-            let (engine, _, engineDirectory) = try StoppingTests.makeChunkedEngine(disk: disk)
+            let (engine, _, engineDirectory) = try StoppingTests.makeChunkedEngine(
+                disk: disk, diskCacheFingerprint: fingerprint)
             self.engine = engine
             self.engineDirectory = engineDirectory
             host = ModelHost(
@@ -209,6 +213,142 @@ extension EngineActor {
         try await daemon.reload(memory: "64MB", disk: "2GB")
         #expect(daemon.engine.hasDiskCache)
         #expect(try await Self.caches(of: daemon.engine).diskLimit == 2_000_000_000)
+    }
+
+    /// When a reload turns the disk cache on and makes the memory smaller, a disk cache that cannot open leaves the conversations in memory. The next reload then applies both sizes.
+    @Test func failedDiskCacheKeepsTheConversationsInMemory() async throws {
+        let daemon = try await Daemon()
+        defer { daemon.cleanUp() }
+        try await Self.addConversations(to: daemon.engine)
+        let obstacle = daemon.cacheDirectory.appendingPathComponent("prompts")
+        try FileManager.default.createDirectory(at: daemon.cacheDirectory, withIntermediateDirectories: true)
+        try Data().write(to: obstacle)
+        try await daemon.reload(memory: "0", disk: "2GB")
+        #expect(
+            try await Self.caches(of: daemon.engine)
+                == Caches(budget: 16 * 1024 * 1024, diskLimit: nil, inMemory: 3, onDisk: 0))
+
+        try FileManager.default.removeItem(at: obstacle)
+        try await daemon.reload(memory: "0", disk: "2GB")
+        await daemon.host.waitForPendingDiskWrite()
+        #expect(
+            try await Self.caches(of: daemon.engine)
+                == Caches(budget: 0, diskLimit: 2_000_000_000, inMemory: 1, onDisk: 2))
+    }
+
+    /// After a disk cache that could not open, a reload that no longer asks for one still makes the memory smaller.
+    @Test func smallerMemoryAppliesOnceTheDiskCacheIsNotAskedFor() async throws {
+        let daemon = try await Daemon()
+        defer { daemon.cleanUp() }
+        try FileManager.default.createDirectory(at: daemon.cacheDirectory, withIntermediateDirectories: true)
+        try Data().write(to: daemon.cacheDirectory.appendingPathComponent("prompts"))
+        try await daemon.reload(memory: "0", disk: "2GB")
+        #expect(try await Self.caches(of: daemon.engine).budget == 16 * 1024 * 1024)
+        try await daemon.reload(memory: "0", disk: "0")
+        #expect(try await Self.caches(of: daemon.engine).budget == 0)
+    }
+
+    /// The log says what makes a failed disk cache work: another reload, or another load when the files of the model could not be read.
+    @Test(arguments: [nil, "chunked-engine"] as [String?])
+    func logSaysWhenAFailedDiskCacheCanWork(fingerprint: String?) async throws {
+        let daemon = try await Daemon(fingerprint: fingerprint)
+        defer { daemon.cleanUp() }
+        try FileManager.default.createDirectory(at: daemon.cacheDirectory, withIntermediateDirectories: true)
+        try Data().write(to: daemon.cacheDirectory.appendingPathComponent("prompts"))
+        let lines = NIOLockedValueBox<[String]>([])
+        let observer: @Sendable (String) -> Void = { line in lines.withLockedValue { $0.append(line) } }
+        try await LogContext.$observer.withValue(observer) {
+            try await daemon.reload(memory: "16MB", disk: "2GB")
+        }
+        let failure = try #require(
+            lines.withLockedValue { $0.first { $0.contains("could not turn the disk cache on") } })
+        #expect(failure.contains("the model must load again") == (fingerprint == nil))
+        #expect(failure.contains("the next reload tries again") == (fingerprint != nil))
+    }
+
+    /// An unload or a stop writes the conversations that a reload moved out of memory. Only critical memory pressure drops those that still wait, because the daemon must then exit soon.
+    @Test(arguments: [(nil, 3), (.shuttingDown, 3), (.memoryPressure, 2)] as [(EngineStopReason?, Int)])
+    func unloadWritesConversationsThatAReloadMovedOut(stopReason: EngineStopReason?, saved: Int) async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "oiu-sizes-disk-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let (mayWrite, hasStarted) = (DispatchSemaphore(value: 0), Gate())
+        let disk = try Self.makeDisk(in: directory) { arrays, metadata, url in
+            hasStarted.open()
+            _ = mayWrite.wait(timeout: .now() + 60)
+            try DiskCache.save(arrays: arrays, metadata: metadata, to: url)
+        }
+        let daemon = try await Daemon(diskSize: "2GB", disk: disk)
+        defer { daemon.cleanUp() }
+        try await Self.addConversations(to: daemon.engine)
+        try await daemon.reload(memory: "0", disk: "2GB")
+        try await hasStarted.wait()
+
+        // The first of two waiting conversations is being written when the stop comes.
+        if let stopReason {
+            await daemon.host.requestStop(reason: stopReason)
+        } else {
+            await daemon.host.stopPendingDiskWrites()
+        }
+        for _ in 0..<100 { mayWrite.signal() }
+        #expect(await daemon.host.unload() != nil)
+        #expect(try await Self.caches(of: daemon.engine).onDisk == saved)
+    }
+
+    /// The bytes that an unload or a stop writes reach the counters.
+    @Test(arguments: [false, true]) func writesOfAnUnloadOrAStopAreCounted(stops: Bool) async throws {
+        let daemon = try await TestDaemon.start(queueSize: 1, engine: FakeHostedEngine(persistedBytes: 1234))
+        if stops {
+            daemon.server.stop()
+            try await daemon.running.value
+        } else {
+            let response = try await daemon.post(path: "/v1/oiu/unload", body: "{}")
+            #expect(await response.waitFor("200 OK"))
+            await response.close()
+        }
+        #expect(daemon.server.state.countersSnapshot.diskSegmentBytesWritten == 1234)
+        await daemon.stop()
+    }
+
+    /// Carries a weak reference to an engine, which shows when the last owner lets go of it.
+    private final class WeakEngine: @unchecked Sendable {
+        weak var engine: FakeHostedEngine?
+    }
+
+    /// A change of the cache sizes that comes while an unload writes ends before the unload clears the buffers of MLX. Otherwise it still holds the model then.
+    @Test func unloadWaitsForASizeChangeThatCameDuringItsWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-sizes-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: root) }
+        var configuration = Configuration()
+        configuration.model = try LazyModelTests.makeCheckpoint(in: root, name: "Alpha").path
+        configuration.memoryCache = .gigabytes(1)
+        let (mayPersist, mayChange, sizeChangeStarted) = (Gate(), Gate(), NIOLockedValueBox<Gate?>(nil))
+        let loaded = WeakEngine()
+        let wasFreed = NIOLockedValueBox<Bool?>(nil)
+        let host = ModelHost(
+            readMemoryLimit: { 1 << 34 }, writeMemoryLimit: { _ in },
+            clearMLXCache: { wasFreed.withLockedValue { $0 = loaded.engine == nil } }, releaseWiredBuffers: {},
+            engineLoader: { _, _, _ in
+                let engine = FakeHostedEngine(persistGate: mayPersist, sizeChangeGate: mayChange)
+                loaded.engine = engine
+                sizeChangeStarted.withLockedValue { $0 = engine.sizeChangeStarted }
+                return engine
+            })
+        _ = try await host.loadHosted(for: try ModelCatalog(configuration).models[0])
+        let unload = Task { await host.unload() }
+        while loaded.engine?.persistCount.withLockedValue({ $0 }) == 0 { try await Task.sleep(for: .milliseconds(5)) }
+
+        configuration.memoryCache = .gigabytes(2)
+        let catalog = try ModelCatalog(configuration)
+        let change = Task { await host.applyCacheSizes(of: catalog) }
+        try await sizeChangeStarted.withLockedValue { $0 }?.wait()
+        mayPersist.open()
+        // The unload has let go of the model and now only waits for the change.
+        while await host.loadedModel != nil { try await Task.sleep(for: .milliseconds(5)) }
+        mayChange.open()
+        await change.value
+        #expect(await unload.value != nil)
+        #expect(wasFreed.withLockedValue { $0 } == true)
     }
 
     /// A reload leaves the running request alone. Of two reloads that wait for it, the last one decides.

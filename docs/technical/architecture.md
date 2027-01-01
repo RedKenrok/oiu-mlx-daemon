@@ -149,7 +149,7 @@ prompts/FINGERPRINT/points/POINTID.safetensors
 
 ### Writes and limits
 
-- Pending SSD writes run one entry per exclusive turn of `EngineActor`, freeing each entry's memory immediately and yielding between entries so waiting requests acquire the model lock without waiting behind multiple SSD writes. Until its write, an entry can still be found: a request that continues it takes it back, and it is then not written.
+- Pending SSD writes run one entry per exclusive turn of `EngineActor`, freeing each entry's memory immediately and yielding between entries so waiting requests acquire the model lock without waiting behind multiple SSD writes. Until its write, an entry can still be found: a request that continues it takes it back, and it is then not written. An unload, a model switch or a stop ends these writes after the current entry, and `PromptCache.writeAll` then writes all entries that are left, newest first until the deadline. Under critical memory pressure, the entries that still wait are dropped instead.
 - Before an idle exit, the daemon writes every entry in memory. Under a tight stop deadline, point files are written newest-first so the latest resumable state lands before older points.
 - One `disk_cache` budget covers tracked blocks and points across all models via SQLite's running byte total without walking folders. Over the budget, untracked dormant folders go first, then unshared middle points (keeping each chain's first point and newest four), then oldest conversations across all models in one LRU query. Shared blocks and points stay on disk until their reference count reaches zero.
 - On the first start with format 2, legacy format-1 `entries/` and `segments/` folders are removed automatically.
