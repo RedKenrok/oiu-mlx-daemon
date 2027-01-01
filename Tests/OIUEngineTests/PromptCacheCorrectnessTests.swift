@@ -529,7 +529,9 @@ struct PromptCacheCorrectnessTests {
         try #require(engine.hasDrafter, "the checkpoint has an MTP head or a draft model, but the drafter did not load")
 
         // Run turn 1 with MTP enabled, then turn 2 reusing turn 1's cache, and verify logits match fresh.
-        let req1 = try Self.request(Self.question)
+        // Without a temperature of 0, the first sampled token is the end token once in a few hundred runs, and the answer is then empty.
+        var req1 = try Self.request(Self.question)
+        req1.temperature = 0
         let req2 = try Self.request(Self.toolStep)
         let prompt1 = try engine.renderer.render(req1)
         let prompt2 = try engine.renderer.render(req2)
