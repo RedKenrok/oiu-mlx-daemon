@@ -90,27 +90,24 @@ public struct PromptRenderer: Sendable {
     ) throws {
         let resolvedName = modelName ?? modelDirectory.lastPathComponent
         self.modelName = resolvedName
-        let templateFile = modelDirectory.appending(path: "chat_template.jinja")
         let configuration =
             (try? Data(contentsOf: modelDirectory.appending(path: "tokenizer_config.json")))
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         let source: String
-        if let chatTemplate, !chatTemplate.isEmpty {
-            let expanded = Configuration.expand(chatTemplate)
-            do {
-                source = try String(contentsOfFile: expanded, encoding: .utf8)
-            } catch {
-                throw APIError.server("Could not read chat_template at \(expanded).")
+        do {
+            guard let found = try ChatTemplateLookup.find(in: modelDirectory, configuredPath: chatTemplate) else {
+                let folderName = modelDirectory.lastPathComponent
+                throw APIError.server(
+                    ChatTemplateFetcher.missingTemplateMessage(
+                        for: modelDirectory, modelName: resolvedName, folderName: folderName))
             }
-        } else if let text = try? String(contentsOf: templateFile, encoding: .utf8) {
-            source = text
-        } else if let text = configuration["chat_template"] as? String, !text.isEmpty {
-            source = text
-        } else {
-            let folderName = modelDirectory.lastPathComponent
+            source = found.text
+        } catch let error as ConfigurationError {
+            // Clients on other machines get the answer, and the path of a local file is not for them.
+            log(error.message, category: .config)
             throw APIError.server(
-                ChatTemplateFetcher.missingTemplateMessage(
-                    for: modelDirectory, modelName: resolvedName, folderName: folderName))
+                "The daemon cannot read the template file in the setting `models.\(modelDirectory.lastPathComponent).chat_template`. Its log shows the path."
+            )
         }
         template = try Template(source, with: .init(lstripBlocks: true, trimBlocks: true))
         templateSource = source

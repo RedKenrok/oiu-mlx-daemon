@@ -198,8 +198,8 @@ public enum ChatTemplateFetcher {
         if candidates.contains("chat_template.jinja") {
             return "chat_template.jinja"
         }
-        if candidates.contains("tokenizer-compat/chat_template.jinja") {
-            return "tokenizer-compat/chat_template.jinja"
+        if candidates.contains(ChatTemplateLookup.compatibilityPath) {
+            return ChatTemplateLookup.compatibilityPath
         }
         return candidates.sorted { left, right in
             if left.count != right.count { return left.count < right.count }
@@ -207,26 +207,9 @@ public enum ChatTemplateFetcher {
         }.first
     }
 
-    /// Returns whether `directory` has a usable chat template from settings, `chat_template.jinja`, or `tokenizer_config.json`.
+    /// Returns whether oiu finds a chat template for the checkpoint in `directory`, in any of the places of `ChatTemplateLookup`.
     public static func hasChatTemplate(in directory: URL, configuredPath: String?) -> Bool {
-        if let configuredPath, !configuredPath.isEmpty {
-            let expanded = Configuration.expand(configuredPath)
-            if FileManager.default.isReadableFile(atPath: expanded) {
-                return true
-            }
-            return false
-        }
-        let templateFile = directory.appendingPathComponent("chat_template.jinja")
-        if FileManager.default.isReadableFile(atPath: templateFile.path) {
-            return true
-        }
-        if let data = try? Data(contentsOf: directory.appendingPathComponent("tokenizer_config.json")),
-            let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let embedded = object["chat_template"] as? String, !embedded.isEmpty
-        {
-            return true
-        }
-        return false
+        (try? ChatTemplateLookup.find(in: directory, configuredPath: configuredPath)) != nil
     }
 
     /// Builds the guidance message shown in errors and `oiu status` when a checkpoint lacks a Jinja chat template.

@@ -472,7 +472,7 @@ public struct ModelCatalog: Sendable {
             .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
         let family = ModelFamilyRegistry.detect(in: folder)
         let vision = config["vision_config"] is [String: Any] && family.readsImages
-        let templateSource = loadChatTemplateSource(folder: folder, configuredPath: model.chatTemplate)
+        let templateSource = (try? ChatTemplateLookup.find(in: folder, configuredPath: model.chatTemplate))?.text
         let tools =
             templateSource.map { $0.contains("tools") || $0.contains("tool_call") } ?? false
         let reasoning = family.hasBuiltinReasoning(templateSource: templateSource)
@@ -489,27 +489,6 @@ public struct ModelCatalog: Sendable {
         return ModelCapabilities(
             vision: vision, tools: tools, reasoning: reasoning, mtp: mtp, embeddings: false,
             fillInMiddle: family.fillInMiddle?.areNamed(in: folder) ?? false, imageSize: imageSize)
-    }
-
-    /// Reads the raw chat template string for capability inspection without evaluating Jinja.
-    private static func loadChatTemplateSource(folder: URL, configuredPath: String?) -> String? {
-        if let configuredPath, !configuredPath.isEmpty,
-            let source = try? String(contentsOfFile: configuredPath, encoding: .utf8)
-        {
-            return source
-        }
-        let templateFile = folder.appendingPathComponent("chat_template.jinja")
-        if let source = try? String(contentsOf: templateFile, encoding: .utf8) {
-            return source
-        }
-        let tokenizerConfigFile = folder.appendingPathComponent("tokenizer_config.json")
-        if let data = try? Data(contentsOf: tokenizerConfigFile),
-            let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-            let source = root["chat_template"] as? String
-        {
-            return source
-        }
-        return nil
     }
 
     /// Checks whether a single `.safetensors` file header lists MTP head tensors.
