@@ -59,7 +59,7 @@ public enum Calibration {
         if !isLaunchAgentInstalled(), socketAnswers(model.socket) {
             throw ConfigurationError(
                 message:
-                    "the daemon is running on \(model.socket). Wait until it exits after idle_seconds, or stop it, and run oiu calibrate again"
+                    "the daemon is running on \(model.socket). Wait until it exits by itself (exit_after), or stop it, and run oiu calibrate again"
             )
         }
         return lock
@@ -103,9 +103,9 @@ public enum Calibration {
         defer { withExtendedLifetime(lock) {} }
 
         var trial = model
-        // Random prompts must not reach the SSD cache, and only the try itself may hold memory.
-        trial.ssdCacheGB = 0
-        trial.cacheMemoryMB = 0
+        // Random prompts must not reach the disk cache, and only the try itself may hold memory.
+        trial.diskCache = .zero
+        trial.memoryCache = .zero
         // A fixed step: with streamed experts, a longer step for the longer probe would count as growth per token. The longest prompts have no room for a longer step anyway.
         trial.sources["prefill_step_size"] = "calibration"
         let modelDirectory = URL(fileURLWithPath: model.model)

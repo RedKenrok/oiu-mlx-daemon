@@ -62,7 +62,7 @@ final class TokenRowsCache: BaseKVCache, TokenSegmentableKVCache {
     }
 }
 
-/// The SSD cache with layers like Qwen4's: attention keys and indexer keys in one `CacheList`,
+/// The disk cache with layers like Qwen4's: attention keys and indexer keys in one `CacheList`,
 /// a recurrent layer, and the MTP head's cache.
 struct DiskCacheTokenAxisTests {
     /// An entry with a `CacheList` of 4-D attention keys and 3-D rows, and a recurrent layer,

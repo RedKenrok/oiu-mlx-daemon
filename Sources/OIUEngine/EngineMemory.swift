@@ -220,8 +220,8 @@ public final class EngineMemoryGovernor {
     let backedTableBytes: Int
     /// Memory held by an optional embedding model (0 when unused).
     private(set) var embeddingModelBytes: Int
-    /// Configured in-memory prompt cache budget (`cache_memory_mb`).
-    let cacheBudgetBytes: Int
+    /// Configured in-memory prompt cache budget (`memory_cache`).
+    private(set) var cacheBudgetBytes: Int
     /// Calibrated resident token ceiling from `oiu calibrate`, or nil without a calibration.
     let residentTokenLimit: Int?
     /// System memory headroom policy and pressure reaction tier.
@@ -272,6 +272,11 @@ public final class EngineMemoryGovernor {
         self.memoryGuard = memoryGuard
         self.experts = experts
         self.workingSetBytes = workingSetBytes
+    }
+
+    /// Changes the memory that prompt caches may take, which also changes the room for MLX's pool of freed buffers.
+    func changeCacheBudget(to bytes: Int) {
+        cacheBudgetBytes = max(0, bytes)
     }
 
     /// Combined growing bytes per token (target plus drafter when measured).

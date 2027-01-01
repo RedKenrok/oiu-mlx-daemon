@@ -84,7 +84,7 @@ public final class DiskCache {
     }
 
     /// Format version 2: fixed blocks + SQLite WAL index (`prompts/index.sqlite`).
-    public static let format = CacheDirectorySupport.ssdCacheFormat
+    public static let format = CacheDirectorySupport.diskCacheFormat
     /// Default fixed token count per full attention block.
     static let defaultBlockSize = 1_024
     /// Size of each content sample hashed from safetensors weight files.
@@ -104,17 +104,18 @@ public final class DiskCache {
     let blocksDirectory: URL
     let pointsDirectory: URL
     let fingerprint: String
-    let limit: Int
+    /// The bytes that the files of all models may take together.
+    private(set) var limit: Int
     let blockSize: Int
     let saveArrays: FileSaver
     let index: DiskCacheIndex
 
     /// Whether the log already names a state of this model that cannot be stored.
     private var reportedUnstorableState = false
-    /// Unreported SSD bytes read and written since the last `takeIOStats()` drain.
+    /// Unreported disk bytes read and written since the last `takeIOStats()` drain.
     private let pendingStats = NIOLockedValueBox(DiskIOStats())
 
-    /// Returns and resets accumulated SSD read/write byte counts split by kind.
+    /// Returns and resets accumulated disk read/write byte counts split by kind.
     func takeIOStats() -> DiskIOStats {
         // The server reads the counts while the next request may already move caches to the SSD.
         let stats = pendingStats.withLockedValue { stats in
@@ -249,7 +250,7 @@ public final class DiskCache {
     /// content samples. Config, tokenizer, template, and vision processor files are hashed in full.
     /// Active drafter directories, auxiliary MTP files, external chat templates, KV cache bit width,
     /// and the checksum of the vendor code that the model's family can use are included, so a change
-    /// in that code starts a clean SSD cache.
+    /// in that code starts a clean disk cache.
     static func fingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
         chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = [],
@@ -261,7 +262,7 @@ public final class DiskCache {
             kvBits: kvBits, int8Prefill: int8Prefill, modelCode: modelCode)
     }
 
-    /// Whether the SSD cache can store these layers. It stores a layer either in token ranges or as
+    /// Whether the disk cache can store these layers. It stores a layer either in token ranges or as
     /// one copy per point, so it cannot store a `CacheList` that needs both.
     static func supports(_ layers: [any KVCache], snapshotLayers: [Int]) -> Bool {
         layers.indices.allSatisfy { index in
@@ -647,7 +648,7 @@ public final class DiskCache {
             stats.indexBytesWritten += indexBytesWritten
         }
         log(
-            "ssd write: blocks=\(blockBytesWritten)B points=\(pointBytesWritten)B index=\(indexBytesWritten)B",
+            "disk write: blocks=\(blockBytesWritten)B points=\(pointBytesWritten)B index=\(indexBytesWritten)B",
             category: .cache)
         entry.writtenBlocks = blocks
         trim()
@@ -733,7 +734,7 @@ public final class DiskCache {
     private func reportUnstorableState(_ error: Error) {
         guard !reportedUnstorableState else { return }
         reportedUnstorableState = true
-        log("the SSD cache cannot store the model's state, so entries end before it: \(error.localizedDescription)")
+        log("the disk cache cannot store the model's state, so entries end before it: \(error.localizedDescription)")
     }
 
     /// Saves arrays under a temporary name, sets 0600 permissions, calls `fsync` on the file before
@@ -763,16 +764,16 @@ public final class DiskCache {
             let tokens = try index.conversationTokens(named: name),
             length > 0, length <= tokens.count
         else {
-            throw DiskCacheError(message: "no SSD cache conversation named \(name) at length \(length)")
+            throw DiskCacheError(message: "no disk cache conversation named \(name) at length \(length)")
         }
         let pointRef = summary.points.first { $0.length == length }
         if !snapshotLayers.isEmpty && pointRef == nil {
-            throw DiskCacheError(message: "no point of the SSD cache ends at \(length)")
+            throw DiskCacheError(message: "no point of the disk cache ends at \(length)")
         }
 
         let blocksNeeded = summary.blocks.filter { $0.start < length }
         guard let lastLoadedBlock = blocksNeeded.last, lastLoadedBlock.end >= length else {
-            throw DiskCacheError(message: "incomplete block chain in SSD cache for length \(length)")
+            throw DiskCacheError(message: "incomplete block chain in disk cache for length \(length)")
         }
 
         var parts: [([String: MLXArray], [String: String])] = []
@@ -852,7 +853,7 @@ public final class DiskCache {
                 track.keepWindow(at: length)
                 drafter = track.heldTokens == length - 1 ? track : nil
             } catch {
-                log("could not read the draft model's cache from the SSD: \(error)")
+                log("could not read the draft model's cache from disk: \(error)")
             }
         } else if let freshDrafter, blocksNeeded.allSatisfy(\.hasDrafter),
             let boundary = pointData?.0["d.boundary"]
@@ -891,7 +892,7 @@ public final class DiskCache {
                 track.boundaries[length] = boundary
                 drafter = track.heldTokens == length - 1 ? track : nil
             } catch {
-                log("could not read the MTP head's cache from the SSD: \(error)")
+                log("could not read the MTP head's cache from disk: \(error)")
             }
         }
         parts.removeAll()
@@ -926,7 +927,7 @@ public final class DiskCache {
             .count
         let state = try (0..<count).map { part in
             guard let array = segment.0["\(prefix).\(part)"] else {
-                throw DiskCacheError(message: "a block of the SSD cache lacks part \(part) of layer \(prefix)")
+                throw DiskCacheError(message: "a block of the disk cache lacks part \(part) of layer \(prefix)")
             }
             return array
         }
@@ -1008,6 +1009,12 @@ public final class DiskCache {
         }
     }
 
+    /// Changes the shared byte budget, and removes the oldest files that no longer fit.
+    func changeLimit(to limit: Int) {
+        self.limit = limit
+        trim()
+    }
+
     /// Enforces the shared byte budget across all models using SQLite's running byte total and
     /// cross-model LRU order without walking model folders after writes.
     ///
@@ -1087,7 +1094,7 @@ public final class DiskCache {
                     try? manager.removeItem(at: root.appendingPathComponent(summary.model))
                 }
             } catch {
-                log("ssd trim failed for conversation \(summary.name): \(error)", category: .cache)
+                log("disk trim failed for conversation \(summary.name): \(error)", category: .cache)
             }
         }
     }

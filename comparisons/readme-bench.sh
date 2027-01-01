@@ -297,7 +297,7 @@ start_server() {
     else
         socket="$work/oiu-$run.sock"
         "$binary" serve --config "$work/config.toml" --model "$model_path" --socket "$socket" \
-            --ssd-cache-gb 0 --cache-directory "$work/cache-$run" \
+            --disk-cache 0 --cache-directory "$work/cache-$run" \
             > "$work/server-$run.log" 2>&1 < /dev/null &
         server_pid=$!
         until [ -S "$socket" ]; do

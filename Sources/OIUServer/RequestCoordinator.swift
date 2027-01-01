@@ -446,15 +446,8 @@ final class RequestCoordinator: Sendable {
             await self.host.schedulePendingDiskWrite(
                 for: engine,
                 onStart: { self.idleMonitor.generationStarted() },
-                onFinish: {
-                    Task {
-                        let writtenStats = await engine.takeDiskIOStats()
-                        if writtenStats.totalBytesRead > 0 || writtenStats.totalBytesWritten > 0 {
-                            self.state.recordCounters { counters in
-                                counters.recordDiskIO(writtenStats)
-                            }
-                        }
-                    }
+                onFinish: { writtenStats in
+                    self.state.recordCounters { $0.recordDiskIO(writtenStats) }
                     self.idleMonitor.generationFinished()
                 })
             result = .success(summary)

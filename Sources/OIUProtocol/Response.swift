@@ -8,7 +8,7 @@ public enum CacheDecision: String, Sendable {
     case hit
     /// The request reuses the start of an entry belonging to another conversation or earlier turn.
     case branch
-    /// The request continues an entry loaded from the SSD cache.
+    /// The request continues an entry loaded from the disk cache.
     case disk
 }
 
@@ -98,7 +98,7 @@ public struct GenerationSummary: Sendable {
     /// The part of the drafts that the context copy made, and how many of them the model accepted.
     public var copiedTokens = 0
     public var acceptedCopiedTokens = 0
-    /// With `expert_memory_gb`: the experts that the steps used, counted once per layer and step, how many
+    /// With `expert_memory`: the experts that the steps used, counted once per layer and step, how many
     /// of them came from the SSD, and their size.
     public var usedExperts = 0
     public var readExperts = 0

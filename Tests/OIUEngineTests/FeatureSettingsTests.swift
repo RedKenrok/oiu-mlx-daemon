@@ -33,8 +33,8 @@ struct FeatureSettingsTests {
         #expect(defaults.embeddingStorage == .auto)
         #expect(defaults.expertMemory == .all)
         #expect(defaults.wireMemory == true)
-        #expect(defaults.keepWarmSeconds == 300)
-        #expect(defaults.ssdCacheGB == 5)
+        #expect(defaults.keepWarm.seconds == 300)
+        #expect(defaults.diskCache == .gigabytes(5))
         #expect(defaults.drafting == ["mtp", "copy"])
         #expect(defaults.mtp == true)
         #expect(defaults.mtpDrafts == 1)
@@ -42,20 +42,20 @@ struct FeatureSettingsTests {
 
         let toml = """
             models_directory = "\(root.path)"
-            embedding_storage = "backed"
-            expert_memory_gb = "auto"
+            embedding_storage = "file"
+            expert_memory = "auto"
             wire_memory = false
-            keep_warm_seconds = 120
-            ssd_cache_gb = 0
+            keep_warm = 120
+            disk_cache = 0
             drafting = []
             mtp_drafts = 3
 
             [models."SmallModel"]
-            embedding_storage = "resident"
-            expert_memory_gb = 2.5
+            embedding_storage = "memory"
+            expert_memory = 2.5
             wire_memory = true
-            keep_warm_seconds = 0
-            ssd_cache_gb = 4
+            keep_warm = 0
+            disk_cache = 4
             drafting = ["copy", "mtp"]
             mtp_drafts = 2
             """
@@ -68,21 +68,21 @@ struct FeatureSettingsTests {
         let large = try #require(catalog.model(named: "LargeModel"))
 
         // LargeModel inherits global TOML settings.
-        #expect(large.embeddingStorage == .backed)
+        #expect(large.embeddingStorage == .file)
         #expect(large.expertMemory == .automatic)
         #expect(large.wireMemory == false)
-        #expect(large.keepWarmSeconds == 120)
-        #expect(large.ssdCacheGB == 0)
+        #expect(large.keepWarm.seconds == 120)
+        #expect(large.diskCache == .gigabytes(0))
         #expect(large.mtp == false)
         #expect(large.mtpDrafts == 3)
         #expect(large.copyDrafts == false)
 
         // SmallModel overrides every feature setting from its [models."SmallModel"] table.
-        #expect(small.embeddingStorage == .resident)
-        #expect(small.expertMemory == .gigabytes(2.5))
+        #expect(small.embeddingStorage == .memory)
+        #expect(small.expertMemory == .atMost(.megabytes(2500)))
         #expect(small.wireMemory == true)
-        #expect(small.keepWarmSeconds == 0)
-        #expect(small.ssdCacheGB == 4)
+        #expect(small.keepWarm.seconds == 0)
+        #expect(small.diskCache == .gigabytes(4))
         #expect(small.mtp == true)
         #expect(small.mtpDrafts == 2)
         #expect(small.copyDrafts == true)
@@ -92,10 +92,10 @@ struct FeatureSettingsTests {
             arguments: [
                 "--config=\(configFile.path)",
                 "--embedding-storage=auto",
-                "--expert-memory-gb=auto",
+                "--expert-memory=auto",
                 "--wire-memory", "false",
-                "--keep-warm-seconds=45",
-                "--ssd-cache-gb=0",
+                "--keep-warm=45",
+                "--disk-cache=0",
                 "--drafting", "copy",
                 "--mtp-drafts=5",
             ])
@@ -103,8 +103,8 @@ struct FeatureSettingsTests {
         #expect(flaggedSmall.embeddingStorage == .auto)
         #expect(flaggedSmall.expertMemory == .automatic)
         #expect(flaggedSmall.wireMemory == false)
-        #expect(flaggedSmall.keepWarmSeconds == 45)
-        #expect(flaggedSmall.ssdCacheGB == 0)
+        #expect(flaggedSmall.keepWarm.seconds == 45)
+        #expect(flaggedSmall.diskCache == .gigabytes(0))
         #expect(flaggedSmall.mtp == false)
         #expect(flaggedSmall.mtpDrafts == 5)
         #expect(flaggedSmall.copyDrafts == true)
@@ -117,13 +117,13 @@ struct FeatureSettingsTests {
 
         for bad in [
             ["embedding_storage": "disk"],
-            ["expert_memory_gb": "-1"],
-            ["expert_memory_gb": "0"],
+            ["expert_memory": "-1"],
+            ["expert_memory": "0"],
             ["drafting": "true"],
             ["prefill_bits": "true"],
             ["wire_memory": "yes"],
-            ["keep_warm_seconds": "-5"],
-            ["ssd_cache_gb": "-1"],
+            ["keep_warm": "-5"],
+            ["disk_cache": "-1"],
         ] {
             #expect(throws: ConfigurationError.self) {
                 _ = try Configuration.resolve(values: bad, flags: [:])
@@ -132,11 +132,11 @@ struct FeatureSettingsTests {
 
         for (key, value) in [
             ("embedding_storage", "invalid"),
-            ("expert_memory_gb", "0"),
+            ("expert_memory", "0"),
             ("drafting", "guess"),
             ("wire_memory", "1"),
-            ("keep_warm_seconds", "-1"),
-            ("ssd_cache_gb", "-2"),
+            ("keep_warm", "-1"),
+            ("disk_cache", "-2"),
         ] {
             let fileValues: [String: Any] = [
                 "models_directory": root.path,
@@ -161,20 +161,20 @@ struct FeatureSettingsTests {
             arguments: [
                 "models.SmallModel.drafting", "copy",
                 "models.SmallModel.mtp_drafts", "4",
-                "models.SmallModel.embedding_storage", "backed",
+                "models.SmallModel.embedding_storage", "file",
                 "models.SmallModel.wire_memory", "false",
-                "models.SmallModel.keep_warm_seconds", "0",
-                "models.SmallModel.ssd_cache_gb", "0",
+                "models.SmallModel.keep_warm", "0",
+                "models.SmallModel.disk_cache", "0",
             ], unset: false)
 
         let settings = try Settings(explicit: configFile.path)
         let expected: [(key: String, value: String)] = [
             ("models.SmallModel.drafting", "copy"),
             ("models.SmallModel.mtp_drafts", "4"),
-            ("models.SmallModel.embedding_storage", "backed"),
+            ("models.SmallModel.embedding_storage", "file"),
             ("models.SmallModel.wire_memory", "false"),
-            ("models.SmallModel.keep_warm_seconds", "0"),
-            ("models.SmallModel.ssd_cache_gb", "0"),
+            ("models.SmallModel.keep_warm", "0s"),
+            ("models.SmallModel.disk_cache", "0GB"),
         ]
         for item in expected {
             let row = try #require(try settings.report(key: item.key, describe: false).first)
@@ -190,7 +190,7 @@ struct FeatureSettingsTests {
         #expect(reverted["source"] as? String == "default")
     }
 
-    /// Resolves `auto`, `backed`, and `resident` lookup-table offloading policies accurately against the working set.
+    /// Resolves `auto`, `file`, and `memory` lookup-table offloading policies accurately against the working set.
     @Test func resolvesEmbeddingStoragePolicy() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -203,8 +203,8 @@ struct FeatureSettingsTests {
         #expect(Engine.embeddingStorage(for: root, mode: .auto, workingSetBytes: 2_000) == .resident)
 
         // Explicit overrides win regardless of weight size.
-        #expect(Engine.embeddingStorage(for: root, mode: .backed, workingSetBytes: 100_000) == .backed)
-        #expect(Engine.embeddingStorage(for: root, mode: .resident, workingSetBytes: 100) == .resident)
+        #expect(Engine.embeddingStorage(for: root, mode: .file, workingSetBytes: 100_000) == .backed)
+        #expect(Engine.embeddingStorage(for: root, mode: .memory, workingSetBytes: 100) == .resident)
     }
 
     #if !OIU_REQUIRED_PATCHES_ONLY
@@ -227,8 +227,8 @@ struct FeatureSettingsTests {
                 try Data(#"{"model_type":"\#(type)"}"#.utf8).write(to: root.appendingPathComponent("config.json"))
                 #expect(Engine.expertMemory(for: configuration, workingSetBytes: workingSet) == expected)
             }
-            configuration.expertMemory = .gigabytes(2)
-            #expect(Engine.expertMemory(for: configuration, workingSetBytes: 10) == .gigabytes(2))
+            configuration.expertMemory = .atMost(.gigabytes(2))
+            #expect(Engine.expertMemory(for: configuration, workingSetBytes: 10) == .atMost(.gigabytes(2)))
         }
 
         /// Counts only the weights that the loader reads, and survives a damaged header.
@@ -394,7 +394,7 @@ struct FeatureSettingsTests {
         #expect(kv8Print != int8Print)
     }
 
-    /// A change in the vendor code of one model family starts a new SSD cache for that family and for families
+    /// A change in the vendor code of one model family starts a new disk cache for that family and for families
     /// without a checksum of their own, and keeps the caches of the others. A separate draft head counts too.
     @Test func theFingerprintFollowsTheCodeOfItsModelFamily() throws {
         let root = try Self.makeDirectory()

@@ -103,7 +103,7 @@ oiu settings set 'models.Qwen3.5-4B-OptiQ-4bit.context_window' 32768 --config ~/
 oiu settings get 'models.Qwen3.5-4B-OptiQ-4bit.temperature' --config ~/.config/oiu/config.toml
 ```
 
-`oiu settings` shows the value each checkpoint really gets and where it came from, for example `temperature = 0.7 (generation_config.json)` or `draft_model = .../optiq/mtp.safetensors (checkpoint (optiq/mtp.safetensors))`. Runtime features such as `drafting`, `mtp_drafts`, `embedding_storage`, `wire_memory`, `keep_warm_seconds` and `ssd_cache_gb` can also be configured both globally and per model in `[models."FOLDER"]` or with `oiu settings set`. To pair a model with a separate MTP drafter folder instead of its own head, set `models."FOLDER".draft_model`:
+`oiu settings` shows the value each checkpoint really gets and where it came from, for example `temperature = 0.7 (generation_config.json)` or `draft_model = .../optiq/mtp.safetensors (checkpoint (optiq/mtp.safetensors))`. Runtime features such as `drafting`, `mtp_drafts`, `embedding_storage`, `wire_memory`, `keep_warm` and `disk_cache` can also be configured both globally and per model in `[models."FOLDER"]` or with `oiu settings set`. To pair a model with a separate MTP drafter folder instead of its own head, set `models."FOLDER".draft_model`:
 
 ```sh
 oiu settings set 'models.Qwen3.8-27B-OptiQ-4bit.draft_model' ~/Models/Qwen3.8-27B-MTP-4bit
@@ -163,7 +163,7 @@ uio settings set 'models."local/Qwen3.5-4B-OptiQ-4bit".context_window' 32768 'mo
 
 ## Run on demand
 
-`oiu serve` runs until you stop it. After 5 minutes without requests, it unloads the model, and the next request loads it again (`model_idle_seconds`). `oiu install` lets launchd (the macOS service manager) start the daemon when a request arrives instead. That daemon unloads the model in the same way, and exits after 10 minutes without requests.
+`oiu serve` runs until you stop it. After 5 minutes without requests, it unloads the model, and the next request loads it again ([`unload_after`](reference/configuration.md#idle-times-exit_after-and-unload_after)). `oiu install` lets launchd (the macOS service manager) start the daemon when a request arrives instead. That daemon unloads the model in the same way, and exits after 10 minutes without requests (`exit_after`).
 
 ```sh
 oiu install --model ~/Models/Qwen3.5-4B-OptiQ-4bit --model-id qwen3.5-4b
@@ -177,9 +177,9 @@ oiu install --model ~/Models/Qwen3.5-4B-OptiQ-4bit --model-id qwen3.5-4b
 
 launchd starts the daemon once right after the installation. That daemon exits after the idle time like any other.
 
-The daemon writes its operational log to the macOS unified log (subsystem `local.oiu`), which macOS rotates automatically. Read it with `oiu logs` or `oiu logs --follow`. A daemon started by hand with `oiu serve` also writes each log line to its terminal, and never exits on its own. `idle_seconds` sets the idle time under launchd, see [configuration](reference/configuration.md).
+The daemon writes its operational log to the macOS unified log (subsystem `local.oiu`), which macOS rotates automatically. Read it with `oiu logs` or `oiu logs --follow`. A daemon started by hand with `oiu serve` also writes each log line to its terminal, and never exits on its own. Under launchd, it exits after the time in `exit_after`, such as `"10m"`.
 
-Before an idle exit, a model switch, or a graceful stop, the daemon writes its prompt caches to the SSD under `prompts` in the cache directory. The next request can reuse the saved work. `ssd_cache_gb` sets the shared disk budget (5 GB by default). Stopping a foreground daemon with `SIGINT` or `SIGTERM` writes the prompt caches and removes its socket. Use `oiu cache list` to see disk usage and `oiu logs --follow` to follow the installed service.
+Before an idle exit, a model switch, or a graceful stop, the daemon writes its prompt caches to disk under `prompts` in the cache directory. The next request can reuse the saved work. `disk_cache` sets the disk space that all models share (`"5GB"` by default). Stopping a foreground daemon with `SIGINT` or `SIGTERM` writes the prompt caches and removes its socket. Use `oiu cache list` to see disk usage and `oiu logs --follow` to follow the installed service.
 
 To remove the LaunchAgent and the installed program:
 
@@ -238,7 +238,7 @@ What happens to oiu in each situation:
 |---|---|---|
 | The screen is locked | Nothing changes. Your login session goes on, and launchd starts the daemon on the next request as usual. | Normal answers. |
 | The Mac sleeps (idle sleep, the lid closes, or you choose Sleep) | No program runs, oiu included. When the Mac wakes, oiu goes on where it stopped. | A request from another device fails or times out. It does not wake the Mac. |
-| You log out | macOS stops the LaunchAgent. A running daemon writes its prompt caches to the SSD and exits, and launchd closes the socket. | Requests fail until you log in again. |
+| You log out | macOS stops the LaunchAgent. A running daemon writes its prompt caches to disk and exits, and launchd closes the socket. | Requests fail until you log in again. |
 | You log in again | launchd loads the LaunchAgent again, because it is still installed. You do not need to run `oiu install` again. | The first request starts the daemon, which loads the model first. |
 | The Mac starts up or restarts | Nothing runs until you log in. With FileVault on, macOS keeps the disk locked until you log in, so this is true even for system jobs. | Requests fail until you log in. After a power failure, someone has to log in at the Mac. |
 
@@ -259,7 +259,7 @@ A MacBook sleeps when you close its lid, also with `caffeinate`, unless it is co
 macOS lets the GPU use only a part of the Mac's memory, about 27 GB on a 32 GB Mac. The model's weights, the running prompt and the prompt caches of earlier conversations share that part. A large model leaves little room, and an agent with subagents keeps several conversations at once. A long prompt can then fail after minutes of work. Try these steps in order:
 
 1. **Measure what fits.** Run `oiu calibrate` while no daemon runs. It saves a context window that fits this Mac, so the daemon refuses a prompt that is too long at once. It takes a few minutes, and longer for a large model.
-2. **Keep fewer conversations in memory.** Lower `cache_memory_mb`. Older conversations then move to the SSD, and continue from there. For most models that costs little time.
+2. **Keep fewer conversations in memory.** Lower `memory_cache`. Older conversations then move to the disk cache, and continue from there. For most models that costs little time.
 3. **Store the conversation in 8 bits.** A longer prompt then fits. On M5 and newer, this is the default for every model that supports it. On M1 to M4, set `kv_bits = 8` for the model. It can read prompts more slowly there ([8-bit KV cache](reference/configuration.md#8-bit-kv-cache-kv_bits)).
 4. **Give the GPU more memory.** Choose a limit that leaves at least 4 GB for macOS, in MB. For example, `sudo sysctl iogpu.wired_limit_mb=28672` allows 28 GB on a 32 GB Mac. Close other large programs while the model runs. The limit is lost at a restart, and `0` brings the default back.
 5. **Use a smaller model**, or the same model with fewer bits per weight.

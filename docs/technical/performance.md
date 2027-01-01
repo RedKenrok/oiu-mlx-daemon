@@ -11,7 +11,7 @@ The defaults are a good start on every Mac. These changes are worth it in some c
 | Read long prompts faster on M5 and newer | [`prefill_bits = 8`](../reference/configuration.md#int8-prefill-prefill_bits--8) | Qwen4, Muse Glimmer, Qwen3.5, Qwen3.8 | The answers change a little |
 | A longer context, or less memory, on M1 to M4 | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits) | All except Mistral 5 | The answers change a little. The speed there is not measured |
 | Write faster after a long prompt on M5 and newer | [`kv_bits = 16`](../reference/configuration.md#8-bit-kv-cache-kv_bits) | Muse Glimmer | A shorter context |
-| Much less memory, or a model that does not fit | [`expert_memory_gb`](../reference/configuration.md#expert-streaming-expert_memory_gb) | Qwen4, Mistral 5 Nano | Slower answers, prompts and turns |
+| Much less memory, or a model that does not fit | [`expert_memory`](../reference/configuration.md#expert-streaming-expert_memory) | Qwen4, Mistral 5 Nano | Slower answers, prompts and turns |
 | Write 16 to 54% faster on Qwen3.8 | `mtp_drafts = 3` | Qwen3.8 | A `seed` no longer repeats an answer. The default of 1 is best for Qwen4 |
 | Write faster on Muse Glimmer | [Meta's draft model](../getting-started.md) | Muse Glimmer 1.5 | About 3 GB of memory |
 | A prompt that is just too long | [`oiu calibrate`](../reference/configuration.md#calibrating-the-context-window) | All | A few minutes to more than half an hour, and again after a change of a memory setting |
@@ -23,8 +23,8 @@ For agent work, choose the largest model that fits. Smaller models are faster, b
 - **Decode waits for memory.** Each token reads all weights that it uses. So a dense model writes at about the same speed in every engine, and a mixture-of-experts model writes several times as fast.
 - **Drafts help most on repeated text.** A changed file or a copy is several times as fast, and new prose gains less. Copies from the conversation work for every model, also without a draft model.
 - **A long prompt waits for the GPU.** M5 and newer have tensor units (parts of the GPU for matrix products), which oiu uses.
-- **The second turn of a conversation is short,** because oiu reads only what is new. After a restart, it continues from the SSD, almost as fast as from memory.
-- **The first request after a start waits for the load of the model.** Later requests do not, as long as the model stays in memory (`model_idle_seconds`).
+- **The second turn of a conversation is short,** because oiu reads only what is new. After a restart, it continues from the disk cache, almost as fast as from memory.
+- **The first request after a start waits for the load of the model.** Later requests do not, as long as the model stays in memory (`unload_after`).
 
 ## How the comparison is measured
 
@@ -45,7 +45,7 @@ The setup of the current tables:
 | oiu | `fd6e05a` with all patches |
 | oMLX | 0.8.9 |
 | Checkpoints | `Qwen4-35B-A3B-oQ4e-mtp`, `Muse-Glimmer-1.5-30B-oQ4e` and `NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (Mistral 5 Nano) |
-| Both programs | The memory guard is `aggressive`. No run finds a prompt of an earlier run in a cache on the SSD |
+| Both programs | The memory guard is `aggressive`. No run finds a prompt of an earlier run in a disk cache |
 
 The settings of each row. Everything else has its default, apart from a higher context limit (300,000 tokens) in the context search:
 
@@ -78,7 +78,7 @@ These designs were measured and are slower, or they fail. The note of a patch na
 - **Larger command buffers, or a higher memory limit for MLX.** Both are level or slower.
 - **`madvise` for the n-gram rows.** It is slower than reading them with threads.
 - **Reading the checkpoint past the file cache (`F_NOCACHE`).** The load takes more than twice as long.
-- **Reading the SSD cache files ahead of MLX.** The data then passes through memory twice.
+- **Reading the disk cache files ahead of MLX.** The data then passes through memory twice.
 - **Turning off MLX's graph compilation.** Decode is about 5% slower without it.
 - **Embeddings in larger groups than 1,024 tokens.** The same inputs then take longer.
 

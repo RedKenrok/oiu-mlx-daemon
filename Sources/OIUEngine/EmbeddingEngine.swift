@@ -15,7 +15,7 @@ public protocol HostedEmbeddingEngine: AnyObject, Sendable {
 }
 
 /// Runs embedding forward passes inside `MLXSerialExecutor` via `MLXEmbedders`, pooling and L2-normalizing
-/// vectors according to the checkpoint's configuration without using any turn or SSD cache.
+/// vectors according to the checkpoint's configuration without using any turn or disk cache.
 public actor EmbeddingEngine: HostedEmbeddingEngine {
     public nonisolated var unownedExecutor: UnownedSerialExecutor {
         MLXSerialExecutor.queue.asUnownedSerialExecutor()

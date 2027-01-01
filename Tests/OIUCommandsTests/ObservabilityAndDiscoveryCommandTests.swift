@@ -47,6 +47,7 @@ struct ObservabilityAndDiscoveryCommandTests {
 
         try LaunchAgent.install(
             arguments: [
+                "--config", root.appendingPathComponent("config.toml").path,
                 "--model", modelDir.path,
                 "--socket", socketPath,
                 "--cache-directory", root.appendingPathComponent("cache").path,

@@ -212,7 +212,7 @@ struct ManagementFixesTests {
         configuration.modelsDirectory = modelsRoot.path
         configuration.socket = root.appendingPathComponent("oiu.sock").path
         configuration.cacheDirectory = root.appendingPathComponent("cache").path
-        configuration.ssdCacheGB = 5
+        configuration.diskCache = .gigabytes(5)
         configuration.contextWindow = 4_096
         configuration.tls = Configuration.TLS(
             address: "127.0.0.1", port: httpsPort, certificate: certFile.path, key: privateKeyFile.path,
@@ -253,13 +253,16 @@ struct ManagementFixesTests {
                 propertyListExists: { false },
                 checkMetalToolchain: { (false, "metal compiler missing") },
                 availableDiskBytes: { _ in 1_000_000_000 },
-                wiredLimitMB: { 8_192 })
+                wiredLimitMB: { 8_192 },
+                totalMemory: 1_000_000)
         }
 
         let warnings = try #require(diagnostics["warnings"] as? String)
         #expect(warnings.contains("Metal toolchain"))
         #expect(warnings.contains("chat_template"))
         #expect(warnings.contains("free disk space"))
+        #expect(warnings.contains("is smaller than disk_cache (5GB)"))
+        #expect(warnings.contains("is larger than the memory of this Mac"))
         #expect(warnings.contains("prefill_step_size"))
         #expect(warnings.contains("iogpu.wired_limit_mb"))
         #expect(diagnostics["live_socket"] as? String == "ok")

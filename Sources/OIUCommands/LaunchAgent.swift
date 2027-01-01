@@ -57,7 +57,7 @@ public enum LaunchAgent {
             // The default type lets macOS slow a background job down, and a model
             // turn is work the user is waiting for.
             "ProcessType": "Interactive",
-            // Give a running answer and SSD cache writes room to finish cleanly instead of
+            // Give a running answer and disk cache writes room to finish cleanly instead of
             // launchd's 20 s default before SIGKILL.
             "ExitTimeOut": 120,
             // launchd defaults to a soft limit of 256 open files, which multi-shard checkpoints,

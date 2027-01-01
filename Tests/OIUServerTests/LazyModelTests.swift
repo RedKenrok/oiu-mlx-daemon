@@ -17,7 +17,7 @@ import Testing
 @testable import OIUServer
 
 /// Verifies lazy model loading across single-model and directory modes, generation-only idle
-/// tracking, `model_idle_seconds` unloading, `preload`, `keep_warm_on_battery`, background
+/// tracking, `unload_after` unloading, `preload`, `keep_warm_on_battery`, background
 /// priority transitions, and `/health` + `daemon.json` model state reporting.
 struct LazyModelTests {
     /// Memory pressure frees memory of the experts after the cold prompt caches, but not of a model that was unloaded in the meantime.
@@ -345,7 +345,7 @@ struct LazyModelTests {
         #expect(message == "model load failed: Unsupported model type: unknown_type")
     }
 
-    /// Repeated `/health` polling does not keep a loaded model past `model_idle_seconds`: weights
+    /// Repeated `/health` polling does not keep a loaded model past `unload_after`: weights
     /// unload, caches persist, wired buffers release, and `/health` reports `model_loaded: false`.
     @Test func healthPollingDoesNotPreventModelIdleUnload() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-model-idle-\(UUID().uuidString)")
@@ -381,7 +381,7 @@ struct LazyModelTests {
         #expect(response.contains("200 OK"))
         #expect(loadCount.withLockedValue { $0 } == 1)
 
-        // Continuously poll /health across the 250 ms model_idle_seconds window. If polling kept the model loaded, it would stay loaded for this whole minute, so the long limit does not weaken the check.
+        // Continuously poll /health across the 250 ms unload_after window. If polling kept the model loaded, it would stay loaded for this whole minute, so the long limit does not weaken the check.
         let pollEnd = ContinuousClock.now.advanced(by: .seconds(60))
         var sawUnloaded = false
         while ContinuousClock.now < pollEnd {
@@ -488,43 +488,43 @@ struct LazyModelTests {
         #expect(!ProcessPriorityController.isDarwinBackground())
     }
 
-    /// Validates `preload`, `model_idle_seconds`, and `keep_warm_on_battery` settings globally and per model.
+    /// Validates `preload`, `unload_after`, and `keep_warm_on_battery` settings globally and per model.
     @Test func lazyModelSettingsResolveAndValidate() throws {
-        // Default model_idle_seconds clamps down to idle_seconds when idle_seconds < 300.
-        let shortIdle = try Configuration.resolve(values: ["model": "/m", "idle_seconds": 60], flags: [:])
-        #expect(shortIdle.idleSeconds == 60)
-        #expect(shortIdle.modelIdleSeconds == 60)
+        // Default unload_after clamps down to exit_after when exit_after < 300.
+        let shortIdle = try Configuration.resolve(values: ["model": "/m", "exit_after": 60], flags: [:])
+        #expect(shortIdle.exitAfter.seconds == 60)
+        #expect(shortIdle.unloadAfter.seconds == 60)
         #expect(shortIdle.preload == false)
         #expect(shortIdle.keepWarmOnBattery == true)
 
-        // Explicit model_idle_seconds > idle_seconds is refused.
+        // Explicit unload_after > exit_after is refused.
         #expect(throws: ConfigurationError.self) {
             _ = try Configuration.resolve(
-                values: ["model": "/m", "idle_seconds": 60, "model_idle_seconds": 120], flags: [:])
+                values: ["model": "/m", "exit_after": 60, "unload_after": 120], flags: [:])
         }
 
         // Valid explicit flags and per-model profile overrides.
         let configured = try Configuration.resolve(
             values: [
                 "model": "/tmp/Alpha",
-                "idle_seconds": 600,
-                "model_idle_seconds": 120,
+                "exit_after": 600,
+                "unload_after": 120,
                 "preload": true,
                 "keep_warm_on_battery": false,
             ], flags: [:])
-        #expect(configured.modelIdleSeconds == 120)
+        #expect(configured.unloadAfter.seconds == 120)
         #expect(configured.preload == true)
         #expect(configured.keepWarmOnBattery == false)
 
-        // Per-model profile setting model_idle_seconds > idle_seconds is refused.
+        // Per-model profile setting unload_after > exit_after is refused.
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-prof-idle-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: root) }
         let checkpoint = try Self.makeCheckpoint(in: root, name: "Alpha")
         let badProfile = try Configuration.resolve(
             values: [
                 "model": checkpoint.path,
-                "idle_seconds": 60,
-                "models": ["Alpha": ["model_idle_seconds": 90]],
+                "exit_after": 60,
+                "models": ["Alpha": ["unload_after": 90]],
             ], flags: [:])
         #expect(throws: ConfigurationError.self) {
             _ = try ModelCatalog(badProfile)
@@ -563,7 +563,7 @@ struct LazyModelTests {
         let batteryEngine = Engine(
             container: container, renderer: renderer, sampling: SamplingDefaults(modelDirectory: checkpoint),
             prefillStepSize: 16, cacheBudget: 0, snapshotInterval: 0,
-            keepWarmWindowOverride: .milliseconds(120), keepWarmOnBattery: false,
+            keepWarm: .milliseconds(120), keepWarmOnBattery: false,
             isOnBattery: { onBattery.withLockedValue { $0 } })
         batteryEngine.startKeepingWarm(interval: .milliseconds(25))
         #expect(!batteryEngine.isKeepWarmActive)

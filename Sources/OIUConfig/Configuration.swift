@@ -5,8 +5,8 @@ import TOMLDecoder
 /// Controls whether lookup-only tables (such as Qwen4's n-gram table) stay in the checkpoint file or load into memory.
 public enum EmbeddingStorageMode: String, Sendable, Equatable {
     case auto
-    case backed
-    case resident
+    case file
+    case memory
 }
 
 /// The daemon reads ~/.config/oiu/config.toml unless --config names another file. Flags take precedence.
@@ -43,50 +43,47 @@ public struct Configuration: Sendable {
     /// The default depends on the Mac's memory (see `memoryDefaults`) and is at most `largeDensePrefillStepSize` for a large dense model.
     public var prefillStepSize = Configuration.memoryDefaults(totalRAM: ProcessInfo.processInfo.physicalMemory)
         .prefillStepSize
-    /// Seconds without any connection before a daemon that launchd started exits,
-    /// which gives the model's memory back to the system. launchd starts it again on
-    /// the next connection. A longer time keeps the model loaded through a human pause.
-    public var idleSeconds = 600
+    /// Time without generation before a daemon that launchd started exits. launchd starts it again on the next connection. The daemon outlives its model, so this is at least `unloadAfter`.
+    public var exitAfter = TimeSpan(seconds: 600)
     /// Holds the lock that keeps a second daemon from using the same caches.
     public var cacheDirectory = "~/Library/Caches/oiu"
     /// Memory for the prompt cache, besides the cache of the most recent request.
     /// The default depends on the Mac's memory (see `memoryDefaults`).
-    public var cacheMemoryMB = Configuration.memoryDefaults(totalRAM: ProcessInfo.processInfo.physicalMemory)
-        .cacheMemoryMB
+    public var memoryCache = Configuration.memoryDefaults(totalRAM: ProcessInfo.processInfo.physicalMemory)
+        .memoryCache
 
     /// The context window, turn cache memory and prompt step that suit a Mac with `totalRAM` bytes.
     ///
     /// Below 32 GB the defaults suit an 8 GB Mac with a 4B model: the weights and the
-    /// running request's own cache leave about 512 MiB free. A 32 GB Mac runs Qwen4,
+    /// running request's own cache leave about 512 MB free. A 32 GB Mac runs Qwen4,
     /// whose 21 GB of weights leave room for a 65,536-token request (about 1.5 GB of
     /// attention cache) and 2 GB of older conversations, measured without swapping.
     /// Prompt steps of 2,048 tokens read Qwen4 prompts about a quarter faster than steps
     /// of 512, because the expert products get more rows per expert, at the same peak
     /// footprint. The memory check before each prompt still refuses what does not fit.
-    static func memoryDefaults(totalRAM: UInt64) -> (contextWindow: Int, cacheMemoryMB: Int, prefillStepSize: Int) {
+    static func memoryDefaults(totalRAM: UInt64) -> (contextWindow: Int, memoryCache: ByteSize, prefillStepSize: Int) {
         // macOS reports a little less than the nominal size on some Macs.
         if totalRAM >= 120 << 30 {
-            return (65_536, 8192, 2048)
+            return (65_536, .gigabytes(8), 2048)
         }
         if totalRAM >= 60 << 30 {
-            return (65_536, 4096, 2048)
+            return (65_536, .gigabytes(4), 2048)
         }
         if totalRAM >= 30 << 30 {
-            return (65_536, 2048, 2048)
+            return (65_536, .gigabytes(2), 2048)
         }
-        return (32_768, 512, 512)
+        return (32_768, .megabytes(512), 512)
     }
     /// The prompt step for large dense models, which gain little from longer steps and can lose speed with INT8. `ModelCatalog` applies it to models that `isLargeDenseModel` recognises.
     static let largeDensePrefillStepSize = 512
-    /// The longest prompt step that the daemon chooses itself with `expert_memory_gb`. Longer steps gain little more and need much more memory.
+    /// The longest prompt step that the daemon chooses itself with `expert_memory`. Longer steps gain little more and need much more memory.
     public static let largestStreamingPrefillStepSize = 8192
     /// Tokens between extra snapshots while a long prompt is read. Each snapshot
     /// costs a copy of the layers that cannot be cut back (about 48 MiB for
     /// Qwen3.5-4B). 0 turns the extra snapshots off.
     public var snapshotInterval = 16_384
-    /// Disk space in GB for prompt caches in the cache directory, which survive an
-    /// idle exit. 0 disables SSD prompt-cache persistence globally or for one model.
-    public var ssdCacheGB = 5
+    /// Disk space for the prompt caches of all models in the cache directory, which survive an exit of the daemon. 0 turns the disk cache off, globally or for one model.
+    public var diskCache = ByteSize.gigabytes(5)
     /// Writes every chat request body into `requests` in the cache directory, so a
     /// real conversation can be replayed for measurements. Off by default, because
     /// the files hold conversation content.
@@ -119,21 +116,21 @@ public struct Configuration: Sendable {
 
     /// Qwen4 prompt-step Metal kernels enabled at run time.
     public var promptKernels: [String] = Configuration.defaultPromptKernels
-    /// Controls whether lookup-only tables stay in the checkpoint file (`backed`), load into memory (`resident`), or decide automatically (`auto`).
+    /// Controls whether lookup-only tables stay in the checkpoint file (`file`), load into memory (`memory`), or decide automatically (`auto`).
     public var embeddingStorage = EmbeddingStorageMode.auto
     /// The most memory for the routed experts of a mixture-of-experts model. The others are read from
     /// the checkpoint file when a step needs them.
     public var expertMemory = ExpertMemory.all
     /// Keeps MLX weight and cache buffers wired up to the GPU working set so macOS does not compress them between requests.
     public var wireMemory = true
-    /// Seconds to keep the GPU awake after the last request so macOS does not unwire buffers. 0 disables keep-warm ticks.
-    public var keepWarmSeconds = 300
+    /// Time to keep the GPU awake after the last request so macOS does not unwire buffers. 0 disables keep-warm ticks.
+    public var keepWarm = TimeSpan(seconds: 300)
     /// Whether keep-warm GPU ticks run while the Mac is powered by battery.
     public var keepWarmOnBattery = true
     /// Loads the model at startup instead of waiting for the first generation request.
     public var preload = false
-    /// Seconds without generation before unloading model weights to free memory. 0 disables unloading.
-    public var modelIdleSeconds = 300
+    /// Time without generation before unloading model weights to free memory. 0 disables unloading.
+    public var unloadAfter = TimeSpan(seconds: 300)
     /// How much memory pressure the daemon accepts before it refuses prompts or frees caches.
     public var memoryGuard = MemoryGuard.balanced
     public var tls: TLS?
@@ -209,7 +206,7 @@ public struct Configuration: Sendable {
 
     /// launchd does not start a job again within 10 seconds of its previous start.
     /// A daemon that stays alive at least that long never makes a request wait for this limit.
-    public static let minimumIdleSeconds = 10
+    public static let minimumExitAfter = TimeSpan(seconds: 10)
 
     public static var usage: String {
         """
@@ -247,10 +244,39 @@ public struct Configuration: Sendable {
                 }
                 return object
             }
-            return try [String: Any](TOMLTable(source: data))
+            return try parseTOML(source)
+        } catch let error as ConfigurationError {
+            throw ConfigurationError(message: "\(file.path): \(error)")
         } catch {
             throw ConfigurationError(message: "\(file.path): \(error)")
         }
+    }
+
+    /// Reads TOML `source`, and shows the right form when a size or a time lacks its quotes.
+    static func parseTOML(_ source: String) throws -> [String: Any] {
+        do {
+            return try [String: Any](TOMLTable(source: source))
+        } catch {
+            guard let fix = unquotedValueFix(in: source) else { throw error }
+            throw ConfigurationError(message: "a value with a unit needs quotes: \(fix)")
+        }
+    }
+
+    /// The first line of `source` that has a size or a time without quotes, such as `disk_cache = 32gb`, in its right form.
+    private static func unquotedValueFix(in source: String) -> String? {
+        for line in source.split(whereSeparator: \.isNewline) {
+            guard let match = line.wholeMatch(of: /\s*([A-Za-z_]+)\s*=\s*([0-9][0-9.]*\s*[A-Za-z]+)\s*(?:#.*)?/),
+                let type = SettingDescriptor.byKey[String(match.1)]?.valueType
+            else { continue }
+            switch type {
+            case .size, .time: break
+            default: continue
+            }
+            if let literal = try? type.tomlLiteral(for: String(match.2), key: String(match.1)) {
+                return "\(match.1) = \(literal)"
+            }
+        }
+        return nil
     }
 
     /// Apply flags after flattening the TLS table so each flag overrides only its own field.
@@ -359,11 +385,13 @@ public struct Configuration: Sendable {
     /// A command line model selection replaces the file's selection, including its mode.
     static func resolve(values file: [String: Any], flags: [String: String]) throws -> Configuration {
         for key in file.keys.sorted() where !knownFileKeys.contains(key) {
+            if let message = RenamedSettings.message(forKey: key) { throw ConfigurationError(message: message) }
             throw ConfigurationError(
                 message: unknownKeyMessage("unknown setting \(key)", query: key, candidates: knownFileKeys))
         }
         for key in flags.keys.sorted() where !knownFlagKeys.contains(key) {
             let flagName = key.replacingOccurrences(of: "_", with: "-")
+            if let message = RenamedSettings.message(forFlag: flagName) { throw ConfigurationError(message: message) }
             let flagCandidates = Set(knownFlagKeys.map { $0.replacingOccurrences(of: "_", with: "-") })
             throw ConfigurationError(
                 message: unknownKeyMessage(
@@ -407,6 +435,16 @@ public struct Configuration: Sendable {
             guard let value = Int(text) else { throw ConfigurationError(message: "\(key) must be a number") }
             return value
         }
+        /// The text of a setting that passes the check of its descriptor, so that the file, a flag and `oiu settings set` refuse the same values with the same words.
+        func checked(_ key: String) throws -> String? {
+            guard let text = string(key) else { return nil }
+            try SettingDescriptor.byKey[key]?.valueType.validate(text, key: key)
+            return text
+        }
+        /// Reads an amount of memory or disk space.
+        func size(_ key: String) throws -> ByteSize? { try checked(key).flatMap { ByteSize($0) } }
+        /// Reads a length of time.
+        func time(_ key: String) throws -> TimeSpan? { try checked(key).flatMap { TimeSpan($0) } }
 
         var configuration = Configuration()
         configuration.model = string("model").map(expand) ?? ""
@@ -430,6 +468,9 @@ public struct Configuration: Sendable {
             }
             for (name, table) in tables.sorted(by: { $0.key < $1.key }) {
                 for key in table.keys.sorted() where !knownProfileKeys.contains(key) {
+                    if let message = RenamedSettings.message(forKey: "models.\(name).\(key)") {
+                        throw ConfigurationError(message: message)
+                    }
                     throw ConfigurationError(
                         message: unknownKeyMessage(
                             "unknown setting models.\(name).\(key)", query: key, candidates: knownProfileKeys,
@@ -448,9 +489,9 @@ public struct Configuration: Sendable {
         // A profile may override the file's global value, but never an explicit flag.
         for key in [
             "context_window", "max_output_tokens", "temperature", "prefill_step_size", "snapshot_interval",
-            "cache_memory_mb", "ssd_cache_gb", "drafting", "mtp_drafts", "kv_bits", "prefill_bits",
-            "prompt_kernels", "embedding_storage", "expert_memory_gb", "wire_memory", "keep_warm_seconds",
-            "keep_warm_on_battery", "preload", "model_idle_seconds",
+            "memory_cache", "disk_cache", "drafting", "mtp_drafts", "kv_bits", "prefill_bits",
+            "prompt_kernels", "embedding_storage", "expert_memory", "wire_memory", "keep_warm",
+            "keep_warm_on_battery", "preload", "unload_after",
         ] {
             configuration.sources[key] = flags[key] != nil ? "flag" : file[key] != nil ? "file" : "default"
         }
@@ -465,11 +506,11 @@ public struct Configuration: Sendable {
         configuration.queueSize = try int("queue_size") ?? configuration.queueSize
         configuration.socket = expand(string("socket") ?? configuration.socket)
         configuration.prefillStepSize = try int("prefill_step_size") ?? configuration.prefillStepSize
-        configuration.idleSeconds = try int("idle_seconds") ?? configuration.idleSeconds
+        configuration.exitAfter = try time("exit_after") ?? configuration.exitAfter
         configuration.cacheDirectory = expand(string("cache_directory") ?? configuration.cacheDirectory)
-        configuration.cacheMemoryMB = try int("cache_memory_mb") ?? configuration.cacheMemoryMB
+        configuration.memoryCache = try size("memory_cache") ?? configuration.memoryCache
         configuration.snapshotInterval = try int("snapshot_interval") ?? configuration.snapshotInterval
-        configuration.ssdCacheGB = try int("ssd_cache_gb") ?? configuration.ssdCacheGB
+        configuration.diskCache = try size("disk_cache") ?? configuration.diskCache
         if let record = string("record_requests") {
             guard let value = Bool(record) else {
                 throw ConfigurationError(message: "record_requests must be true or false")
@@ -502,23 +543,16 @@ public struct Configuration: Sendable {
             configuration.promptKernels = try parseAllowedList(
                 rawKernels, allowed: Self.allPromptKernels, key: "prompt_kernels")
         }
-        if let text = string("embedding_storage") {
-            guard let mode = EmbeddingStorageMode(rawValue: text) else {
-                throw ConfigurationError(message: "embedding_storage must be auto, backed or resident")
-            }
-            configuration.embeddingStorage = mode
-        }
-        if let text = string("expert_memory_gb") {
-            guard let value = ExpertMemory(text) else {
-                throw ConfigurationError(message: "expert_memory_gb must be all, auto or a number above 0")
-            }
-            configuration.expertMemory = value
-        }
+        configuration.embeddingStorage =
+            try checked("embedding_storage").flatMap { EmbeddingStorageMode(rawValue: $0) }
+            ?? configuration.embeddingStorage
+        configuration.expertMemory =
+            try checked("expert_memory").flatMap { ExpertMemory($0) } ?? configuration.expertMemory
         if let text = string("wire_memory") {
             guard let value = Bool(text) else { throw ConfigurationError(message: "wire_memory must be true or false") }
             configuration.wireMemory = value
         }
-        configuration.keepWarmSeconds = try int("keep_warm_seconds") ?? configuration.keepWarmSeconds
+        configuration.keepWarm = try time("keep_warm") ?? configuration.keepWarm
         if let text = string("keep_warm_on_battery") {
             guard let value = Bool(text) else {
                 throw ConfigurationError(message: "keep_warm_on_battery must be true or false")
@@ -529,13 +563,9 @@ public struct Configuration: Sendable {
             guard let value = Bool(text) else { throw ConfigurationError(message: "preload must be true or false") }
             configuration.preload = value
         }
-        if let explicitModelIdle = try int("model_idle_seconds") {
-            configuration.modelIdleSeconds = explicitModelIdle
-        } else {
-            // When `model_idle_seconds` is left at its default, lower it to `idle_seconds` so
-            // configurations with a shorter `idle_seconds` remain valid without repeating both keys.
-            configuration.modelIdleSeconds = min(configuration.modelIdleSeconds, configuration.idleSeconds)
-        }
+        // A shorter `exit_after` lowers the default of `unload_after`, so that one setting is enough for it.
+        configuration.unloadAfter =
+            try time("unload_after") ?? min(configuration.unloadAfter, configuration.exitAfter)
         if let text = string("memory_guard") {
             guard let value = MemoryGuard(rawValue: text) else {
                 throw ConfigurationError(message: "memory_guard must be safe, balanced, aggressive or off")
@@ -577,16 +607,15 @@ public struct Configuration: Sendable {
         }
         guard configuration.contextWindow > 0, configuration.maxOutputTokens > 0, configuration.queueSize >= 0,
             configuration.prefillStepSize > 0,
-            configuration.cacheMemoryMB >= 0, configuration.snapshotInterval >= 0, configuration.ssdCacheGB >= 0,
-            configuration.keepWarmSeconds >= 0, configuration.modelIdleSeconds >= 0
+            configuration.snapshotInterval >= 0
         else {
             throw ConfigurationError(message: "sizes must be positive")
         }
-        guard configuration.idleSeconds >= minimumIdleSeconds else {
-            throw ConfigurationError(message: "idle_seconds must be at least \(minimumIdleSeconds)")
-        }
-        guard configuration.idleSeconds >= configuration.modelIdleSeconds else {
-            throw ConfigurationError(message: "idle_seconds must be at least model_idle_seconds")
+        guard configuration.exitAfter >= configuration.unloadAfter else {
+            throw ConfigurationError(
+                message:
+                    "exit_after (\(configuration.exitAfter)) must be at least unload_after (\(configuration.unloadAfter))"
+            )
         }
         return configuration
     }
@@ -621,13 +650,13 @@ public struct Configuration: Sendable {
         let wasDefault = (old.sources["prefill_step_size"] ?? "default") == "default"
         let isDefault = (new.sources["prefill_step_size"] ?? "default") == "default"
         if old.prefillStepSize != new.prefillStepSize || wasDefault != isDefault { record("prefill_step_size") }
-        if old.idleSeconds != new.idleSeconds { record("idle_seconds") }
-        if old.modelIdleSeconds != new.modelIdleSeconds { record("model_idle_seconds") }
+        if old.exitAfter != new.exitAfter { record("exit_after") }
+        if old.unloadAfter != new.unloadAfter { record("unload_after") }
         if old.preload != new.preload { record("preload") }
         if old.cacheDirectory != new.cacheDirectory { record("cache_directory") }
-        if old.cacheMemoryMB != new.cacheMemoryMB { record("cache_memory_mb") }
+        if old.memoryCache != new.memoryCache { record("memory_cache") }
         if old.snapshotInterval != new.snapshotInterval { record("snapshot_interval") }
-        if old.ssdCacheGB != new.ssdCacheGB { record("ssd_cache_gb") }
+        if old.diskCache != new.diskCache { record("disk_cache") }
         if old.recordRequests != new.recordRequests { record("record_requests") }
         if old.drafting != new.drafting { record("drafting") }
         if old.mtpDrafts != new.mtpDrafts { record("mtp_drafts") }
@@ -635,9 +664,9 @@ public struct Configuration: Sendable {
         if old.prefillBits != new.prefillBits { record("prefill_bits") }
         if old.promptKernels != new.promptKernels { record("prompt_kernels") }
         if old.embeddingStorage != new.embeddingStorage { record("embedding_storage") }
-        if old.expertMemory != new.expertMemory { record("expert_memory_gb") }
+        if old.expertMemory != new.expertMemory { record("expert_memory") }
         if old.wireMemory != new.wireMemory { record("wire_memory") }
-        if old.keepWarmSeconds != new.keepWarmSeconds { record("keep_warm_seconds") }
+        if old.keepWarm != new.keepWarm { record("keep_warm") }
         if old.keepWarmOnBattery != new.keepWarmOnBattery { record("keep_warm_on_battery") }
         if old.memoryGuard != new.memoryGuard { record("memory_guard") }
 
@@ -658,8 +687,14 @@ public struct Configuration: Sendable {
                 let oldTable = old.profiles[folder] ?? [:]
                 let newTable = new.profiles[folder] ?? [:]
                 let keys = Set(oldTable.keys).union(newTable.keys).sorted()
-                for key in keys where oldTable[key] != newTable[key] {
-                    let behavior = SettingDescriptor.byKey[key]?.reloadBehavior ?? .restartDaemon
+                for key in keys {
+                    let descriptor = SettingDescriptor.byKey[key]
+                    // `300` and `5m` are the same time, so writing one for the other changes nothing.
+                    let values = [oldTable[key], newTable[key]].map { value in
+                        value.map { descriptor?.valueType.canonical($0) ?? $0 }
+                    }
+                    guard values[0] != values[1] else { continue }
+                    let behavior = descriptor?.reloadBehavior ?? .restartDaemon
                     let label = "models.\(folder).\(key)"
                     switch behavior {
                     case .immediate: immediate.append(label)

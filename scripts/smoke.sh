@@ -95,8 +95,8 @@ if [ -n "$smoke_model" ]; then
 model = "$model_dir"
 socket = "$tmp_dir/oiu.sock"
 cache_directory = "$tmp_dir/cache"
-ssd_cache_gb = 0
-keep_warm_seconds = 0
+disk_cache = 0
+keep_warm = 0
 EOF
 else
     model_dir="$tmp_dir/DemoModel"

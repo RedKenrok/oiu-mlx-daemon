@@ -519,7 +519,10 @@ struct HardeningTests {
             waitForSocket: { _ in true })
 
         try LaunchAgent.install(
-            arguments: ["--model", modelDir.path, "--socket", socketPath, "--cache-directory", cachePath],
+            arguments: [
+                "--config", directory.appendingPathComponent("config.toml").path, "--model", modelDir.path, "--socket",
+                socketPath, "--cache-directory", cachePath,
+            ],
             environment: okEnvironment)
         #expect(try Data(contentsOf: installedBinary) == Data("v1-binary".utf8))
         #expect(launchctlCalls.contains { $0.first == "bootstrap" })
@@ -557,7 +560,10 @@ struct HardeningTests {
 
         #expect(throws: ConfigurationError.self) {
             try LaunchAgent.install(
-                arguments: ["--model", modelDir.path, "--socket", socketPath, "--cache-directory", cachePath],
+                arguments: [
+                    "--config", directory.appendingPathComponent("config.toml").path, "--model", modelDir.path,
+                    "--socket", socketPath, "--cache-directory", cachePath,
+                ],
                 environment: failingEnvironment)
         }
         // Program binary, plist, and previous job were all restored.

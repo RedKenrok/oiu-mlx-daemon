@@ -57,7 +57,7 @@ let package = Package(
                 .product(name: "OrderedCollections", package: "swift-collections"),
             ]
         ),
-        // Single MLX owner: engine actor, memory governor, turn cache, SSD cache, calibration, and model host.
+        // Single MLX owner: engine actor, memory governor, turn cache, disk cache, calibration, and model host.
         // Only this target imports MLX, MLXLLM, MLXVLM, or MLXLMCommon.
         .target(
             name: "OIUEngine",

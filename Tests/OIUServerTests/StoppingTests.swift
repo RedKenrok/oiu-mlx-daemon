@@ -17,7 +17,7 @@ import Testing
 
 /// Minimal LLMModel that runs chunked prefill through `LLMModel.prepareInChunks` and records each
 /// chunk after a short sleep so tests can cancel or stop prefill mid-segment.
-private final class ChunkCountingLanguageModel: Module, LLMModel, @unchecked Sendable {
+final class ChunkCountingLanguageModel: Module, LLMModel, @unchecked Sendable {
     let vocabularySize = 32
     let chunkDelayMilliseconds: UInt64
     let chunksProcessed = NIOLockedValueBox(0)
@@ -151,8 +151,9 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
 /// `unload --timeout`, `ExitTimeOut = 120`, and forced exit status codes.
 @Suite(.serialized) struct StoppingTests {
     /// Builds a real `Engine` around `ChunkCountingLanguageModel` with a small prefill chunk size.
-    private static func makeChunkedEngine(
-        prefillStepSize: Int = 4, snapshotInterval: Int = 1000, onChunk: (@Sendable (Int) -> Void)? = nil
+    static func makeChunkedEngine(
+        prefillStepSize: Int = 4, snapshotInterval: Int = 1000, disk: sending DiskCache? = nil,
+        diskCacheFingerprint: String? = "chunked-engine", onChunk: (@Sendable (Int) -> Void)? = nil
     ) throws -> (Engine, ChunkCountingLanguageModel, URL) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
             "oiu-chunk-test-\(UUID().uuidString)")
@@ -171,7 +172,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
         let engine = Engine(
             container: container, renderer: renderer, sampling: SamplingDefaults(modelDirectory: directory),
             prefillStepSize: prefillStepSize, cacheBudget: 16 * 1024 * 1024, snapshotInterval: snapshotInterval,
-            keepWarmSeconds: 0)
+            disk: disk, diskCacheFingerprint: diskCacheFingerprint, keepWarm: .zero)
         return (engine, model, directory)
     }
 
@@ -532,6 +533,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
 
         try LaunchAgent.install(
             arguments: [
+                "--config", directory.appendingPathComponent("config.toml").path,
                 "--model", modelDir.path,
                 "--socket", directory.appending(path: "oiu.sock").path,
                 "--cache-directory", directory.appending(path: "cache").path,

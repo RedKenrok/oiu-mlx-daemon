@@ -33,8 +33,10 @@ public enum SettingValueType: Sendable, Equatable {
     /// One of the listed numbers, or also `auto`.
     case intSet([Int], allowsAuto: Bool = false)
     case double(min: Double, max: Double?)
-    /// A number above `above`, or one of `words`.
-    case doubleOrWord(above: Double, words: [String])
+    /// An amount of memory or disk space (`ByteSize`), or one of `words`.
+    case size(allowsZero: Bool = true, words: [String] = [])
+    /// A length of time (`TimeSpan`) of at least `min`.
+    case time(min: TimeSpan = .zero)
     case enumeration([String])
     case stringList(allowed: [String])
 
@@ -79,13 +81,24 @@ public enum SettingValueType: Sendable, Equatable {
             } else if number < minimum {
                 throw ConfigurationError(message: "\(key) must be a number of at least \(minimum)")
             }
-        case .doubleOrWord(let bound, let words):
-            guard words.contains(input) || Double(input).map({ $0.isFinite && $0 > bound }) == true else {
-                let list = words.joined(separator: ", ")
-                throw ConfigurationError(message: "\(key) must be \(list) or a number above \(Int(bound))")
+        case .size(let allowsZero, let words):
+            guard words.contains(input) || ByteSize(input).map({ allowsZero || $0 != .zero }) == true else {
+                let list = words.isEmpty ? "" : words.joined(separator: ", ") + " or "
+                throw ConfigurationError(
+                    message: "\(key) must be \(list)a size\(allowsZero ? "" : " above 0") such as 5GB or 512MB")
+            }
+        case .time(let minimum):
+            guard let time = TimeSpan(input) else {
+                throw ConfigurationError(message: "\(key) must be a time such as 90s, 10m or 1h")
+            }
+            guard time >= minimum else {
+                throw ConfigurationError(message: "\(key) must be at least \(minimum)")
             }
         case .enumeration(let allowed):
             guard allowed.contains(input) else {
+                if let message = RenamedSettings.message(forValue: input, key: key) {
+                    throw ConfigurationError(message: message)
+                }
                 let list =
                     allowed.count > 1
                     ? allowed.dropLast().joined(separator: ", ") + " or " + allowed.last!
@@ -94,6 +107,15 @@ public enum SettingValueType: Sendable, Equatable {
             }
         case .stringList(let allowed):
             _ = try Configuration.parseAllowedList(input, allowed: allowed, key: key)
+        }
+    }
+
+    /// Writes a size or a time with its unit in one fixed form, so that equal values look the same. Returns other values unchanged.
+    public func canonical(_ input: String) -> String {
+        switch self {
+        case .size: return ByteSize(input)?.description ?? input
+        case .time: return TimeSpan(input)?.description ?? input
+        default: return input
         }
     }
 
@@ -109,8 +131,8 @@ public enum SettingValueType: Sendable, Equatable {
             return Int(input).map { String($0) } ?? OrderedJSON.string(input).serialized
         case .double:
             return String(Double(input)!)
-        case .doubleOrWord:
-            return Double(input).map { String($0) } ?? OrderedJSON.string(input).serialized
+        case .size, .time:
+            return OrderedJSON.string(canonical(input)).serialized
         case .string, .enumeration:
             return OrderedJSON.string(input).serialized
         case .stringList(let allowed):
@@ -128,7 +150,8 @@ public enum SettingValueType: Sendable, Equatable {
         case .intSet(let allowed, let allowsAuto):
             return ((allowsAuto ? ["auto"] : []) + allowed.map(String.init)).joined(separator: "|")
         case .double: return "T"
-        case .doubleOrWord(_, let words): return (words + ["N"]).joined(separator: "|")
+        case .size(_, let words): return (words + ["SIZE"]).joined(separator: "|")
+        case .time: return "TIME"
         case .enumeration(let allowed): return allowed.joined(separator: "|")
         case .string: return "VALUE"
         case .stringList: return "LIST"
@@ -222,28 +245,34 @@ public struct SettingDescriptor: Sendable {
             defaultValue: { 0.7 }, scopes: [.global, .profile], group: .basic, reloadBehavior: .immediate,
             purpose: "Sampling temperature when a request sends none."),
         SettingDescriptor(
-            key: "idle_seconds", flag: "idle-seconds", valueType: .int(min: Configuration.minimumIdleSeconds, max: nil),
-            defaultDisplay: "600",
-            defaultValue: { Configuration().idleSeconds }, scopes: [.global], group: .basic,
+            key: "exit_after", flag: "exit-after", valueType: .time(min: Configuration.minimumExitAfter),
+            defaultDisplay: "`10m`",
+            defaultValue: { Configuration().exitAfter.description }, scopes: [.global], group: .basic,
             reloadBehavior: .immediate,
-            purpose: "Seconds without generation before an idle LaunchAgent exits."),
+            purpose:
+                "Time without generation before a daemon that launchd started exits. At least 10s, and at least unload_after."
+        ),
         SettingDescriptor(
-            key: "model_idle_seconds", flag: "model-idle-seconds", valueType: .int(min: 0, max: nil),
-            defaultDisplay: "300 (capped at `idle_seconds`)",
-            defaultValue: { Configuration().modelIdleSeconds }, scopes: [.global, .profile], group: .basic,
+            key: "unload_after", flag: "unload-after", valueType: .time(),
+            defaultDisplay: "`5m` (at most `exit_after`)",
+            defaultValue: { Configuration().unloadAfter.description }, scopes: [.global, .profile], group: .basic,
             reloadBehavior: .immediate,
-            purpose: "Seconds without generation before unloading model weights; zero disables unloading."),
+            purpose:
+                "Time without generation before the model leaves memory, while the daemon keeps running; 0 turns it off."
+        ),
         SettingDescriptor(
             key: "preload", flag: "preload", valueType: .bool, defaultDisplay: "false",
             defaultValue: { Configuration().preload }, scopes: [.global, .profile], group: .basic,
             reloadBehavior: .restartDaemon,
             purpose: "Load the model at startup instead of waiting for the first generation request."),
         SettingDescriptor(
-            key: "ssd_cache_gb", flag: "ssd-cache-gb", valueType: .int(min: 0, max: nil),
-            defaultDisplay: "5",
-            defaultValue: { Configuration().ssdCacheGB }, scopes: [.global, .profile], group: .basic,
+            key: "disk_cache", flag: "disk-cache", valueType: .size(),
+            defaultDisplay: "`5GB`",
+            defaultValue: { Configuration().diskCache.description }, scopes: [.global, .profile], group: .basic,
             reloadBehavior: .immediate,
-            purpose: "Shared SSD prompt cache budget in GB; zero disables SSD persistence globally or per model."),
+            purpose:
+                "Disk space for saved conversations, shared by all models; 0 turns the disk cache off, for all models or for one."
+        ),
         SettingDescriptor(
             key: "memory_guard", flag: "memory-guard",
             valueType: .enumeration(["safe", "balanced", "aggressive", "off"]), defaultDisplay: "`balanced`",
@@ -321,11 +350,12 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .immediate,
             purpose: "Prompt tokens processed per forward pass during prefill."),
         SettingDescriptor(
-            key: "cache_memory_mb", flag: "cache-memory-mb", valueType: .int(min: 0, max: nil),
-            defaultDisplay: "512 (2048 on 32 GB, 4096 on 64 GB, 8192 on 128 GB+)",
-            defaultValue: { Configuration().cacheMemoryMB }, scopes: [.global, .profile], group: .tuning,
+            key: "memory_cache", flag: "memory-cache", valueType: .size(),
+            defaultDisplay: "`512MB` (`2GB` on 32 GB, `4GB` on 64 GB, `8GB` on 128 GB or more)",
+            defaultValue: { Configuration().memoryCache.description }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .immediate,
-            purpose: "Memory in MiB for older prompt caches besides the most recent conversation."),
+            purpose:
+                "Memory for older conversations. The most recent one does not count, and stays in memory even with 0."),
         SettingDescriptor(
             key: "snapshot_interval", flag: "snapshot-interval", valueType: .int(min: 0, max: nil),
             defaultDisplay: "16384",
@@ -376,18 +406,20 @@ public struct SettingDescriptor: Sendable {
         ),
         SettingDescriptor(
             key: "embedding_storage", flag: "embedding-storage",
-            valueType: .enumeration(["auto", "backed", "resident"]), defaultDisplay: "`auto`",
+            valueType: .enumeration(["auto", "file", "memory"]), defaultDisplay: "`auto`",
             defaultValue: { Configuration().embeddingStorage.rawValue }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
-            purpose: "Keep lookup-only tables in the checkpoint file (backed), in memory (resident), or auto."),
+            purpose:
+                "Where lookup tables such as the n-gram table of Qwen4 stay: in the checkpoint file, in memory, or auto."
+        ),
         SettingDescriptor(
-            key: "expert_memory_gb", flag: "expert-memory-gb",
-            valueType: .doubleOrWord(above: 0, words: ["all", "auto"]),
+            key: "expert_memory", flag: "expert-memory",
+            valueType: .size(allowsZero: false, words: ["all", "auto"]),
             defaultDisplay: "`all`",
-            defaultValue: { Configuration().expertMemory.settingValue }, scopes: [.global, .profile], group: .tuning,
+            defaultValue: { Configuration().expertMemory.description }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Most memory in GB for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set."
+                "Most memory for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set."
         ),
         SettingDescriptor(
             key: "wire_memory", flag: "wire-memory", valueType: .bool, defaultDisplay: "true",
@@ -395,11 +427,11 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .restartDaemon,
             purpose: "Keep MLX weight and cache buffers wired up to the GPU working set between requests."),
         SettingDescriptor(
-            key: "keep_warm_seconds", flag: "keep-warm-seconds", valueType: .int(min: 0, max: nil),
-            defaultDisplay: "300",
-            defaultValue: { Configuration().keepWarmSeconds }, scopes: [.global, .profile], group: .tuning,
+            key: "keep_warm", flag: "keep-warm", valueType: .time(),
+            defaultDisplay: "`5m`",
+            defaultValue: { Configuration().keepWarm.description }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .immediate,
-            purpose: "Seconds to keep the GPU awake after the last request; zero disables keep-warm ticks."),
+            purpose: "Time to keep the GPU awake after the last request; 0 turns it off."),
         SettingDescriptor(
             key: "keep_warm_on_battery", flag: "keep-warm-on-battery", valueType: .bool, defaultDisplay: "true",
             defaultValue: { Configuration().keepWarmOnBattery }, scopes: [.global, .profile], group: .tuning,
@@ -495,8 +527,14 @@ public struct SettingDescriptor: Sendable {
                 case .restartDaemon: reloadCell = "restart"
                 case .reinstallLaunchAgent: reloadCell = "reinstall"
                 }
+                let unitsLink: String
+                switch descriptor.valueType {
+                case .size: unitsLink = " Takes a [size](#sizes-and-times)."
+                case .time: unitsLink = " Takes a [time](#sizes-and-times)."
+                default: unitsLink = ""
+                }
                 lines.append(
-                    "| `\(descriptor.key)` | \(flagCell) | \(descriptor.defaultDisplay) | \(reloadCell) | \(descriptor.purpose) |"
+                    "| `\(descriptor.key)` | \(flagCell) | \(descriptor.defaultDisplay) | \(reloadCell) | \(descriptor.purpose)\(unitsLink) |"
                 )
             }
             return lines.joined(separator: "\n")

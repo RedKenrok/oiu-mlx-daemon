@@ -4,7 +4,7 @@ Applies to `ml-explore/mlx-swift-lm` `main` (`dd9d655b`) on its own. Contains ze
 
 ## Why
 
-A server that manages its own turn cache and SSD persistence needs public access to `LMOutput.State` array serialization (for VLM M-RoPE `ropeDeltas`), `persistentTargetState(from:)`, `MTPDrafterContinuation`, and an `MTPSpeculativeTokenIterator` initializer that resumes a warm cache and returns the updated drafter continuation when generation finishes.
+A server that manages its own turn cache and disk persistence needs public access to `LMOutput.State` array serialization (for VLM M-RoPE `ropeDeltas`), `persistentTargetState(from:)`, `MTPDrafterContinuation`, and an `MTPSpeculativeTokenIterator` initializer that resumes a warm cache and returns the updated drafter continuation when generation finishes.
 
 ## The change
 

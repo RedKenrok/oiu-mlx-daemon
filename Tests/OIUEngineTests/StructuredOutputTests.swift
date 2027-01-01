@@ -433,7 +433,7 @@ struct StructuredOutputTests {
         var configuration = Configuration()
         configuration.model = modelPath
         configuration.cacheDirectory = cacheDirectory.path
-        configuration.ssdCacheGB = 0
+        configuration.diskCache = .zero
         configuration.contextWindow = 4096
         configuration.memoryGuard = .off
         configuration.drafting = mtp ? ["mtp", "copy"] : ["copy"]

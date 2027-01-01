@@ -2,7 +2,7 @@
 
 oiu is a local model server for Apple silicon Macs. It serves one MLX checkpoint or a directory of checkpoints through the OpenAI Chat Completions, Completions and Responses APIs and the Anthropic Messages API, over a Unix socket on the same Mac or over HTTPS from another Mac. When nobody uses the model, launchd keeps the socket open and the daemon exits, giving all of the model's memory back to macOS. oiu was created alongside [uio](https://github.com/RedKenrok/uio-coding-agent) and can be used with it as a coding-agent harness, or with any OpenAI-compatible or Anthropic-compatible client.
 
-It is built on [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm) and includes prompt caching in memory and on SSD. Through [patches](patches/README.md) applied to mlx-swift-lm and MLX, it also adds file-backed sharded lookup tables for large checkpoints, multi-token prediction (MTP) drafting across turns with wide verification and context copying, and custom Metal kernels for faster prefill and decoding.
+It is built on [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm) and includes prompt caching in memory and on disk. Through [patches](patches/README.md) applied to mlx-swift-lm and MLX, it also adds file-backed sharded lookup tables for large checkpoints, multi-token prediction (MTP) drafting across turns with wide verification and context copying, and custom Metal kernels for faster prefill and decoding.
 
 ## Get started
 

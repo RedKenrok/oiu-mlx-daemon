@@ -60,12 +60,12 @@ struct MemoryPressureTests {
     @Test func expertPlanStaysWithinItsLimits() {
         let automatic = Self.expertPlan(current: 128)
         #expect((automatic.smallest, automatic.largest) == (32, 128))
-        let half = Self.expertPlan(memory: .gigabytes(8.6), current: 64)
+        let half = Self.expertPlan(memory: .atMost(.megabytes(8600)), current: 64)
         #expect((half.smallest, half.largest) == (32, 64))
         // A setting below a quarter is also the smallest size, and a token must find all of its experts.
-        let few = Self.expertPlan(memory: .gigabytes(2.2), current: 16)
+        let few = Self.expertPlan(memory: .atMost(.megabytes(2200)), current: 16)
         #expect((few.smallest, few.largest) == (16, 16))
-        #expect(Self.expertPlan(memory: .gigabytes(0.1), current: 8).largest == 8)
+        #expect(Self.expertPlan(memory: .atMost(.megabytes(100)), current: 8).largest == 8)
         // A calibration measures with the smallest size.
         #expect(Self.expertPlan(current: 32, isFixed: true).largest == 32)
 

@@ -218,7 +218,7 @@ public final class PromptCache {
 
         /// Copies the layers that cannot be cut back, at the current end of `tokens`.
         /// A model whose layers can all be cut back gets a snapshot without copies,
-        /// which only marks the length as a point where the SSD cache cuts segments.
+        /// which only marks the length as a point where the disk cache cuts segments.
         func takeSnapshot() {
             var copies: [Int: any KVCache] = [:]
             for index in snapshotLayers { copies[index] = Entry.snapshotCopy(of: layers[index]) }
@@ -324,7 +324,7 @@ public final class PromptCache {
         ///
         /// The snapshots and the model state at each point can hold lazy arrays in the same way,
         /// so they are computed too. A state with a value that is not an array has nothing for MLX
-        /// to compute, and the SSD cache does not store it.
+        /// to compute, and the disk cache does not store it.
         func materialize() {
             var arrays = layers.flatMap { $0.innerState() }
             arrays += snapshots.flatMap { snapshot in snapshot.layers.values.flatMap { $0.innerState() } }
@@ -533,15 +533,15 @@ public final class PromptCache {
     /// Conservative prefill throughput before the first non-trivial prefill is observed.
     static let defaultPrefillTokensPerSecond: Double = 200.0
     /// Conservative SSD sequential read throughput before the first disk load is observed.
-    static let defaultSSDReadBytesPerSecond: Double = 1.5e9
+    static let defaultDiskReadBytesPerSecond: Double = 1.5e9
     /// Fixed open-and-join floor added to predicted SSD load times.
     static let diskLoadOverheadSeconds: Double = 0.03
 
     /// Bytes the entries may use, not counting the most recently used one.
-    let budget: Int
+    private(set) var budget: Int
     /// Where entries go when they leave memory, and where a request looks when no
     /// entry in memory shares as much of its prompt.
-    let disk: DiskCache?
+    private(set) var disk: DiskCache?
     private(set) var entries: [Entry] = []
     /// Entries that left memory and still have to be written to the SSD.
     private var pending: [Entry] = []
@@ -551,9 +551,9 @@ public final class PromptCache {
     /// Whether `prefillTokensPerSecond` has been calibrated from a real prefill yet.
     private var hasMeasuredPrefillRate = false
     /// Rolling observed SSD load speed (bytes/s) used to compare SSD loads against memory hits.
-    var ssdReadBytesPerSecond: Double = PromptCache.defaultSSDReadBytesPerSecond
-    /// Whether `ssdReadBytesPerSecond` has been calibrated from a real disk load yet.
-    private var hasMeasuredSSDReadRate = false
+    var diskReadBytesPerSecond: Double = PromptCache.defaultDiskReadBytesPerSecond
+    /// Whether `diskReadBytesPerSecond` has been calibrated from a real disk load yet.
+    private var hasMeasuredDiskReadRate = false
     /// The bytes of the target's streams per prompt token that the last prefill with an MTP head
     /// measured. A new entry's head starts with it, so its first group of prompt chunks can be as
     /// large as later ones.
@@ -575,11 +575,11 @@ public final class PromptCache {
     func recordDiskReadRate(bytes: Int, seconds: Double) {
         guard bytes >= 1_048_576, seconds > 0.001 else { return }
         let observed = Double(bytes) / seconds
-        if hasMeasuredSSDReadRate {
-            ssdReadBytesPerSecond = 0.5 * ssdReadBytesPerSecond + 0.5 * observed
+        if hasMeasuredDiskReadRate {
+            diskReadBytesPerSecond = 0.5 * diskReadBytesPerSecond + 0.5 * observed
         } else {
-            ssdReadBytesPerSecond = observed
-            hasMeasuredSSDReadRate = true
+            diskReadBytesPerSecond = observed
+            hasMeasuredDiskReadRate = true
         }
     }
 
@@ -587,14 +587,14 @@ public final class PromptCache {
     /// in-memory match and prefilling the difference (`diskLength - memoryLength`).
     static func shouldPreferDisk(
         diskLength: Int, diskBytes: Int, memoryLength: Int,
-        prefillTokensPerSecond: Double, ssdReadBytesPerSecond: Double,
+        prefillTokensPerSecond: Double, diskReadBytesPerSecond: Double,
         overheadSeconds: Double = diskLoadOverheadSeconds
     ) -> Bool {
         guard diskLength > memoryLength else { return false }
         if memoryLength == 0 { return true }
-        let ssdSeconds = Double(max(diskBytes, 0)) / max(ssdReadBytesPerSecond, 1.0) + overheadSeconds
+        let diskSeconds = Double(max(diskBytes, 0)) / max(diskReadBytesPerSecond, 1.0) + overheadSeconds
         let prefillSeconds = Double(diskLength - memoryLength) / max(prefillTokensPerSecond, 1.0)
-        return ssdSeconds < prefillSeconds
+        return diskSeconds < prefillSeconds
     }
 
     init(budget: Int, disk: DiskCache? = nil) {
@@ -662,6 +662,25 @@ public final class PromptCache {
         }
         entry.materialize()
         if !entries.contains(where: { $0 === entry }) { entries.append(entry) }
+        keepEntriesWithinBudget()
+    }
+
+    /// Changes the memory for older entries, and drops the least recently used ones that no longer fit.
+    func changeBudget(to budget: Int) {
+        self.budget = budget
+        keepEntriesWithinBudget()
+    }
+
+    /// Turns the disk cache on or off. Entries that wait for their write leave memory when it goes off, and the files stay.
+    func changeDisk(to disk: DiskCache?) {
+        self.disk = disk
+        guard disk == nil, !pending.isEmpty else { return }
+        pending = []
+        Memory.clearCache()
+    }
+
+    /// Drops the least recently used entries while all entries but the newest use more than the budget.
+    private func keepEntriesWithinBudget() {
         entries.sort { $0.lastUse > $1.lastUse }
         var used = 0
         var kept: [Entry] = []
@@ -702,15 +721,20 @@ public final class PromptCache {
 
     /// Pops and writes ONE pending entry to the SSD, immediately releasing its MLX memory so
     /// `EngineActor` can yield the model lock between entries when another request is waiting.
-    /// Returns true if an entry was written, false if no pending entry remains or `stop` became true.
+    /// Returns true if an entry was written, false if no pending entry remains, or `stop` or `pause` became true.
+    ///
+    /// `stop` drops the entries that still wait. `pause` keeps them, so that `writeAll` can write them newest first until its deadline.
     @discardableResult
-    func writeNextPending(stoppingWhen stop: () -> Bool = { false }) -> Bool {
+    func writeNextPending(
+        stoppingWhen stop: () -> Bool = { false }, pausingWhen pause: () -> Bool = { false }
+    ) -> Bool {
         guard let disk, !pending.isEmpty else { return false }
         if stop() {
             pending = []
             Memory.clearCache()
             return false
         }
+        if pause() { return false }
         let entry = pending.removeFirst()
         write(entry, to: disk)
         Memory.clearCache()
@@ -747,7 +771,7 @@ public final class PromptCache {
     /// left. The entry that holds the longest start of the prompt stays, because the request
     /// continues it. It only leaves when the prompt does not fit otherwise and shares just a start with it.
     ///
-    /// The budget in bytes (`cache_memory_mb`) does not see the GPU's limit. Without this, the
+    /// The budget in bytes (`memory_cache`) does not see the GPU's limit. Without this, the
     /// cache of a long conversation stays in memory, and a second long conversation then runs
     /// out of GPU memory part way through its prompt.
     @discardableResult
@@ -776,7 +800,7 @@ public final class PromptCache {
     /// `bytes`, and returns how many left. The entry that holds the longest start of
     /// `prompt` stays, because the request continues it. It only leaves when its other tokens are needed to make enough room, and the prompt shares just a start with it.
     ///
-    /// The byte budget (`cache_memory_mb`) leaves out the most recent entry and the one a
+    /// The byte budget (`memory_cache`) leaves out the most recent entry and the one a
     /// request is using, and the token limit of a calibration leaves out the snapshots of
     /// recurrent layers. On the Mac mini (M6, 32 GB), three conversations of Qwen3.8-27B with their
     /// snapshots then filled the GPU working set during a step, and Metal ran out of memory.
@@ -818,7 +842,7 @@ public final class PromptCache {
         return continued
     }
 
-    /// Takes `moved` out of memory, writing each to the SSD when the SSD cache is on, and
+    /// Takes `moved` out of memory, writing each to the SSD when the disk cache is on, and
     /// gives MLX's freed buffers back to the system. Returns how many left.
     private func moveOut(_ moved: [Entry]) -> Int {
         guard !moved.isEmpty else { return 0 }
@@ -891,7 +915,7 @@ public final class PromptCache {
     }
 
     /// Moves every entry out of memory, also the most recent one, writing each to the SSD
-    /// when the SSD cache is on, and returns how many left. A request that needs the memory
+    /// when the disk cache is on, and returns how many left. A request that needs the memory
     /// of every cached prompt gets it this way.
     @discardableResult
     func evictAll() -> Int {
@@ -1003,7 +1027,7 @@ public final class PromptCache {
             try disk.write(entry, deadline: deadline)
         } catch {
             // A failed write loses only a cache. The request it served has its answer.
-            log("could not write a prompt cache to the SSD: \(error)")
+            log("could not write a prompt cache to disk: \(error)")
         }
     }
 
@@ -1020,7 +1044,7 @@ public final class PromptCache {
             bestDisk.map {
                 PromptCache.shouldPreferDisk(
                     diskLength: $0.length, diskBytes: $0.loadBytes, memoryLength: memoryLength,
-                    prefillTokensPerSecond: prefillTokensPerSecond, ssdReadBytesPerSecond: ssdReadBytesPerSecond)
+                    prefillTokensPerSecond: prefillTokensPerSecond, diskReadBytesPerSecond: diskReadBytesPerSecond)
             } ?? false
         let decision: Decision
         let reusedTokens: Int
@@ -1152,7 +1176,7 @@ public final class PromptCache {
             guard
                 PromptCache.shouldPreferDisk(
                     diskLength: best.length, diskBytes: best.loadBytes, memoryLength: length,
-                    prefillTokensPerSecond: prefillTokensPerSecond, ssdReadBytesPerSecond: ssdReadBytesPerSecond)
+                    prefillTokensPerSecond: prefillTokensPerSecond, diskReadBytesPerSecond: diskReadBytesPerSecond)
             else {
                 return nil
             }
@@ -1166,7 +1190,7 @@ public final class PromptCache {
                 return (entry, best.length)
             } catch {
                 let damagedURL = (error as? DiskCacheError)?.damagedFileURL
-                log("could not read a prompt cache from the SSD: \(error)")
+                log("could not read a prompt cache from disk: \(error)")
                 disk.invalidate(recordNamed: best.name, damagedFileURL: damagedURL)
             }
         }

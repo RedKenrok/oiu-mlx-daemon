@@ -291,7 +291,7 @@ extension Engine {
     /// every `interval` tokens keep most of a long prompt's work when the
     /// request is cancelled or when a conversation changes in the middle. A model
     /// whose layers can all be cut back takes snapshots without copies, which mark
-    /// where the SSD cache cuts its segments.
+    /// where the disk cache cuts its segments.
     static func snapshotPoints(_ prompt: RenderedPrompt, after start: Int, interval: Int) -> [Int] {
         resumePoints(prompt, interval: interval).filter { $0 > start }
     }

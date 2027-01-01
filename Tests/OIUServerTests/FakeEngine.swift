@@ -19,6 +19,9 @@ final class Gate: Sendable {
         opened.withLockedValue { $0 = true }
     }
 
+    /// Whether the gate is open.
+    var isOpen: Bool { opened.withLockedValue { $0 } }
+
     /// Waits until the gate opens or the task is cancelled.
     func wait() async throws {
         while !opened.withLockedValue({ $0 }) {
@@ -81,6 +84,16 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
     let postFirstEventGate: Gate?
     /// Where each shed waits, when set.
     let shedGate: Gate?
+    /// Where each persist waits, when set.
+    let persistGate: Gate?
+    /// Where each change of the cache sizes waits, when set.
+    let sizeChangeGate: Gate?
+    /// Opens when a change of the cache sizes starts.
+    let sizeChangeStarted = Gate()
+    /// The bytes that each persist writes, and that `takeDiskIOStats` then reports once.
+    let persistedBytes: Int
+    /// The bytes that `takeDiskIOStats` has not reported yet.
+    private let uncountedDiskIO = NIOLockedValueBox(DiskIOStats())
     /// Simulated reused prompt tokens returned by `memoryPlan` and `generate`.
     let simulatedReusedTokens: Int
     /// Simulated terminal finish reason returned by `generate` when no stop sequence or stop flag triggers.
@@ -101,7 +114,8 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
     init(
         backedTableBytes: Int = 0, hasDiskCache: Bool = false, pendingWriteDelayNanoseconds: UInt64 = 0,
         cache: PromptCache? = nil, script: [EngineEvent] = [.content("Hello.")], gate: Gate? = nil,
-        postFirstEventGate: Gate? = nil, shedGate: Gate? = nil, simulatedReusedTokens: Int = 0,
+        postFirstEventGate: Gate? = nil, shedGate: Gate? = nil, persistGate: Gate? = nil,
+        sizeChangeGate: Gate? = nil, persistedBytes: Int = 0, simulatedReusedTokens: Int = 0,
         simulatedFinish: GenerationSummary.Finish = .stop
     ) {
         self.backedTableBytes = backedTableBytes
@@ -112,6 +126,9 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
         self.gate = gate
         self.postFirstEventGate = postFirstEventGate
         self.shedGate = shedGate
+        self.persistGate = persistGate
+        self.sizeChangeGate = sizeChangeGate
+        self.persistedBytes = persistedBytes
         self.simulatedReusedTokens = simulatedReusedTokens
         self.simulatedFinish = simulatedFinish
         renderer = FakeHostedEngine.renderer
@@ -233,13 +250,30 @@ final class FakeHostedEngine: HostedEngine, @unchecked Sendable {
         pendingWritesStopped.withLockedValue { $0 = true }
     }
 
-    /// Records that keep-warm ticks were stopped (no-op on the fake engine).
-    func stopKeepingWarm() {}
+    /// Does nothing, because the fake engine has no ticks.
+    func beginUnload() {}
+
+    /// Waits at the gate and changes nothing, as a real engine that is being unloaded does.
+    func applyCacheSizes(of configuration: Configuration) async -> AppliedCacheSizes? {
+        sizeChangeStarted.open()
+        try? await sizeChangeGate?.wait()
+        return nil
+    }
+
+    /// Reports the bytes of `persist` once.
+    func takeDiskIOStats() async -> DiskIOStats {
+        uncountedDiskIO.withLockedValue { stats in
+            defer { stats = DiskIOStats() }
+            return stats
+        }
+    }
 
     /// Records a persist call and writes `cache` until `deadline` when configured.
     func persist(until deadline: ContinuousClock.Instant? = nil) async {
         persistCount.withLockedValue { $0 += 1 }
         lastPersistDeadline.withLockedValue { $0 = deadline }
+        try? await persistGate?.wait()
+        uncountedDiskIO.withLockedValue { $0.segmentBytesWritten += persistedBytes }
         if let cache {
             _ = cache.writeAll(until: deadline)
         }

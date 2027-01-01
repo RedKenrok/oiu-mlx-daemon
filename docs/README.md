@@ -12,13 +12,13 @@ oiu is a local model server for Apple silicon Macs, created alongside [uio](http
 | Start the daemon on demand, and give its memory back when it is idle | [Run on demand](getting-started.md#run-on-demand) |
 | Enable HTTPS, Tailscale, LAN or local plain HTTP access (`oiu remote`) | [Network and remote access](remote-access.md) |
 | Read long prompts faster on an M5 or newer Mac, with 8-bit activations (`prefill_bits = 8`) | [INT8 prefill](reference/configuration.md#int8-prefill-prefill_bits--8) |
-| Run Mistral 5 Nano on a Mac with 32 GB, or Qwen4 with a longer context or in much less memory, at a lower speed (`expert_memory_gb`) | [Expert streaming](reference/configuration.md#expert-streaming-expert_memory_gb) |
+| Run Mistral 5 Nano on a Mac with 32 GB, or Qwen4 with a longer context or in much less memory, at a lower speed (`expert_memory`) | [Expert streaming](reference/configuration.md#expert-streaming-expert_memory) |
 
 ## Supported model families
 
 oiu selects a checkpoint's model family once from `config.json` (`model_type` and `architectures`) and logs `model family: NAME` when loading weights. Adding a new family is one file under `Sources/OIUConfig/Families/` plus tests.
 
-| Family | Checkpoints | Tools | Reasoning | Images | MTP | SSD cache |
+| Family | Checkpoints | Tools | Reasoning | Images | MTP | Disk cache |
 | --- | --- | --- | --- | --- | --- | --- |
 | `qwen35` | Qwen3.5, Qwen3.8 and earlier Qwen chat checkpoints | Yes (`qwen3_5` XML / Hermes JSON) | Yes (`<think>`, `enable_thinking`) | Yes (`Qwen3VLProcessor`) | Yes (embedded, `draft_model` or `optiq/mtp.safetensors`) | Yes (attention blocks + recurrent state points) |
 | `qwen4` | Qwen4 | Yes (`qwen3_5` XML / Hermes JSON) | Yes (`<think>`, four-level `reasoning_effort`) | Yes (`Qwen3VLProcessor`) | Yes (embedded, `draft_model` or `optiq/mtp.safetensors`) | Yes (attention blocks + recurrent state points) |

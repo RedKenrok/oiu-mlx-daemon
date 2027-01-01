@@ -70,6 +70,8 @@ actor EngineActor {
     let mtpDrafts: Int
     let copyDrafts: Bool
     let kvBits: Int?
+    /// Names the folder of the disk cache after the files that the model was loaded from, or nil when they could not be read. A reload can turn the disk cache on after those files have changed.
+    let diskCacheFingerprint: String?
     let family: any ModelFamily
     let settings: MLXProcessSettings
 
@@ -79,7 +81,9 @@ actor EngineActor {
     var wideVerifyWarmed = false
     /// The token table for output constraints, made on the first request that needs it.
     var vocabularyTable: VocabularyTokenTable?
-    private var turnWaiters: [CheckedContinuation<Void, Never>] = []
+    private(set) var turnWaiters: [CheckedContinuation<Void, Never>] = []
+    /// The bytes read and written by disk caches that a reload turned off, until `takeDiskIOStats` reports them.
+    private var closedDiskIOStats = DiskIOStats()
 
     /// Creates an engine actor taking exclusive ownership of `drafter`, `cache`, and `memoryGovernor`.
     init(
@@ -93,6 +97,7 @@ actor EngineActor {
         mtpDrafts: Int = 1,
         copyDrafts: Bool = true,
         kvBits: Int? = nil,
+        diskCacheFingerprint: String? = nil,
         family: any ModelFamily = GenericFamily(),
         settings: MLXProcessSettings = .shared
     ) {
@@ -106,6 +111,7 @@ actor EngineActor {
         self.mtpDrafts = mtpDrafts
         self.copyDrafts = copyDrafts
         self.kvBits = kvBits
+        self.diskCacheFingerprint = diskCacheFingerprint
         self.family = family
         self.settings = settings
     }
@@ -127,9 +133,21 @@ actor EngineActor {
         family: any ModelFamily = GenericFamily(),
         settings: MLXProcessSettings
     ) async throws -> EngineActor {
+        // Also without a disk cache, because a reload can turn it on. It takes milliseconds: it reads only samples of the weights.
+        let fingerprint: String?
+        do {
+            fingerprint = try Engine.diskCacheFingerprint(
+                for: configuration, modelDirectory: modelDirectory, hasLoadedDrafter: hasDrafter,
+                effectiveKVBits: effectiveKVBits, int8Prefill: int8Prefill)
+        } catch {
+            guard configuration.diskCache == .zero else { throw error }
+            log(
+                "could not read the model files for the disk cache, the model must load again before a reload can turn it on: \(error)",
+                category: .cache)
+            fingerprint = nil
+        }
         let disk = try await Engine.openDiskCache(
-            configuration, modelDirectory: modelDirectory, container: container, hasLoadedDrafter: hasDrafter,
-            effectiveKVBits: effectiveKVBits, int8Prefill: int8Prefill)
+            configuration, fingerprint: fingerprint, container: container, effectiveKVBits: effectiveKVBits)
         let drafterBox = NonSendableClosureBox<Void, (any ResumableMTPDrafterModel)?> { _ in nil }
         let extractedDrafter: (any ResumableMTPDrafterModel)?
         if let drafterContainer {
@@ -161,11 +179,12 @@ actor EngineActor {
             mtpDrafts: configuration.mtpDrafts,
             copyDrafts: configuration.copyDrafts,
             kvBits: effectiveKVBits,
+            diskCacheFingerprint: fingerprint,
             family: family,
             settings: settings)
     }
 
-    /// Whether this engine has an active SSD cache.
+    /// Whether this engine has an active disk cache.
     var hasDiskCache: Bool { cache.disk != nil }
 
     /// Serializes multi-await operations (generation, warm-up, shed, persist, pending writes) so
@@ -207,7 +226,7 @@ actor EngineActor {
             let written = cache.writeAll(until: deadline)
             log(
                 String(
-                    format: "wrote %d prompt caches to the SSD in %.1f s", written,
+                    format: "wrote %d prompt caches to disk in %.1f s", written,
                     started.duration(to: .now).secondsDouble))
         }
     }
@@ -352,13 +371,17 @@ actor EngineActor {
     /// Writes evicted prompt cache entries to the SSD one entry per exclusive turn, freeing each
     /// entry's memory right after its write and yielding between entries so waiting requests can
     /// acquire the model lock without waiting behind multiple SSD writes.
-    func writePendingToDisk(stopPendingWrites: @escaping @Sendable () -> Bool) async {
+    ///
+    /// `stopPendingWrites` ends the writes and leaves the other entries to `persist`. `dropPendingWrites` also drops those entries.
+    func writePendingToDisk(
+        stopPendingWrites: @escaping @Sendable () -> Bool, dropPendingWrites: @escaping @Sendable () -> Bool
+    ) async {
         guard cache.disk != nil else { return }
         let started: ContinuousClock.Instant = .now
         var written = 0
         while true {
             let wroteOne = await withExclusiveTurn {
-                cache.writeNextPending(stoppingWhen: stopPendingWrites)
+                cache.writeNextPending(stoppingWhen: dropPendingWrites, pausingWhen: stopPendingWrites)
             }
             guard wroteOne else { break }
             written += 1
@@ -367,15 +390,61 @@ actor EngineActor {
         if written > 0 {
             log(
                 String(
-                    format: "wrote %d prompt caches to the SSD in %.1f s", written,
+                    format: "wrote %d prompt caches to disk in %.1f s", written,
                     started.duration(to: .now).secondsDouble),
                 category: .cache)
         }
     }
 
-    /// Drains accumulated SSD cache read and write byte counts split by kind from the underlying `DiskCache`.
+    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns the updated `MemoryFacts`, whether the disk cache is on, and which sizes are now in use. Returns nil and changes nothing once `isUnloading` is true.
+    ///
+    /// The disk cache changes first, so that entries that no longer fit in memory can move to it. When it cannot open, the memory does not get smaller, because those entries would be lost.
+    func applyCacheSizes(
+        of configuration: Configuration, isUnloading: @escaping @Sendable () -> Bool
+    ) async -> (facts: MemoryFacts, hasDiskCache: Bool, applied: AppliedCacheSizes)? {
+        await withExclusiveTurn {
+            // The unload can have started while this waited, and the limits of MLX then belong to the next model.
+            guard !isUnloading() else { return nil }
+            var applied = AppliedCacheSizes(memory: true, disk: true)
+            let budget = configuration.memoryCache.bytes
+            let limit = configuration.diskCache.bytes
+            if limit == 0 {
+                if let disk = cache.disk { closedDiskIOStats.add(disk.takeIOStats()) }
+                cache.changeDisk(to: nil)
+            } else if let disk = cache.disk {
+                if disk.limit != limit { disk.changeLimit(to: limit) }
+            } else {
+                do {
+                    let disk = try await Engine.openDiskCache(
+                        configuration, fingerprint: diskCacheFingerprint, container: container,
+                        effectiveKVBits: kvBits)
+                    cache.changeDisk(to: disk)
+                } catch {
+                    applied.disk = false
+                    applied.memory = budget >= cache.budget
+                    // Without the fingerprint of the loaded files, no reload can open the disk cache of this model.
+                    let remedy =
+                        diskCacheFingerprint == nil ? "the model must load again first" : "the next reload tries again"
+                    let kept = applied.memory ? "" : ", and memory_cache does not get smaller until then"
+                    log("could not turn the disk cache on, \(remedy)\(kept): \(error)", category: .cache)
+                }
+            }
+            if applied.memory, cache.budget != budget {
+                cache.changeBudget(to: budget)
+                memoryGovernor.changeCacheBudget(to: budget)
+                // Before the warm-up has measured the model, the size of the pool would be a guess.
+                if memoryGovernor.residentModelBytes > 0 { memoryGovernor.applyBufferCacheLimit(to: settings) }
+            }
+            return (memoryGovernor.facts(from: cache), cache.disk != nil, applied)
+        }
+    }
+
+    /// Drains accumulated disk cache read and write byte counts split by kind from the underlying `DiskCache`.
     func takeDiskIOStats() -> DiskIOStats {
-        cache.disk?.takeIOStats() ?? DiskIOStats()
+        var stats = closedDiskIOStats
+        closedDiskIOStats = DiskIOStats()
+        if let disk = cache.disk { stats.add(disk.takeIOStats()) }
+        return stats
     }
 
     /// Moves every cached prompt out of memory (used by calibration and tests).
@@ -418,6 +487,7 @@ public final class Engine: Sendable {
         var requested = false
         var reason: EngineStopReason? = nil
         var stopPendingWrites = false
+        var isUnloading = false
         var cancelPrefill: (@Sendable () -> Void)? = nil
     }
 
@@ -427,8 +497,9 @@ public final class Engine: Sendable {
     let prefillStepSize: Int
     /// Bytes of lookup tables that stay in the checkpoint file rather than GPU memory.
     public let backedTableBytes: Int
-    /// Whether this engine has an active SSD cache.
-    public let hasDiskCache: Bool
+    /// Whether this engine has an active disk cache. A reload can turn it on and off.
+    public var hasDiskCache: Bool { diskCacheIsOn.withLockedValue { $0 } }
+    private let diskCacheIsOn: NIOLockedValueBox<Bool>
     /// Whether this engine loaded a compatible MTP drafter.
     public let hasDrafter: Bool
     /// Effective KV cache quantization bit width (`8` when enabled and supported by the loaded model, else `nil`).
@@ -477,8 +548,7 @@ public final class Engine: Sendable {
         hasDiskCache: Bool = false,
         hasDrafter: Bool = false,
         kvBits: Int? = nil,
-        keepWarmSeconds: Int = 300,
-        keepWarmWindowOverride: Duration? = nil,
+        keepWarm: Duration = .seconds(300),
         keepWarmOnBattery: Bool = true,
         isOnBattery: @escaping @Sendable () -> Bool = Engine.isRunningOnBattery
     ) {
@@ -487,10 +557,10 @@ public final class Engine: Sendable {
         self.sampling = sampling
         self.prefillStepSize = prefillStepSize
         self.backedTableBytes = backedTableBytes
-        self.hasDiskCache = hasDiskCache
+        self.diskCacheIsOn = NIOLockedValueBox(hasDiskCache)
         self.hasDrafter = hasDrafter
         self.kvBits = kvBits
-        self.keepWarmWindow = keepWarmWindowOverride ?? .seconds(max(0, keepWarmSeconds))
+        self.keepWarmWindow = keepWarm
         self.keepWarmOnBattery = keepWarmOnBattery
         self.isOnBattery = isOnBattery
     }
@@ -505,13 +575,13 @@ public final class Engine: Sendable {
         snapshotInterval: Int,
         residentTokenLimit: Int? = nil,
         disk: sending DiskCache? = nil,
+        diskCacheFingerprint: String? = nil,
         mtpDrafts: Int = 1,
         copyDrafts: Bool = true,
         kvBits: Int? = nil,
         backedTableBytes: Int = 0,
         memoryGuard: MemoryGuard = .balanced,
-        keepWarmSeconds: Int = 300,
-        keepWarmWindowOverride: Duration? = nil,
+        keepWarm: Duration = .seconds(300),
         keepWarmOnBattery: Bool = true,
         isOnBattery: @escaping @Sendable () -> Bool = Engine.isRunningOnBattery
     ) {
@@ -531,7 +601,8 @@ public final class Engine: Sendable {
             snapshotInterval: snapshotInterval,
             mtpDrafts: mtpDrafts,
             copyDrafts: copyDrafts,
-            kvBits: kvBits)
+            kvBits: kvBits,
+            diskCacheFingerprint: diskCacheFingerprint)
         self.init(
             runtime: runtime,
             renderer: renderer,
@@ -541,8 +612,7 @@ public final class Engine: Sendable {
             hasDiskCache: hasDiskCache,
             hasDrafter: false,
             kvBits: kvBits,
-            keepWarmSeconds: keepWarmSeconds,
-            keepWarmWindowOverride: keepWarmWindowOverride,
+            keepWarm: keepWarm,
             keepWarmOnBattery: keepWarmOnBattery,
             isOnBattery: isOnBattery)
     }
@@ -592,12 +662,31 @@ public final class Engine: Sendable {
         await runtime.memoryPlan(for: prompt, key: key)
     }
 
-    /// Writes any evicted prompt cache entries that are queued for the SSD.
-    public func writePendingToDisk() async {
-        await runtime.writePendingToDisk(stopPendingWrites: { self.shouldStopPendingWrites() })
+    /// Gives the loaded model the cache sizes of `configuration`, after the running request. Returns which sizes are now in use. Once the model is being unloaded, it returns nil and changes nothing.
+    public func applyCacheSizes(of configuration: Configuration) async -> AppliedCacheSizes? {
+        guard let change = await runtime.applyCacheSizes(of: configuration, isUnloading: { self.isUnloading })
+        else { return nil }
+        diskCacheIsOn.withLockedValue { $0 = change.hasDiskCache }
+        publish(change.facts)
+        return change.applied
     }
 
-    /// Drains accumulated SSD cache read and write byte counts split by kind since the previous call.
+    /// Ends the changes that only make sense for a model that stays: keep-warm ticks and new cache sizes.
+    public func beginUnload() {
+        stopState.withLockedValue { $0.isUnloading = true }
+        stopKeepingWarm()
+    }
+
+    /// Whether the model is leaving memory.
+    var isUnloading: Bool { stopState.withLockedValue { $0.isUnloading } }
+
+    /// Writes any evicted prompt cache entries that are queued for the SSD.
+    public func writePendingToDisk() async {
+        await runtime.writePendingToDisk(
+            stopPendingWrites: { self.shouldStopPendingWrites() }, dropPendingWrites: { self.isStoppingForPressure })
+    }
+
+    /// Drains accumulated disk cache read and write byte counts split by kind since the previous call.
     public func takeDiskIOStats() async -> DiskIOStats {
         await runtime.takeDiskIOStats()
     }
@@ -631,6 +720,11 @@ public final class Engine: Sendable {
     /// Whether a stop was requested for the running request.
     var isStopRequested: Bool {
         stopState.withLockedValue { $0.requested }
+    }
+
+    /// Whether the daemon stops under critical memory pressure. Only the latest prompt cache is then worth the time of a write.
+    private var isStoppingForPressure: Bool {
+        stopState.withLockedValue { $0.requested && $0.reason == .memoryPressure }
     }
 
     /// Whether background writes of cold prompt caches should stop before the next entry.

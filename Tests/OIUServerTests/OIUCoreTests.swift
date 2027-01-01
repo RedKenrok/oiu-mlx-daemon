@@ -79,11 +79,11 @@ struct ChatRequestTests {
 
     @Test func defaultsFollowTheMacsMemory() {
         let gigabyte: UInt64 = 1 << 30
-        #expect(Configuration.memoryDefaults(totalRAM: 8 * gigabyte) == (32_768, 512, 512))
-        #expect(Configuration.memoryDefaults(totalRAM: 24 * gigabyte) == (32_768, 512, 512))
-        #expect(Configuration.memoryDefaults(totalRAM: 32 * gigabyte) == (65_536, 2048, 2048))
-        #expect(Configuration.memoryDefaults(totalRAM: 64 * gigabyte) == (65_536, 4096, 2048))
-        #expect(Configuration.memoryDefaults(totalRAM: 128 * gigabyte) == (65_536, 8192, 2048))
+        #expect(Configuration.memoryDefaults(totalRAM: 8 * gigabyte) == (32_768, .megabytes(512), 512))
+        #expect(Configuration.memoryDefaults(totalRAM: 24 * gigabyte) == (32_768, .megabytes(512), 512))
+        #expect(Configuration.memoryDefaults(totalRAM: 32 * gigabyte) == (65_536, .gigabytes(2), 2048))
+        #expect(Configuration.memoryDefaults(totalRAM: 64 * gigabyte) == (65_536, .gigabytes(4), 2048))
+        #expect(Configuration.memoryDefaults(totalRAM: 128 * gigabyte) == (65_536, .gigabytes(8), 2048))
     }
 
     @Test func mapsEffortToQwen4Levels() {
@@ -212,12 +212,12 @@ struct ConfigurationTests {
 
     @Test func readsCacheSettings() throws {
         let configuration = try Configuration.load(arguments: [
-            "--config", "/nonexistent", "--model", "/m", "--cache-memory-mb", "64", "--snapshot-interval", "0",
-            "--ssd-cache-gb", "0",
+            "--config", "/nonexistent", "--model", "/m", "--memory-cache", "64MB", "--snapshot-interval", "0",
+            "--disk-cache", "0",
         ])
-        #expect(configuration.cacheMemoryMB == 64)
+        #expect(configuration.memoryCache == .megabytes(64))
         #expect(configuration.snapshotInterval == 0)
-        #expect(configuration.ssdCacheGB == 0)
+        #expect(configuration.diskCache == .gigabytes(0))
     }
 
     @Test func readsTheDraftSettings() throws {
@@ -233,17 +233,17 @@ struct ConfigurationTests {
         #expect(throws: ConfigurationError.self) { try Configuration.load(arguments: base + ["--drafting", "yes"]) }
     }
 
-    @Test func readsIdleSecondsAndCacheDirectory() throws {
+    @Test func readsExitAfterAndCacheDirectory() throws {
         let configuration = try Configuration.load(arguments: [
-            "--config", "/nonexistent", "--model", "/m", "--idle-seconds", "30", "--cache-directory", "/tmp/c",
+            "--config", "/nonexistent", "--model", "/m", "--exit-after", "30", "--cache-directory", "/tmp/c",
         ])
-        #expect(configuration.idleSeconds == 30)
+        #expect(configuration.exitAfter.seconds == 30)
         #expect(configuration.cacheDirectory == "/tmp/c")
     }
 
     @Test func refusesAnIdleTimeBelowLaunchdsThrottle() {
         #expect(throws: ConfigurationError.self) {
-            try Configuration.load(arguments: ["--config", "/nonexistent", "--model", "/m", "--idle-seconds", "5"])
+            try Configuration.load(arguments: ["--config", "/nonexistent", "--model", "/m", "--exit-after", "5"])
         }
     }
 }

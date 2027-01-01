@@ -16,7 +16,7 @@
 
 - `Qwen4ExpKeyValueCacheTests.promptKernelsReadEightBitRows` and `decodeKernelReadsEightBitRows`: each kernel gives the same attention for 8-bit rows as its 16-bit version gives for the same rows converted first. They cover groups of 64 and 32, and a cache that has grown past its first buffer.
 - `Qwen4ExpKeyValueCacheTests.modelRunsWithEightBitCache`: a small model with Qwen4's head sizes predicts nearly the same with both caches, with the kernels on and off, over prompt chunks, single tokens and a step of two tokens.
-- `PromptCacheCorrectnessTests.quantizedKVCacheDriftAndDiskReuse` in oiu: drift, and a round trip through the SSD cache, on a generated Qwen4 checkpoint.
+- `PromptCacheCorrectnessTests.quantizedKVCacheDriftAndDiskReuse` in oiu: drift, and a round trip through the disk cache, on a generated Qwen4 checkpoint.
 - On Qwen4-35B-A3B, long prompts are read 5 to 13% faster on M5 and newer, and no top token with a clear lead changes ([8-bit cache](../../../docs/reference/configuration.md#8-bit-kv-cache-kv_bits)). The speed on M1 to M4 is not measured.
 
 ## Licence

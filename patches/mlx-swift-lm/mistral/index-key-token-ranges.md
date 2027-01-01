@@ -2,7 +2,7 @@
 
 ## Why
 
-oiu's SSD cache cuts attention caches into blocks of tokens. It can only cut a cache that declares `TokenSegmentableKVCache` ([common/token-segmentable-caches](../common/token-segmentable-caches.md)).
+oiu's disk cache cuts attention caches into blocks of tokens. It can only cut a cache that declares `TokenSegmentableKVCache` ([common/token-segmentable-caches](../common/token-segmentable-caches.md)).
 
 ## The change
 

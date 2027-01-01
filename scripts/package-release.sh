@@ -162,7 +162,7 @@ printf '%s\n' "$version_json" | jq \
         mlx_patches: .mlx_patches,
         xcode_version: $xcode_version,
         metal_toolchain_version: $metal_toolchain_version,
-        ssd_cache_format: .ssd_cache_format
+        disk_cache_format: .disk_cache_format
     }' > "$manifest_path"
 echo "wrote $manifest_path"
 

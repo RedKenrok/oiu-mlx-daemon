@@ -10,7 +10,7 @@
     @testable import OIUEngine
     @testable import OIUPrompt
 
-    /// The draft model of a tiny Muse Glimmer with random weights, whose layers keep only a window, in the prefill, the turn cache and the SSD cache.
+    /// The draft model of a tiny Muse Glimmer with random weights, whose layers keep only a window, in the prefill, the turn cache and the disk cache.
     @Suite(.serialized)
     struct DraftWindowTests {
         private static let targetConfiguration = """

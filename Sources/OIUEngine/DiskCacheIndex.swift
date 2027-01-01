@@ -63,7 +63,7 @@ final class DiskCacheIndex {
         guard sqlite3_open_v2(databaseURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
             let reason = handle.flatMap { String(cString: sqlite3_errmsg($0)) } ?? "unknown sqlite3 error"
             if let handle { sqlite3_close(handle) }
-            throw DiskCacheError(message: "could not open SSD cache index: \(reason)")
+            throw DiskCacheError(message: "could not open disk cache index: \(reason)")
         }
         database = handle
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: databaseURL.path)

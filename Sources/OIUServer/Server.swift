@@ -135,7 +135,7 @@ public final class Server: Sendable {
     let idleMonitor = IdleMonitor()
     /// Lowers process priority (`PRIO_DARWIN_BG`) while no request is being worked on.
     let priorityController: ProcessPriorityController
-    /// Optional test override for `model_idle_seconds`, allowing sub-second model unload tests.
+    /// Optional test override for `unload_after`, allowing sub-second model unload tests.
     let modelIdleDurationOverride: Duration?
     /// Set when the daemon exits under critical memory pressure. Requests that have not
     /// started generating then get 503, and the exit writes only the latest prompt cache.
@@ -206,9 +206,9 @@ public final class Server: Sendable {
     let bodyReadDeadline: Duration
     /// Maximum time a response write may stall without progress before the connection closes.
     let writeTimeout: Duration
-    /// Time allowed for SSD cache writes during an idle exit or requested stop.
+    /// Time allowed for disk cache writes during an idle exit or requested stop.
     let stopWriteBudget: Duration
-    /// Time allowed for SSD cache writes during a critical memory pressure exit.
+    /// Time allowed for disk cache writes during a critical memory pressure exit.
     let pressureWriteBudget: Duration
     /// Discovery file written on startup (`~/Library/Application Support/oiu/endpoint.json`), or nil in tests.
     let endpointFile: URL?
@@ -288,7 +288,7 @@ public final class Server: Sendable {
 
     /// Raises the process's soft open-file limit (`RLIMIT_NOFILE`) up to `target` (capped by the
     /// hard limit) so a daemon started by hand has room for multi-shard checkpoints, listeners,
-    /// connections, and SSD cache files.
+    /// connections, and disk cache files.
     @discardableResult
     public static func raiseFileDescriptorLimit(to target: rlim_t = 4096) -> rlim_t {
         var limit = rlimit()
@@ -454,12 +454,14 @@ public final class Server: Sendable {
         if let endpointFile {
             try? EndpointDiscovery.write(for: configuration, to: endpointFile)
         }
+        for warning in catalog.memoryCacheWarnings() { log(warning, category: .config) }
         // The stream keeps every event. Keeping only the newest could let a warning replace a
         // critical event that the watcher has not read yet.
         let (pressureEvents, pressureContinuation) = AsyncStream<MemoryPressureLevel>.makeStream()
         let monitor = MemoryPressureMonitor { pressureContinuation.yield($0) }
         let state = self.state
         await host.observeExpertMemory { experts in state.update { $0.expertMemory = experts } }
+        await host.observeDiskIO { stats in state.recordCounters { $0.recordDiskIO(stats) } }
         if let preloaded = catalog.models.first(where: \.preload) {
             let loadStarted: ContinuousClock.Instant = .now
             state.update {
@@ -498,11 +500,11 @@ public final class Server: Sendable {
                 tasks.addTask { try await self.accept(listener, kind: kind) }
             }
             // Only launchd can start the daemon again, so a daemon started by hand never exits on its own.
-            let idleSeconds = sockets != nil ? configuration.idleSeconds : nil
+            let exitAfter = sockets != nil ? configuration.exitAfter : nil
             tasks.addTask {
-                guard let reason = await self.watch(pressureEvents, idleSeconds: idleSeconds) else { return }
+                guard let reason = await self.watch(pressureEvents, exitAfter: exitAfter) else { return }
                 exitChoice.withLockedValue { $0 = reason }
-                await self.beginStop(reason, idleSeconds: idleSeconds, listeners: listenerChannels)
+                await self.beginStop(reason, exitAfter: exitAfter, listeners: listenerChannels)
             }
         }
         withExtendedLifetime(monitor) {}
@@ -520,10 +522,10 @@ public final class Server: Sendable {
 
     /// Closes admission, stops the running request when asked, stops cold background writes,
     /// and closes every listener so no new connections are accepted.
-    private func beginStop(_ reason: ExitReason, idleSeconds: Int?, listeners: [any Channel]) async {
+    private func beginStop(_ reason: ExitReason, exitAfter: TimeSpan?, listeners: [any Channel]) async {
         switch reason {
         case .idle:
-            log("no request for \(idleSeconds ?? 0) s, exiting")
+            log("no generation for \(exitAfter ?? .zero), exiting")
             stoppingOnRequest.withLockedValue { $0 = true }
             state.update { $0.stopping = true }
             await host.stopPendingDiskWrites()
@@ -571,14 +573,14 @@ public final class Server: Sendable {
 
     /// Handles memory warnings, idle model unloading, and daemon exit signals, returning why the
     /// daemon should exit. A daemon started by hand passes no process idle time, so it never exits
-    /// on its own, while still unloading idle model weights after `model_idle_seconds`.
-    func watch(_ events: AsyncStream<MemoryPressureLevel>, idleSeconds: Int?) async -> ExitReason? {
+    /// on its own, while still unloading idle model weights after `unload_after`.
+    func watch(_ events: AsyncStream<MemoryPressureLevel>, exitAfter: TimeSpan?) async -> ExitReason? {
         let modelIdleTask = Task { await self.runModelIdleLoop() }
         defer { modelIdleTask.cancel() }
         return await withTaskGroup(of: ExitReason?.self) { group in
-            if let idleSeconds {
+            if let exitAfter {
                 group.addTask {
-                    await self.idleMonitor.waitUntilIdle(for: Double(idleSeconds))
+                    await self.idleMonitor.waitUntilIdle(for: Double(exitAfter.seconds))
                     return Task.isCancelled ? nil : .idle
                 }
             }
@@ -610,7 +612,7 @@ public final class Server: Sendable {
                         }
                     }
                     switch EngineMemoryGovernor.pressureReaction(
-                        memoryGuard: self.configuration.memoryGuard, level: level, underLaunchd: idleSeconds != nil)
+                        memoryGuard: self.configuration.memoryGuard, level: level, underLaunchd: exitAfter != nil)
                     {
                     case .exit:
                         await self.stopForPressure()
@@ -633,7 +635,7 @@ public final class Server: Sendable {
         }
     }
 
-    /// Unloads model weights after `model_idle_seconds` without generation in both launchd and
+    /// Unloads model weights after `unload_after` without generation in both launchd and
     /// hand-started `oiu serve` modes, acquiring the scheduler slot only when completely idle so
     /// unloading never races an incoming generation request.
     private func runModelIdleLoop() async {
@@ -729,7 +731,7 @@ public final class Server: Sendable {
     }
 
     /// Applies validated reloaded settings atomically, logs changed setting names (never values),
-    /// trims caches when `cache_memory_mb` shrinks, and drains to exit when model-level settings changed.
+    /// gives the loaded model the new cache sizes, and drains to exit when model-level settings changed.
     func applyReload(
         configuration newConfiguration: Configuration,
         catalog newCatalog: ModelCatalog,
@@ -773,8 +775,16 @@ public final class Server: Sendable {
         if let endpointFile {
             try? EndpointDiscovery.write(for: newConfiguration, to: endpointFile)
         }
-        if newConfiguration.cacheMemoryMB < previous.configuration.cacheMemoryMB {
-            _ = await host.shed()
+        for warning in newCatalog.memoryCacheWarnings() { log(warning, category: .config) }
+        // A daemon that is about to restart reads the new sizes then.
+        if restartDaemon.isEmpty {
+            await host.applyCacheSizes(
+                of: newCatalog,
+                onStart: { self.idleMonitor.generationStarted() },
+                onFinish: { writtenStats in
+                    self.state.recordCounters { $0.recordDiskIO(writtenStats) }
+                    self.idleMonitor.generationFinished()
+                })
         }
 
         var parts: [String] = []

@@ -1,4 +1,4 @@
-# Which model families use a source file of vendor/mlx-swift-lm. scripts/model-code-keys.sh reads this list to give every family its own SSD cache key, so a change in a file empties only the caches of the families that use it.
+# Which model families use a source file of vendor/mlx-swift-lm. scripts/model-code-keys.sh reads this list to give every family its own disk cache key, so a change in a file empties only the caches of the families that use it.
 #
 # A file that is not listed counts for every family. So a new file is safe without a line here. `scripts/model-code-keys.sh --check` fails when a file uses the code of a file that is listed for fewer families.
 

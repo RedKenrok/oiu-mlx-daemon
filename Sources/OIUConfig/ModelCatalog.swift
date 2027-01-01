@@ -69,6 +69,15 @@ public struct ModelCatalog: Sendable {
         modelCapabilities[model.resolvedModelID] ?? Self.capabilities(for: model)
     }
 
+    /// One warning for each `memory_cache` that is larger than the memory of this Mac, because older conversations could then push everything else out of memory.
+    public func memoryCacheWarnings(totalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> [String] {
+        models.filter { $0.memoryCache.bytes > totalMemory }.map { model in
+            String(
+                format: "memory_cache (%@) for %@ is larger than the memory of this Mac (%.1f GB)",
+                model.memoryCache.description, model.resolvedModelID, Double(totalMemory) / 1e9)
+        }
+    }
+
     /// Name the searched path and the fix, because a new user may not know discovery exists.
     public static func nothingFound(in path: String) -> ConfigurationError {
         ConfigurationError(
@@ -109,9 +118,13 @@ public struct ModelCatalog: Sendable {
         let fields: [String: WritableKeyPath<Configuration, Int>] = [
             "context_window": \.contextWindow, "max_output_tokens": \.maxOutputTokens,
             "prefill_step_size": \.prefillStepSize,
-            "snapshot_interval": \.snapshotInterval, "cache_memory_mb": \.cacheMemoryMB,
-            "ssd_cache_gb": \.ssdCacheGB,
-            "keep_warm_seconds": \.keepWarmSeconds, "model_idle_seconds": \.modelIdleSeconds,
+            "snapshot_interval": \.snapshotInterval,
+        ]
+        let sizes: [String: WritableKeyPath<Configuration, ByteSize>] = [
+            "memory_cache": \.memoryCache, "disk_cache": \.diskCache,
+        ]
+        let times: [String: WritableKeyPath<Configuration, TimeSpan>] = [
+            "keep_warm": \.keepWarm, "unload_after": \.unloadAfter,
         ]
         for (key, value) in settings where !["enabled", "model_id", "chat_template", "draft_model"].contains(key) {
             if key == "temperature", let number = Double(value) {
@@ -121,7 +134,7 @@ public struct ModelCatalog: Sendable {
                 }
                 continue
             }
-            if key == "expert_memory_gb", let memory = ExpertMemory(value) {
+            if key == "expert_memory", let memory = ExpertMemory(value) {
                 if base.sources[key] != "flag" {
                     model.expertMemory = memory
                     model.sources[key] = "profile"
@@ -188,13 +201,24 @@ public struct ModelCatalog: Sendable {
                 }
                 continue
             }
+            if let field = sizes[key], let size = ByteSize(value), base.sources[key] != "flag" {
+                model[keyPath: field] = size
+                model.sources[key] = "profile"
+            }
+            if let field = times[key], let time = TimeSpan(value), base.sources[key] != "flag" {
+                model[keyPath: field] = time
+                model.sources[key] = "profile"
+            }
             if let field = fields[key], let number = Int(value), base.sources[key] != "flag" {
                 model[keyPath: field] = number
                 model.sources[key] = "profile"
             }
         }
-        guard model.idleSeconds >= model.modelIdleSeconds else {
-            throw ConfigurationError(message: "idle_seconds must be at least models.\(name).model_idle_seconds")
+        guard model.exitAfter >= model.unloadAfter else {
+            throw ConfigurationError(
+                message:
+                    "exit_after (\(model.exitAfter)) must be at least models.\(name).unload_after (\(model.unloadAfter))"
+            )
         }
         // The declared limit is what the model was trained for. It says nothing about
         // how many tokens fit in memory, so it only ever lowers the setting.
