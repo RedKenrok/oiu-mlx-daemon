@@ -19,20 +19,17 @@ A stacked pull request has another branch as its base instead of `main`. Its pag
 
 ## After a squash
 
-Add `main` to the next branch, with the head of the squashed branch as the common start. Git then sees only what the next branch adds. This adds one commit and needs no force push. `NUMBER` is the squashed pull request, and `UPPER` the next branch:
+Run the script of this skill from the checkout, after each squash of a pull request that has another one on top:
 
 ```sh
-git fetch origin --prune
-lower=$(gh pr view NUMBER --json headRefOid --jq .headRefOid)
-git merge-base --is-ancestor "$lower" origin/UPPER && tree=$(git merge-tree --write-tree --merge-base="$lower" origin/main origin/UPPER) &&
-    commit=$(git commit-tree "$tree" -p origin/UPPER -p origin/main -m "Merge main into UPPER" -m "Signed-off-by: $(git config user.name) <$(git config user.email)>") &&
-    git push origin "$commit:refs/heads/UPPER"
+sh .agents/skills/stacked-prs/update-stack.sh
 ```
 
-- When `merge-tree` fails, it names the files with a real conflict, and nothing is pushed. Solve those in a worktree of `UPPER`, and make the commit with the same two parents.
-- When `$lower` is not an ancestor of `UPPER`, the lower branch got commits after the next one was made. Use `git merge-base "$lower" origin/UPPER` as the common start.
-- Only the next branch needs this now. The one above it follows after the next squash.
-- Do this only for branches of your own pull requests, and never for `main`. Pull the branch in each worktree that has it checked out.
+It finds the next pull request itself, adds `main` to its branch, and pushes that. Git then sees only what the branch adds. The script adds one commit, never force pushes, and changes no local branch or file. It leaves pull requests of other people alone, and prints nothing when there is nothing to do. The branch above the next one follows after the next squash.
+
+- When the user merges several pull requests in a row, suggest that they keep it running with `--watch`. It says which one is ready, and ends when no pull request waits for another one.
+- When it reports a real conflict, it has pushed nothing for that branch. Solve it in a worktree of that branch: run `git merge-tree --write-tree --merge-base=START origin/main origin/BRANCH` with the start that the script names, correct the files in the tree that it prints, and commit the result with `origin/BRANCH` and `origin/main` as the two parents. A plain `git merge` shows conflicts that are not real.
+- Pull the branch in each worktree that has it checked out.
 
 ## Check the others
 
