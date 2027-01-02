@@ -65,3 +65,4 @@ speed common/states-inside-a-step.patch
 speed mistral/states-inside-a-step.patch
 speed qwen35/symbolic-causal-mask.patch
 speed mistral/sparse-prompt-attention.patch
+speed mistral/8-bit-key-value-cache.patch

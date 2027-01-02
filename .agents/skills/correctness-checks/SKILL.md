@@ -7,7 +7,7 @@ description: Use after a change that can alter the model's output, such as promp
 
 Read `docs/technical/correctness.md` for full details before running checks.
 
-1. Run the local engine, turn-cache, disk-cache, MTP and process-history suites on the generated tiny Qwen3.5, Qwen4 and Gemma3 checkpoints (no downloaded model needed):
+1. Run the local engine, turn-cache, disk-cache, MTP and process-history suites on the generated tiny Qwen3.5, Qwen4, Mistral 5 and Gemma3 checkpoints (no downloaded model needed):
    ```sh
    make test-engine
    ```

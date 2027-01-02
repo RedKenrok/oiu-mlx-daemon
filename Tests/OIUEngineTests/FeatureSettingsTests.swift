@@ -517,7 +517,7 @@ struct FeatureSettingsTests {
     /// Only a family that needs the kernels of the speed patches loses its 8-bit cache in a build without them.
     @Test func eightBitCacheFollowsTheFamily() {
         #expect(Engine.resolveKVBits(requested: 16, family: GenericFamily()) == nil)
-        #expect(Engine.resolveKVBits(requested: 8, family: Mistral5Family()) == nil)
+        #expect(Engine.resolveKVBits(requested: nil, family: Mistral5Family()) == nil)
         #if !OIU_REQUIRED_PATCHES_ONLY
             // The settings and the engine must agree about the GPU.
             #expect(GraphicsProcessor.hasTensorUnits == TensorUnits.isAvailable)
@@ -527,8 +527,10 @@ struct FeatureSettingsTests {
         #expect(Engine.resolveKVBits(requested: 8, family: Qwen35Family()) == 8)
         #if OIU_REQUIRED_PATCHES_ONLY
             #expect(Engine.resolveKVBits(requested: 8, family: Qwen4Family()) == nil)
+            #expect(Engine.resolveKVBits(requested: 8, family: Mistral5Family()) == nil)
         #else
             #expect(Engine.resolveKVBits(requested: 8, family: Qwen4Family()) == 8)
+            #expect(Engine.resolveKVBits(requested: 8, family: Mistral5Family()) == 8)
         #endif
     }
 
@@ -552,7 +554,7 @@ struct FeatureSettingsTests {
         }
     #endif
 
-    /// `kv_bits = "auto"` gives 8 bits only when the family, the build and the GPU all support it.
+    /// `kv_bits = "auto"` gives 8 bits only when the family allows it as the default, and the build and the GPU support it.
     @Test func automaticKVBitsNeedSupportAndTensorUnits() {
         for (family, tensorUnits, patches, bits): (any ModelFamily, Bool, Bool, Int) in [
             (Qwen4Family(), true, true, 8), (Qwen4Family(), false, true, 16), (Qwen4Family(), true, false, 16),

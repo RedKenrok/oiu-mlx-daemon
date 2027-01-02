@@ -352,6 +352,95 @@ enum TinyCheckpoints {
         return folder
     }
 
+    /// Creates a tiny Mistral 5 checkpoint (recurrent layers, sparse attention, experts and an MTP head).
+    ///
+    /// The attention has the shape of Mistral 5 Nano, because its kernels take only that shape. It picks 32 tokens, so most prompts of the tests are long enough for the sparse path.
+    static func writeTinyMistral5(into root: URL) async throws -> URL {
+        MLXRandom.seed(51)
+        let folder = root.appendingPathComponent("tiny-mistral5")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let configJSON = """
+            {
+              "model_type": "mistral_large5",
+              "image_token_index": 500,
+              "image_break_token_id": 501,
+              "image_end_token_id": 502,
+              "spatial_merge_size": 2,
+              "adapter_bias": false,
+              "add_pre_mm_projector_layer_norm": true,
+              "projector_gelu_tanh_approximate": true,
+              "vision_config": {
+                "model_type": "pixtral",
+                "num_hidden_layers": 1,
+                "hidden_size": 32,
+                "intermediate_size": 64,
+                "num_attention_heads": 2,
+                "patch_size": 14,
+                "image_size": 112
+              },
+              "text_config": {
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "vocab_size": 512,
+                "num_hidden_layers": 4,
+                "hybrid_layer_pattern": "M-*EME*E",
+                "rms_norm_eps": 0.00001,
+                "num_attention_heads": 16,
+                "num_key_value_heads": 1,
+                "head_dim": 256,
+                "v_head_dim": 256,
+                "num_residual_streams": 3,
+                "wide_residual_max_forget": 0.1,
+                "activation_tanh_clamp_scale": 16,
+                "linear_num_key_heads": 2,
+                "linear_num_value_heads": 2,
+                "linear_key_head_dim": 32,
+                "linear_value_head_dim": 32,
+                "linear_conv_kernel_dim": 4,
+                "linear_num_householder": 3,
+                "n_routed_experts": 8,
+                "num_experts_per_tok": 2,
+                "n_shared_experts": 1,
+                "moe_intermediate_size": 64,
+                "moe_latent_size": 32,
+                "router_bias_space": "score",
+                "routed_scaling_factor": 3.16,
+                "scoring_func": "sigmoid",
+                "norm_topk_prob": true,
+                "index_topk": 32,
+                "index_n_heads": 4,
+                "index_head_dim": 128,
+                "indexer_norm_eps": 0.000001,
+                "mtp_config": {
+                  "depth": 1,
+                  "n_layers": 1,
+                  "shortcut_moe": true,
+                  "is_moe": true,
+                  "nope": "nope",
+                  "target_activation_layers": "-1",
+                  "norm_strategy": "megatron",
+                  "dsa": {"topk": 32, "head_dim": 128, "n_heads": 4, "norm_eps": 0.000001}
+                }
+              }
+            }
+            """
+        let configData = Data(configJSON.utf8)
+        try configData.write(to: folder.appendingPathComponent("config.json"))
+        try Data(#"{"processor_class": "NemoChonkProcessor"}"#.utf8).write(
+            to: folder.appendingPathComponent("processor_config.json"))
+        // The model and its head are internal to MLXVLM, so the registries of the loader make them.
+        let model = try await VLMTypeRegistry.shared.createModel(configuration: configData, modelType: "mistral_large5")
+        let drafter = try await MTPDrafterTypeRegistry.visionLanguage.createModel(
+            configuration: configData, modelType: "mistral_large5")
+        var head: [String: MLXArray] = [:]
+        for (key, value) in drafter.parameters().flattened() {
+            head["language_model.\(key)"] = value.dtype.isFloatingPoint ? value.asType(.bfloat16) : value
+        }
+        try saveParameters(model, to: folder.appendingPathComponent("model.safetensors"), extra: head)
+        try writeOfflineTokenizer(in: folder, tokenizerClass: "Qwen2Tokenizer")
+        return folder
+    }
+
     /// Creates a tiny Gemma3 text checkpoint mixing full attention (`KVCacheSimple`) and sliding-window (`RotatingKVCache`).
     static func writeTinyGemma3(into root: URL) throws -> URL {
         MLXRandom.seed(33)
@@ -388,11 +477,11 @@ enum TinyCheckpoints {
     }
 
     /// Generates every tiny checkpoint inside `root` and returns their folder URLs.
-    static func writeAll(into root: URL) throws -> [URL] {
+    static func writeAll(into root: URL) async throws -> [URL] {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         return [
             try writeTinyQwen35(into: root), try writeTinyQwen35Vision(into: root),
-            try writeTinyQwen4(into: root), try writeTinyGemma3(into: root),
+            try writeTinyQwen4(into: root), try await writeTinyMistral5(into: root), try writeTinyGemma3(into: root),
         ]
     }
 }
@@ -401,10 +490,10 @@ enum TinyCheckpoints {
 @Suite(.enabled(if: ProcessInfo.processInfo.environment["OIU_WRITE_TINY_CHECKPOINTS"] != nil), .serialized)
 struct TinyCheckpointExportTests {
     /// Writes every tiny checkpoint into `OIU_WRITE_TINY_CHECKPOINTS`.
-    @Test func writeTinyCheckpoints() throws {
+    @Test func writeTinyCheckpoints() async throws {
         let outputPath = try #require(ProcessInfo.processInfo.environment["OIU_WRITE_TINY_CHECKPOINTS"])
         let root = URL(fileURLWithPath: Configuration.expand(outputPath))
-        for folder in try TinyCheckpoints.writeAll(into: root) {
+        for folder in try await TinyCheckpoints.writeAll(into: root) {
             #expect(ModelCatalog.isCheckpoint(folder))
         }
     }

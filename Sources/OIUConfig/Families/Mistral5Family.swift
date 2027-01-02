@@ -12,8 +12,10 @@ public struct Mistral5Family: ModelFamily, Equatable, Sendable {
     public var displayName: String { "Mistral 5" }
     public var reasoningDelimiters: ReasoningDelimiters? { ReasoningDelimiters(start: "[THINK]", end: "[/THINK]") }
     public var preferredToolCallFormat: String { "mistral" }
-    /// The sparse attention reads single rows of a 16-bit cache.
-    public var supportsEightBitCache: Bool { false }
+    /// The sparse attention reads single rows of the cache, which MLX's own attention does not do.
+    public var eightBitCacheNeedsSpeedPatches: Bool { true }
+    /// Nothing has measured yet what 8 bits do to the answers and the speed of this model.
+    public var choosesEightBitCache: Bool { false }
     /// The model marks the end of each row of an image, which `ImagePlaceholderGeometry` does not write.
     public var readsImages: Bool { false }
     /// The head cannot continue across requests.
@@ -21,7 +23,7 @@ public struct Mistral5Family: ModelFamily, Equatable, Sendable {
     /// The MTP head and the image encoder.
     public var unusedWeightNames: [String] { ["mtp.", "vision_tower.", "multi_modal_projector."] }
     public var streamsExperts: Bool { true }
-    /// Steps of 512 to 8,192 tokens took at most 0.75 MB per extra token. The cache takes 10,240 bytes per token.
+    /// Steps of 512 to 8,192 tokens took at most 0.75 MB per extra token. The 16-bit cache takes 10,240 bytes per token.
     public var promptStepMemory: PromptStepMemory? {
         PromptStepMemory(bytesPerStepToken: 800_000, cacheBytesPerToken: 11_000)
     }

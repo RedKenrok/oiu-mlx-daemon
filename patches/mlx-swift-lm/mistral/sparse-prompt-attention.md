@@ -11,7 +11,7 @@ Mistral 5 Nano has sparse attention: an indexer scores all earlier tokens, and e
 - **The picks.** Three histograms of the scores find the lowest score that gets in, and a last pass writes the tokens in their order. The picks are the same as before, also for equal scores.
 - **The attention.** Each token is one group of threads on the tensor units (M5 and newer), which reads its 2,048 picks from the cache itself, 32 at a time. It needs no mask and no copy. Picks after the token itself stay hidden.
 
-Without tensor units, the attention keeps the mask, and the kernel for the picks still replaces the sort. An 8-bit cache also keeps the old attention. Steps of one or two tokens do not change. Training keeps the mask as well, because the kernel has no gradient.
+Without tensor units, the attention keeps the mask, and the kernel for the picks still replaces the sort. `mistral/8-bit-key-value-cache` adds the same attention for an 8-bit cache. Steps of one or two tokens do not change. Training keeps the mask as well, because the kernel has no gradient.
 
 ## Checks
 

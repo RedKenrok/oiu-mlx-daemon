@@ -33,12 +33,12 @@ extension Configuration {
         #endif
     }
 
-    /// The bit width that `kv_bits = "auto"` gives: 8 when the family can read an 8-bit cache in this build and the GPU has tensor units, and otherwise 16.
+    /// The bit width that `kv_bits = "auto"` gives: 8 when the family can read an 8-bit cache in this build, its measurements allow it as the default, and the GPU has tensor units. Otherwise it is 16.
     public static func automaticKVBits(
         for family: any ModelFamily, hasTensorUnits: @autoclosure () -> Bool = GraphicsProcessor.hasTensorUnits,
         hasSpeedPatches: Bool = Configuration.hasSpeedPatches
     ) -> Int {
-        guard family.supportsEightBitCache, hasSpeedPatches || !family.eightBitCacheNeedsSpeedPatches else {
+        guard family.choosesEightBitCache, hasSpeedPatches || !family.eightBitCacheNeedsSpeedPatches else {
             return 16
         }
         return hasTensorUnits() ? 8 : 16

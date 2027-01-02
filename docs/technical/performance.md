@@ -9,7 +9,7 @@ The defaults are a good start on every Mac. These changes are worth it in some c
 | Goal | Setting | Models | What it costs |
 | --- | --- | --- | --- |
 | Read long prompts faster on M5 and newer | [`prefill_bits = 8`](../reference/configuration.md#int8-prefill-prefill_bits--8) | Qwen4, Muse Glimmer, Qwen3.5, Qwen3.8 | The answers change a little |
-| A longer context, or less memory, on M1 to M4 | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits) | All except Mistral 5 | The answers change a little. The speed there is not measured |
+| A longer context, or less memory, on M1 to M4 | [`kv_bits = 8`](../reference/configuration.md#8-bit-kv-cache-kv_bits) | All | The answers change a little, which is not measured for Mistral 5. The speed there is not measured |
 | Write faster after a long prompt on M5 and newer | [`kv_bits = 16`](../reference/configuration.md#8-bit-kv-cache-kv_bits) | Muse Glimmer | A shorter context |
 | Much less memory, or a model that does not fit | [`expert_memory`](../reference/configuration.md#expert-streaming-expert_memory) | Qwen4, Mistral 5 Nano | Slower answers, prompts and turns |
 | Write 16 to 54% faster on Qwen3.8 | `mtp_drafts = 3` | Qwen3.8 | A `seed` no longer repeats an answer. The default of 1 is best for Qwen4 |
@@ -64,7 +64,7 @@ The settings of each row. Everything else has its default, apart from a higher c
 
 - **No image encoder in oMLX.** It runs Muse Glimmer and Mistral 5 Nano without the image encoder (`skip_vision_encoder`).
 - **No drafts for Mistral 5 Nano.** oMLX cannot draft while it streams experts, so the draft head is off in both programs.
-- **No optimised rows for Mistral 5 Nano.** INT8 prefill and the 8-bit cache do not work for it in either program.
+- **No optimised rows for Mistral 5 Nano.** INT8 prefill does not work for it in either program, and oMLX has no 8-bit cache for it.
 
 Measure all tables again when they are out of date, with one commit for all rows of oiu.
 
