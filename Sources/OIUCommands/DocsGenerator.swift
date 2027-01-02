@@ -96,7 +96,8 @@ extension Commands {
             let summary = (help[name] ?? name).replacingOccurrences(of: "'", with: "'\\''")
             return "        '\(name):\(summary)'"
         }.joined(separator: "\n")
-        let flagList = flags.joined(separator: " ")
+        // One option per line, so that two branches that each add an option do not conflict.
+        let flagList = flags.map { "                \($0)" }.joined(separator: "\n")
         return """
             #compdef oiu
             # Generated from Commands and Configuration; verified by OIUCoreTests.
@@ -112,7 +113,11 @@ extension Commands {
                 fi
                 case "$words[2]" in
                     serve|install)
-                        compadd -- \(flagList)
+                        local -a flags
+                        flags=(
+            \(flagList)
+                        )
+                        compadd -- $flags
                         ;;
                     unload)
                         compadd -- --timeout --weights-only --if-idle --config --json
@@ -138,7 +143,7 @@ extension Commands {
         let commands = help.keys.filter { !$0.hasPrefix("-") }.sorted().joined(separator: " ")
         let flags = (["config"] + Configuration.knownFlagKeys.sorted()).map {
             "--" + $0.replacingOccurrences(of: "_", with: "-")
-        }.joined(separator: " ")
+        }.joined(separator: "\n")
         return """
             # Generated from Commands and Configuration; verified by OIUCoreTests.
 

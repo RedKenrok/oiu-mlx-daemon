@@ -84,6 +84,8 @@ public struct Configuration: Sendable {
     public var snapshotInterval = 16_384
     /// Disk space for the prompt caches of all models in the cache directory, which survive an exit of the daemon. 0 turns the disk cache off, globally or for one model.
     public var diskCache = ByteSize.gigabytes(5)
+    /// Encrypts the disk cache with a key that only works on this Mac.
+    public var diskCacheEncryption = false
     /// Writes every chat request body into `requests` in the cache directory, so a
     /// real conversation can be replayed for measurements. Off by default, because
     /// the files hold conversation content.
@@ -511,6 +513,12 @@ public struct Configuration: Sendable {
         configuration.memoryCache = try size("memory_cache") ?? configuration.memoryCache
         configuration.snapshotInterval = try int("snapshot_interval") ?? configuration.snapshotInterval
         configuration.diskCache = try size("disk_cache") ?? configuration.diskCache
+        if let text = string("disk_cache_encryption") {
+            guard let value = Bool(text) else {
+                throw ConfigurationError(message: "disk_cache_encryption must be true or false")
+            }
+            configuration.diskCacheEncryption = value
+        }
         if let record = string("record_requests") {
             guard let value = Bool(record) else {
                 throw ConfigurationError(message: "record_requests must be true or false")
@@ -657,6 +665,7 @@ public struct Configuration: Sendable {
         if old.memoryCache != new.memoryCache { record("memory_cache") }
         if old.snapshotInterval != new.snapshotInterval { record("snapshot_interval") }
         if old.diskCache != new.diskCache { record("disk_cache") }
+        if old.diskCacheEncryption != new.diskCacheEncryption { record("disk_cache_encryption") }
         if old.recordRequests != new.recordRequests { record("record_requests") }
         if old.drafting != new.drafting { record("drafting") }
         if old.mtpDrafts != new.mtpDrafts { record("mtp_drafts") }

@@ -122,7 +122,7 @@ extension EngineActor {
 
     /// Opens a disk cache outside the folder of a `Daemon`.
     private static func makeDisk(
-        in directory: URL, saveArrays: @escaping DiskCache.FileSaver = DiskCache.save(arrays:metadata:to:)
+        in directory: URL, saveArrays: DiskCache.FileSaver? = nil
     ) throws -> DiskCache {
         try DiskCache(
             cacheDirectory: directory.path, fingerprint: "reload-test", limit: 2_000_000_000, saveArrays: saveArrays)

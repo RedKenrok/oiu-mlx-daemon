@@ -612,7 +612,8 @@ extension Engine {
             cacheDirectory: configuration.cacheDirectory, fingerprint: fingerprint,
             limit: configuration.diskCache.bytes,
             minimumTokens: DiskCache.defaultMinimumTokens,
-            owner: DiskCache.Owner(name: configuration.resolvedModelID, modelDirectory: configuration.model))
+            owner: DiskCache.Owner(name: configuration.resolvedModelID, modelDirectory: configuration.model),
+            encrypted: configuration.diskCacheEncryption)
     }
 
     /// The name of the disk cache folder for the model files as they are now, with everything else that decides what a saved prompt holds.

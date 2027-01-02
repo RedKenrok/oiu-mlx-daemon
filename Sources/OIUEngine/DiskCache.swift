@@ -155,6 +155,8 @@ public final class DiskCache {
     /// The turn cache does not save shorter conversations.
     let minimumTokens: Int
     let saveArrays: FileSaver
+    /// Encrypts the files and the tokens in the index, or nil for plain ones.
+    let cipher: DiskCacheCipher?
     let index: DiskCacheIndex
 
     /// Whether the log already names a state of this model that cannot be stored.
@@ -201,7 +203,7 @@ public final class DiskCache {
     init(
         cacheDirectory: String, fingerprint: String, limit: Int,
         blockSize: Int = DiskCache.defaultBlockSize, minimumTokens: Int = 0, owner: Owner? = nil,
-        saveArrays: @escaping FileSaver = DiskCache.save(arrays:metadata:to:)
+        encrypted: Bool = false, saveArrays: FileSaver? = nil
     ) throws {
         root = URL(fileURLWithPath: cacheDirectory).appendingPathComponent("prompts")
         directory = root.appendingPathComponent(fingerprint)
@@ -211,16 +213,20 @@ public final class DiskCache {
         self.limit = limit
         self.blockSize = max(blockSize, 1)
         self.minimumTokens = minimumTokens
-        self.saveArrays = saveArrays
 
+        // The files hold conversation content, so only the user may read them.
+        let attributes: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
         let manager = FileManager.default
-        for folder in [root, directory, blocksDirectory, pointsDirectory] {
-            // The files hold conversation content, so only the user may read them.
-            try manager.createDirectory(
-                at: folder, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try manager.createDirectory(at: root, withIntermediateDirectories: true, attributes: attributes)
+        // Before the other folders, because a switch of the encryption empties this one.
+        let cipher = try DiskCacheCipher.prepare(root: root, encrypted: encrypted)
+        self.cipher = cipher
+        self.saveArrays = saveArrays ?? { try DiskCache.save(arrays: $0, metadata: $1, to: $2, cipher: cipher) }
+        for folder in [directory, blocksDirectory, pointsDirectory] {
+            try manager.createDirectory(at: folder, withIntermediateDirectories: true, attributes: attributes)
         }
         Self.migrateLegacyFolders(under: root)
-        index = try DiskCacheIndex(databaseURL: root.appendingPathComponent("index.sqlite"))
+        index = try DiskCacheIndex(databaseURL: root.appendingPathComponent("index.sqlite"), cipher: cipher)
         try index.touchModel(fingerprint, lastUse: Date().timeIntervalSince1970)
         if let owner { try removeUnusableCaches(owner: owner) }
         try reconcileFilesOnStartup()
@@ -364,35 +370,34 @@ public final class DiskCache {
     }
 
     /// Chained pure token hash for one block so lookup hashes a prompt once in O(prompt.count).
-    static func tokenBlockHash(previousHash: String, tokens: ArraySlice<Int>) -> String {
-        var hasher = SHA256()
-        hasher.update(data: Data(previousHash.utf8))
-        hasher.update(data: Data([0]))
-        Array(tokens).withUnsafeBytes { hasher.update(bufferPointer: $0) }
-        return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+    private func tokenBlockHash(previousHash: String, tokens: ArraySlice<Int>) -> String {
+        var hasher = DiskCacheNameHasher(cipher: cipher)
+        hasher.update(Data(previousHash.utf8))
+        hasher.update(Data([0]))
+        hasher.update(tokens)
+        return hasher.name()
     }
 
     /// Content-addressed block file hash chaining previous block hash (the fingerprint of the model for the first block), token keys, layout, drafter, and resumable flag.
-    static func blockHash(
+    private func blockHash(
         previousHash: String, tokens: ArraySlice<Int>, layout: String, hasDrafter: Bool, resumable: Bool
     ) -> String {
-        var hasher = SHA256()
-        hasher.update(data: Data("blk:\(previousHash):\(layout):\(hasDrafter ? 1 : 0):\(resumable ? 1 : 0):".utf8))
-        Array(tokens).withUnsafeBytes { hasher.update(bufferPointer: $0) }
-        return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+        var hasher = DiskCacheNameHasher(cipher: cipher)
+        hasher.update(Data("blk:\(previousHash):\(layout):\(hasDrafter ? 1 : 0):\(resumable ? 1 : 0):".utf8))
+        hasher.update(tokens)
+        return hasher.name()
     }
 
     /// Content-addressed point file ID chaining the fingerprint of the model, the covering block's token hash, prefix tokens within the block,
     /// drafter flag, and state kind.
-    static func pointID(
-        fingerprint: String, previousBlockTokenHash: String, remainingTokens: ArraySlice<Int>, hasDrafter: Bool,
+    private func pointID(
+        previousBlockTokenHash: String, remainingTokens: ArraySlice<Int>, hasDrafter: Bool,
         stateKind: String
     ) -> String {
-        var hasher = SHA256()
-        hasher.update(
-            data: Data("pt:\(fingerprint):\(previousBlockTokenHash):\(hasDrafter ? 1 : 0):\(stateKind):".utf8))
-        Array(remainingTokens).withUnsafeBytes { hasher.update(bufferPointer: $0) }
-        return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
+        var hasher = DiskCacheNameHasher(cipher: cipher)
+        hasher.update(Data("pt:\(fingerprint):\(previousBlockTokenHash):\(hasDrafter ? 1 : 0):\(stateKind):".utf8))
+        hasher.update(remainingTokens)
+        return hasher.name()
     }
 
     /// Conversation primary key derived from the fingerprint of the model, the final chained block hash and the token count. All models share one index, so equal tokens alone would give two models the same row.
@@ -427,7 +432,7 @@ public final class DiskCache {
         var offset = 0
         while offset + blockSize <= promptTokens.count {
             let slice = promptTokens[offset..<(offset + blockSize)]
-            let hash = Self.tokenBlockHash(previousHash: previousTokenHash, tokens: slice)
+            let hash = tokenBlockHash(previousHash: previousTokenHash, tokens: slice)
             promptBlockHashes.append(hash)
             previousTokenHash = hash
             offset += blockSize
@@ -564,9 +569,9 @@ public final class DiskCache {
             if let deadline, ContinuousClock.now >= deadline, !blocks.isEmpty { break }
             let blockEnd = min(blockStart + blockSize, totalEnd)
             let slice = tokens[blockStart..<blockEnd]
-            let tokenHash = Self.tokenBlockHash(previousHash: previousTokenHash, tokens: slice)
+            let tokenHash = tokenBlockHash(previousHash: previousTokenHash, tokens: slice)
             let resumable = !needsAnyPoints
-            let hash = Self.blockHash(
+            let hash = blockHash(
                 previousHash: previousBlockHash, tokens: slice, layout: layout,
                 hasDrafter: chainHasDrafter, resumable: resumable)
             let block = BlockRef(
@@ -610,8 +615,7 @@ public final class DiskCache {
             let coveringBlock = blocks[coveringIndex]
             let previousCoveringTokenHash = coveringIndex > 0 ? blocks[coveringIndex - 1].tokenHash : ""
             let remainingSlice = tokens[coveringBlock.start..<length]
-            let pointId = Self.pointID(
-                fingerprint: fingerprint,
+            let pointId = pointID(
                 previousBlockTokenHash: previousCoveringTokenHash,
                 remainingTokens: remainingSlice,
                 hasDrafter: item.withDrafter,
@@ -743,7 +747,7 @@ public final class DiskCache {
     /// Whether a saved conversation starts with the first `length` of `tokens`, and is not an earlier or later state of the same conversation.
     private func anotherConversation(than tokens: [Int], startsWith length: Int) throws -> Bool {
         let start = tokens[..<length]
-        let firstBlock = length >= blockSize ? Self.tokenBlockHash(previousHash: "", tokens: tokens[..<blockSize]) : nil
+        let firstBlock = length >= blockSize ? tokenBlockHash(previousHash: "", tokens: tokens[..<blockSize]) : nil
         for saved in try index.listConversations(model: fingerprint, firstBlockHashes: firstBlock.map { [$0] })
         where saved.tokenCount >= length {
             guard let savedTokens = try index.conversationTokens(named: saved.name), savedTokens.starts(with: start)
@@ -838,9 +842,21 @@ public final class DiskCache {
 
     /// Saves arrays under a temporary name, sets 0600 permissions, calls `fsync` on the file before
     /// atomic rename so power loss cannot leave a final filename with partial bytes.
-    static func save(arrays: [String: MLXArray], metadata: [String: String], to url: URL) throws {
+    static func save(
+        arrays: [String: MLXArray], metadata: [String: String], to url: URL, cipher: DiskCacheCipher? = nil
+    ) throws {
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString).safetensors")
-        try MLX.save(arrays: arrays, metadata: metadata, url: temporary)
+        if let cipher {
+            do {
+                try SealedArrayFile.write(
+                    arrays: arrays, metadata: metadata, to: temporary, finally: url, cipher: cipher)
+            } catch {
+                try? FileManager.default.removeItem(at: temporary)
+                throw error
+            }
+        } else {
+            try MLX.save(arrays: arrays, metadata: metadata, url: temporary)
+        }
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
         let descriptor = Darwin.open(temporary.path, O_RDONLY)
         if descriptor >= 0 {
@@ -856,6 +872,8 @@ public final class DiskCache {
     /// Restores a cache entry from disk at `length`, loading only the fixed blocks covering `0..<length`
     /// plus the point file at `length` (if any), and trimming the final block when `length` sits
     /// inside it. Updates only one `last_use` row in SQLite without rewriting any files.
+    ///
+    /// Plain arrays are read when they are evaluated. Encrypted ones are added to `parts` and `pointData` just before they are needed, so that the memory stays near the size of the cache here as well.
     func load(
         _ name: String, length: Int, fresh: [any KVCache], freshDrafter: [any KVCache]? = nil, snapshotLayers: [Int]
     ) throws -> PromptCache.Entry {
@@ -876,10 +894,17 @@ public final class DiskCache {
         }
 
         var parts: [([String: MLXArray], [String: String])] = []
+        var sealedParts: [SealedArrayFile] = []
         for block in blocksNeeded {
             let fileURL = blockURL(block)
             do {
-                parts.append(try loadArraysAndMetadata(url: fileURL))
+                if let cipher {
+                    let sealed = try SealedArrayFile(url: fileURL, cipher: cipher)
+                    sealedParts.append(sealed)
+                    parts.append(([:], sealed.metadata))
+                } else {
+                    parts.append(try loadArraysAndMetadata(url: fileURL))
+                }
                 pendingStats.withLockedValue { $0.segmentBytesRead += Self.fileSize(at: fileURL) }
             } catch {
                 throw DiskCacheError(
@@ -889,10 +914,17 @@ public final class DiskCache {
         }
 
         var pointData: ([String: MLXArray], [String: String])?
+        var sealedPoint: SealedArrayFile?
         if let pointRef {
             let fileURL = pointURL(pointRef)
             do {
-                pointData = try loadArraysAndMetadata(url: fileURL)
+                if let cipher {
+                    let sealed = try SealedArrayFile(url: fileURL, cipher: cipher)
+                    sealedPoint = sealed
+                    pointData = ([:], sealed.metadata)
+                } else {
+                    pointData = try loadArraysAndMetadata(url: fileURL)
+                }
                 pendingStats.withLockedValue { $0.pointBytesRead += Self.fileSize(at: fileURL) }
             } catch {
                 throw DiskCacheError(
@@ -901,12 +933,34 @@ public final class DiskCache {
             }
         }
 
+        /// Decrypts the arrays of `file` under `prefix`, and names the file in the error when it is damaged.
+        func decrypted(_ file: SealedArrayFile, _ prefix: String) throws -> [String: MLXArray] {
+            do {
+                return try file.arrays(prefix: prefix)
+            } catch {
+                throw DiskCacheError(
+                    message: "could not decrypt \(file.url.lastPathComponent): \(error)", damagedFileURL: file.url)
+            }
+        }
+        /// Adds the encrypted arrays under `prefix` of all blocks.
+        func fetchFromBlocks(_ prefix: String) throws {
+            for (index, file) in sealedParts.enumerated() {
+                parts[index].0.merge(try decrypted(file, prefix)) { _, new in new }
+            }
+        }
+        /// Adds the encrypted arrays under `prefix` of the point.
+        func fetchFromPoint(_ prefix: String) throws {
+            guard let sealedPoint else { return }
+            pointData?.0.merge(try decrypted(sealedPoint, prefix)) { _, new in new }
+        }
+
         let excessTokens = lastLoadedBlock.end - length
         let blockSpans = blocksNeeded.map { $0.end - $0.start }
         var layers: [any KVCache] = []
         layers.reserveCapacity(fresh.count)
         for index in fresh.indices {
             if snapshotLayers.contains(index) {
+                try fetchFromPoint("\(index).")
                 guard let currentPointData = pointData else {
                     throw DiskCacheError(message: "missing point data for non-trimmable layer \(index)")
                 }
@@ -919,6 +973,7 @@ public final class DiskCache {
                 layers.append(try type(of: fresh[index]).restore(state: state, metaState: metaState))
             } else {
                 let prefix = "\(index)"
+                try fetchFromBlocks(prefix + ".")
                 let (state, metaState) = try DiskCache.joined(parts, prefix: prefix, spans: blockSpans)
                 // Materialize each layer's joined buffer and release its block slices before moving
                 // to the next layer so peak memory stays near 1x cache size instead of 2x.
@@ -938,6 +993,7 @@ public final class DiskCache {
         }
 
         var drafter: PromptCache.Drafter?
+        if freshDrafter != nil { try fetchFromPoint("d.") }
         if let freshDrafter, let currentPointData = pointData, let boundary = currentPointData.0["d.boundary"],
             currentPointData.1["d.0"] != nil
         {
@@ -970,6 +1026,7 @@ public final class DiskCache {
                 drafterLayers.reserveCapacity(freshDrafter.count)
                 for layerIndex in freshDrafter.indices {
                     let prefix = "d.\(layerIndex)"
+                    try fetchFromBlocks(prefix + ".")
                     let drafterSegments = drafterBlockIndices.map { parts[$0] }
                     let (state, metaState) = try DiskCache.joined(
                         drafterSegments, prefix: prefix, spans: drafterSpans)
@@ -990,12 +1047,16 @@ public final class DiskCache {
                 eval(boundary)
                 track.boundaries[length] = boundary
                 drafter = track.heldTokens == length - 1 ? track : nil
+            } catch let error as DiskCacheError where error.damagedFileURL != nil {
+                // The file stays damaged otherwise, because a later write does not replace a file that exists.
+                throw error
             } catch {
                 log("could not read the MTP head's cache from disk: \(error)")
             }
         }
         parts.removeAll()
 
+        try fetchFromPoint("s.")
         var restoredStateArrays: [String: MLXArray] = [:]
         for (key, value) in pointData?.0 ?? [:] where key.hasPrefix("s.") {
             restoredStateArrays[String(key.dropFirst(2))] = value

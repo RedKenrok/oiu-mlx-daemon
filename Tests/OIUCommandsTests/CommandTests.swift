@@ -101,6 +101,8 @@ struct CommandTests {
         let folder = root.appendingPathComponent("prompts/0123456789abcdef")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data(count: 98).write(to: folder.appendingPathComponent("segment"))
+        let key = root.appendingPathComponent("prompts/key")
+        try Data(count: 10).write(to: key)
         let recording = root.appendingPathComponent("requests")
         try FileManager.default.createDirectory(at: recording, withIntermediateDirectories: true)
         let recordedFile = recording.appendingPathComponent("001.json")
@@ -126,6 +128,7 @@ struct CommandTests {
         let cleared = try Commands.cache(configuration, clear: true)
         #expect(cleared["cleared_bytes"] as? Int == 170)
         #expect(!FileManager.default.fileExists(atPath: folder.path))
+        #expect(!FileManager.default.fileExists(atPath: key.path))
         #expect(!FileManager.default.fileExists(atPath: recordedFile.path))
         #expect(!FileManager.default.fileExists(atPath: tokenizerFile.path))
     }

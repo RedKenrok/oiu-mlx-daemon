@@ -54,10 +54,13 @@ final class DiskCacheIndex {
 
     let databaseURL: URL
     private var database: OpaquePointer?
+    /// Encrypts the tokens, which are the text of a conversation. The rest of a row stays readable, because queries need it.
+    private let cipher: DiskCacheCipher?
 
     /// Opens or creates `prompts/index.sqlite` in WAL mode with schema version 2.
-    init(databaseURL: URL) throws {
+    init(databaseURL: URL, cipher: DiskCacheCipher? = nil) throws {
         self.databaseURL = databaseURL
+        self.cipher = cipher
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
         guard sqlite3_open_v2(databaseURL.path, &handle, flags, nil) == SQLITE_OK, let handle else {
@@ -382,7 +385,8 @@ final class DiskCacheIndex {
     ) throws {
         let blocksJSON = String(decoding: try JSONEncoder().encode(blocks), as: UTF8.self)
         let pointsJSON = String(decoding: try JSONEncoder().encode(points), as: UTF8.self)
-        let tokensBlob = Self.encodeTokens(tokens)
+        let plainTokens = Self.encodeTokens(tokens)
+        let tokensBlob = try cipher?.seal(plainTokens, place: "tokens " + name) ?? plainTokens
         let sql = """
             INSERT INTO conversations
                 (name, model, first_block_hash, block_list, tail_length, token_count, tokens_blob, resumable_points, last_use)
@@ -452,7 +456,7 @@ final class DiskCacheIndex {
         return try readSummary(from: statement)
     }
 
-    /// Loads ONLY the binary token list for a single candidate conversation.
+    /// Loads ONLY the binary token list for a single candidate conversation, or nil when it is missing or damaged.
     func conversationTokens(named name: String) throws -> [Int]? {
         let statement = try prepare("SELECT tokens_blob FROM conversations WHERE name = ?;")
         defer { sqlite3_finalize(statement) }
@@ -461,7 +465,10 @@ final class DiskCacheIndex {
         let pointer = sqlite3_column_blob(statement, 0)
         let length = Int(sqlite3_column_bytes(statement, 0))
         guard let pointer, length > 0 else { return [] }
-        return Self.decodeTokens(Data(bytes: pointer, count: length))
+        let stored = Data(bytes: pointer, count: length)
+        guard let cipher else { return Self.decodeTokens(stored) }
+        // Tokens that do not open belong to no conversation that can match. An error here would stop the writes of all others.
+        return (try? cipher.open(stored, place: "tokens " + name)).map(Self.decodeTokens)
     }
 
     /// Lists conversation summaries for `model` (or all models when nil), ordered oldest-first by `last_use`,
@@ -585,7 +592,7 @@ final class DiskCacheIndex {
     // MARK: - SQLite helpers
 
     /// Executes a SQL string that returns no rows.
-    private func execute(_ sql: String) throws {
+    func execute(_ sql: String) throws {
         var errorMessage: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(database, sql, nil, nil, &errorMessage) != SQLITE_OK {
             let reason = errorMessage.map { String(cString: $0) } ?? lastErrorMessage()

@@ -122,6 +122,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `unload_after` | `--unload-after` | `5m` (at most `exit_after`) | live | Time without generation before the model leaves memory, while the daemon keeps running; 0 turns it off. Takes a [time](#sizes-and-times). |
 | `preload` | `--preload` | false | restart | Load the model at startup instead of waiting for the first generation request. |
 | `disk_cache` | `--disk-cache` | `5GB` | live | Disk space for saved conversations, shared by all models; 0 turns the disk cache off, for all models or for one. Takes a [size](#sizes-and-times). |
+| `disk_cache_encryption` | `--disk-cache-encryption` | false | restart | Encrypt saved conversations with a key that only works on this Mac; a change removes the saved conversations of all models. |
 | `memory_guard` | `--memory-guard` | `balanced` | live | How much memory pressure the daemon accepts before refusing prompts or freeing caches. |
 | `socket` | `--socket` | `~/run/oiu.sock` | reinstall | Unix socket path. |
 | `cache_directory` | `--cache-directory` | `~/Library/Caches/oiu` | restart | Directory for prompt caches, daemon state and recordings. |
@@ -176,6 +177,7 @@ oiu keeps the work of reading a conversation, so that the next turn only reads w
 - Only conversations of at least 4,000 tokens are saved. The model reads a shorter one again after it has left memory.
 - The state after a system prompt is saved once a second conversation uses it. So after a restart, the first new conversation can have to read its system prompt again.
 - oiu deletes saved conversations that no model can use any more: when a model loads with other settings that change the saved numbers, such as `kv_bits`, when an update changes the code of a model, and when the folder of a model is gone. It does this when it loads a model, and it skips models on a drive that is not connected.
+- With `disk_cache_encryption = true`, the saved conversations are encrypted with a key that only works on this Mac. [Privacy](../privacy.md#encryption-of-saved-conversations) says what this protects. A change of this setting removes the saved conversations of all models at the next load of a model.
 - `0` stops reading and writing, and leaves the saved files where they are. `oiu cache clear` removes them.
 
 ## Idle times (`exit_after` and `unload_after`)

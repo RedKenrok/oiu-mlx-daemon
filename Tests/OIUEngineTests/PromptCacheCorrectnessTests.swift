@@ -370,6 +370,9 @@ struct PromptCacheCorrectnessTests {
         if diskSupported {
             diskResults = try await Self.compare(
                 in: container, first: first, cases: [("disk", second, .disk)], throughDisk: true)
+            diskResults += try await Self.compare(
+                in: container, first: first, cases: [("encrypted disk", second, .disk)], throughDisk: true,
+                encrypted: true)
         }
         print("prompt cache correctness: " + (results + diskResults).joined(separator: "; "))
     }
@@ -1260,11 +1263,12 @@ struct PromptCacheCorrectnessTests {
     /// Reads `first` with a generated answer into a cache, then reads each case
     /// prompt through that cache and from scratch, and checks that the predictions
     /// agree within the noise. With `throughDisk`, the first entry goes through the
-    /// disk cache into an empty cache before the cases read it. Returns one line per
+    /// disk cache, `encrypted` or not, into an empty cache before the cases read it. Returns one line per
     /// case for the test output.
     static func compare(
         in container: ModelContainer, first: RenderedPrompt,
-        cases: [(name: String, prompt: RenderedPrompt, expected: PromptCache.Decision)], throughDisk: Bool = false
+        cases: [(name: String, prompt: RenderedPrompt, expected: PromptCache.Decision)], throughDisk: Bool = false,
+        encrypted: Bool = false
     ) async throws -> [String] {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-disk-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -1297,11 +1301,13 @@ struct PromptCacheCorrectnessTests {
             firstLease.entry.tokens = first.cacheKeys
             cache.store(firstLease.entry)
             if throughDisk {
-                try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30).write(
-                    firstLease.entry)
-                cache = PromptCache(
-                    budget: 1 << 30,
-                    disk: try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30))
+                /// Opens the disk cache as a daemon that has just started.
+                func open() throws -> DiskCache {
+                    try DiskCache(
+                        cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30, encrypted: encrypted)
+                }
+                try open().write(firstLease.entry)
+                cache = PromptCache(budget: 1 << 30, disk: try open())
             }
 
             var results: [String] = []
