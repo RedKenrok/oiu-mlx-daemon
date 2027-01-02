@@ -214,13 +214,14 @@ public enum CalibrationMetadata {
         public var wireMemory: Bool? = nil
         public var kvBits: Int? = nil
         public var expertMemory: ExpertMemory? = nil
+        public var mtpExpertStreaming: Bool? = nil
 
         /// Creates a calibration record.
         public init(
             contextWindow: Int, largestPrompt: Int, workingSetBytes: Int, date: Date = Date(),
             fingerprint: String? = nil, mtp: Bool? = nil, mtpDrafts: Int? = nil,
             prefillStepSize: Int? = nil, wireMemory: Bool? = nil, kvBits: Int? = nil,
-            expertMemory: ExpertMemory? = nil
+            expertMemory: ExpertMemory? = nil, mtpExpertStreaming: Bool? = nil
         ) {
             self.contextWindow = contextWindow
             self.largestPrompt = largestPrompt
@@ -233,6 +234,7 @@ public enum CalibrationMetadata {
             self.wireMemory = wireMemory
             self.kvBits = kvBits
             self.expertMemory = expertMemory
+            self.mtpExpertStreaming = mtpExpertStreaming
         }
 
         /// The file with the records of all models, keyed by folder name.
@@ -270,6 +272,19 @@ public enum CalibrationMetadata {
             }
         }
 
+        /// Whether `model` has a head, and some experts stay on the SSD. With `all`, that happens only when the weights are larger than the GPU working set.
+        private func headCanStream(for model: Configuration) -> Bool {
+            let directory = URL(fileURLWithPath: model.model)
+            switch ModelCatalog.resolveDrafterSource(
+                for: directory, configuredDraftModel: model.draftModel, mtpEnabled: model.mtp)
+            {
+            case .none, .disabled: return false
+            case .configured, .auxiliaryFile, .embedded: break
+            }
+            return model.expertMemory != .all
+                || model.weightBytesInMemory(family: ModelFamilyRegistry.detect(in: directory)) > workingSetBytes
+        }
+
         /// Returns human-readable reasons why this calibration record no longer applies to `model`.
         public func mismatches(
             for model: Configuration, workingSetBytes currentWorkingSet: Int?, currentFingerprint: String?
@@ -300,12 +315,17 @@ public enum CalibrationMetadata {
             if let recordedKVBits = kvBits, let currentKVBits = model.kvBits, recordedKVBits != currentKVBits {
                 reasons.append("kv_bits is \(currentKVBits) (calibrated with \(recordedKVBits))")
             }
+            let streamsExperts = ModelFamilyRegistry.detect(in: URL(fileURLWithPath: model.model)).streamsExperts
             // A record from before this setting was made with all experts in memory.
-            if (expertMemory ?? .all) != model.expertMemory,
-                ModelFamilyRegistry.detect(in: URL(fileURLWithPath: model.model)).streamsExperts
-            {
+            if streamsExperts, (expertMemory ?? .all) != model.expertMemory {
                 reasons.append(
                     "expert_memory is \(model.expertMemory) (calibrated with \(expertMemory ?? .all))")
+            }
+            // A record from before this setting was made with the head in memory.
+            let recordedStreaming = mtpExpertStreaming ?? false
+            if streamsExperts, model.mtp, recordedStreaming != model.mtpExpertStreaming, headCanStream(for: model) {
+                reasons.append(
+                    "mtp_expert_streaming is \(model.mtpExpertStreaming) (calibrated with \(recordedStreaming))")
             }
             return reasons
         }
@@ -354,5 +374,16 @@ public enum CalibrationMetadata {
             }
         }
         return messages
+    }
+}
+
+extension Configuration {
+    /// The size of the weights that need memory when no expert leaves it.
+    public func weightBytesInMemory(family: any ModelFamily) -> Int {
+        var unloaded = family.unusedWeightNames
+        if !mtp { unloaded.append("mtp.") }
+        // `embeddingStorage` keeps the tables of a model of this size in the file, unless the setting says otherwise.
+        if embeddingStorage != .memory, let table = family.lookupTableName { unloaded.append(table) }
+        return ModelCatalog.weightBytes(in: URL(fileURLWithPath: model), excluding: unloaded)
     }
 }

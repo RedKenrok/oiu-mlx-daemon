@@ -6,7 +6,7 @@
 
 ## The change
 
-- `Qwen4ExpModel` and `Qwen4MoE` list their expert layers (`ExpertStreamingModel`). The MTP head keeps all of its experts in memory.
+- `Qwen4ExpModel` and `Qwen4MoE` list their expert layers (`ExpertStreamingModel`). The MTP head is a model of its own, and [qwen4/mtp-expert-streaming](mtp-expert-streaming.md) lists its layers.
 - **Decode and verify steps.** A layer runs as one compiled trace, and a trace cannot wait. With streamed experts, the trace ends after the router. The CPU then reads the picks and the missing experts, and passes slot numbers to the same decode kernel (`qwen4ExpMoEDecode`), which only sees a smaller tensor. Layers no longer go to the GPU in groups of 8, because each one waits.
 - **Prompt chunks.** The CPU sorts the routes by group and slot. Each group of experts runs in the same prompt kernels as a whole chunk, and the outputs are put together before the combine step. The number of routes and experts of the whole chunk chooses the kernels, so a group never runs in another one.
 

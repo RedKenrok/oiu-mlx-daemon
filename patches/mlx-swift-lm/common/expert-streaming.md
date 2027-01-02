@@ -17,7 +17,7 @@ A mixture-of-experts model uses a few of its experts for each token, but all of 
 - **Same bits.** MLX has two quantized kernels for sorted routes, which round differently, and it chooses by the number of routes per expert. `SwitchLinear.sortedProduct` makes a group follow the choice of the whole step.
 - **Errors.** A failed read calls `ExpertStreaming.onReadFailure`. Without a handler, the process ends, because the output would be wrong. After an MLX error, the caller uses `discardPending`, so that the next step does not run what the failed one left behind.
 
-A model takes part with `ExpertStreamingModel`, and each of its expert layers with `ExpertStreamingLayer`. Models without them load all experts and log a warning. [qwen4/expert-streaming](../qwen4/expert-streaming.md) does this for Qwen4, and [mistral/expert-streaming](../mistral/expert-streaming.md) for Mistral 5 Nano.
+A model takes part with `ExpertStreamingModel`, and each of its expert layers with `ExpertStreamingLayer`. Models without them load all experts and log a warning. [qwen4/expert-streaming](../qwen4/expert-streaming.md) does this for Qwen4, and [mistral/expert-streaming](../mistral/expert-streaming.md) for Mistral 5 Nano. [common/mtp-expert-streaming](mtp-expert-streaming.md) adds the MTP heads of both.
 
 ## Results
 

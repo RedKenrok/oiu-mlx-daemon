@@ -1,0 +1,40 @@
+diff --git a/Libraries/MLXLMCommon/ExpertStreaming.swift b/Libraries/MLXLMCommon/ExpertStreaming.swift
+index 2faecd5..ffddad1 100644
+--- a/Libraries/MLXLMCommon/ExpertStreaming.swift
++++ b/Libraries/MLXLMCommon/ExpertStreaming.swift
+@@ -22,6 +22,12 @@ package protocol ExpertStreamingModel: BaseLanguageModel {
+     var expertStreamingLayers: [any ExpertStreamingLayer] { get }
+ }
+ 
++/// Whether `model` has experts that can stay in the checkpoint file, also when all of them are in
++/// memory now.
++public func canStreamExperts(of model: any BaseLanguageModel) -> Bool {
++    (model as? any ExpertStreamingModel)?.expertStreamingLayers.isEmpty == false
++}
++
+ /// The expert streaming of `model`, or `nil` when all of its experts are in memory.
+ public func expertStreaming(of model: any BaseLanguageModel) -> ExpertStreaming? {
+     (model as? any ExpertStreamingModel)?.expertStreamingLayers.first?.expertSlots?.streaming
+diff --git a/Libraries/MLXLMCommon/MTPDrafterModelFactory.swift b/Libraries/MLXLMCommon/MTPDrafterModelFactory.swift
+index c16dc91..c27e9a2 100644
+--- a/Libraries/MLXLMCommon/MTPDrafterModelFactory.swift
++++ b/Libraries/MLXLMCommon/MTPDrafterModelFactory.swift
+@@ -152,14 +152,16 @@ public final class MTPDrafterModelFactory: GenericModelFactory {
+             perLayerQuantization: baseConfig.perLayerQuantization,
+             weightFileSelection: configuration.weightFileSelection,
+             excludedComponents: configuration.excludedComponents,
+-            embeddingStorage: configuration.embeddingStorage
++            embeddingStorage: configuration.embeddingStorage,
++            expertMemoryBytes: configuration.expertMemoryBytes
+         )
+ 
+         let modelConfig = ModelConfiguration(
+             directory: modelDirectory,
+             tokenizerSource: nil,
+             defaultPrompt: "",
+-            embeddingStorage: configuration.embeddingStorage
++            embeddingStorage: configuration.embeddingStorage,
++            expertMemoryBytes: configuration.expertMemoryBytes
+         )
+         return MTPDrafterContext(configuration: modelConfig, model: model)
+     }

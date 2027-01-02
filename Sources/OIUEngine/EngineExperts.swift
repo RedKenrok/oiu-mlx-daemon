@@ -26,7 +26,7 @@ struct ExpertPlan: Equatable, Sendable {
     /// The fewest and the most experts per layer that may be in memory.
     let smallest: Int
     let largest: Int
-    /// The size of one expert in every layer.
+    /// The size of one expert in every layer, with the layer of a head whose experts stream too.
     let bytesPerSlot: Int
     /// The room for new prompts that growing leaves free.
     let promptBytes: Int
@@ -97,6 +97,68 @@ struct ExpertPlan: Equatable, Sendable {
             category: .engine)
     }
 }
+
+#if !OIU_REQUIRED_PATCHES_ONLY
+    /// The streamed experts of a model and of its MTP head.
+    ///
+    /// The head is a model of its own, so it has its own slots and its own reads. Both always keep the same number of experts per layer, so the rest of the engine sees them as one.
+    /// It is not thread-safe: use it only where the model may run.
+    final class StreamedExperts {
+        private let model: ExpertStreaming
+        /// Nil without a head, and for a head that keeps all of its experts in memory.
+        private let head: ExpertStreaming?
+
+        /// Finds the streamed experts, or returns nil when those of the model never leave memory.
+        init?(model: any BaseLanguageModel, drafter: (any ResumableMTPDrafterModel)?) {
+            guard let streaming = expertStreaming(of: model) else { return nil }
+            self.model = streaming
+            head = drafter.flatMap { expertStreaming(of: $0) }
+        }
+
+        /// The experts per layer that have a place in memory.
+        var slotsPerLayer: Int { model.slotsPerLayer }
+
+        /// The counts of both since the load.
+        var statistics: ExpertStreaming.Statistics {
+            var sum = model.statistics
+            if let head {
+                sum.used += head.statistics.used
+                sum.read += head.statistics.read
+                sum.bytesRead += head.statistics.bytesRead
+            }
+            return sum
+        }
+
+        /// Receives a failed read of either one. Without it, such a read ends the process.
+        var onReadFailure: (@Sendable (String) -> Void)? {
+            get { model.onReadFailure }
+            set {
+                model.onReadFailure = newValue
+                head?.onReadFailure = newValue
+            }
+        }
+
+        /// Gives every layer of both `slots` places. When `isCancelled` turns true between two layers, both keep the number from before.
+        func resize(slotsPerLayer slots: Int, isCancelled: () -> Bool = { false }) {
+            let before = model.slotsPerLayer
+            var wasCancelled = false
+            let checkCancelled = {
+                wasCancelled = wasCancelled || isCancelled()
+                return wasCancelled
+            }
+            // The head goes first, because its one layer is quick to change back.
+            head?.resize(slotsPerLayer: slots, isCancelled: checkCancelled)
+            model.resize(slotsPerLayer: slots, isCancelled: checkCancelled)
+            if wasCancelled { head?.resize(slotsPerLayer: before) }
+        }
+
+        /// Forgets the work that a failed step left behind, in both.
+        func discardPending() {
+            model.discardPending()
+            head?.discardPending()
+        }
+    }
+#endif
 
 /// Changing the experts in memory between requests. `RunningRequestMemory` does it during a request.
 extension EngineActor {
@@ -197,11 +259,15 @@ extension EngineActor {
         #else
             guard let plan = memoryGovernor.experts, slots != plan.current else { return false }
             let started: ContinuousClock.Instant = .now
-            let count = await container.perform { context -> Int in
-                guard let streaming = expertStreaming(of: context.model) else { return plan.current }
+            let drafter = self.drafter
+            let box = NonSendableClosureBox { (context: ModelContext) -> Int in
+                guard let streaming = StreamedExperts(model: context.model, drafter: drafter) else {
+                    return plan.current
+                }
                 streaming.resize(slotsPerLayer: slots, isCancelled: isCancelled)
                 return streaming.slotsPerLayer
             }
+            let count = await container.perform { context in (try? box.run(context)) ?? plan.current }
             guard count != plan.current else { return false }
             // During the load, the warm-up measures the model and sets the limit afterwards.
             let isMeasured = memoryGovernor.residentModelBytes > 0

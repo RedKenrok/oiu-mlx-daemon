@@ -776,6 +776,113 @@ struct PromptCacheCorrectnessTests {
         }
     }
 
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// Two turns give the same answers, drafts and head caches with the experts of the MTP head streamed and in memory, and the plan, the counts and a failed read cover the head.
+        @Test(
+            .enabled(
+                if: TestCheckpoint.hasStreamedExperts && TestCheckpoint.hasMTPHead && TestCheckpoint.isTiny,
+                "Needs a small model with experts and an MTP head."))
+        func headExpertsKeepTheAnswers() async throws {
+            let directory = try #require(TestCheckpoint.directory)
+            /// What a run leaves behind: the text, the drafts, and the numbers of the caches of the head.
+            struct Run {
+                var texts: [String] = []
+                var drafts: [Int] = []
+                var caches: [[Float]] = []
+            }
+            /// Loads the model and answers two turns with the fewest experts, and then with other numbers.
+            func run(streamingHead: Bool) async throws -> (Run, used: Int, plan: ExpertPlan) {
+                var configuration = Configuration()
+                configuration.model = directory.path
+                configuration.chatTemplate = Self.testChatTemplate
+                configuration.expertMemory = .automatic
+                configuration.mtpExpertStreaming = streamingHead
+                configuration.drafting = ["mtp"]
+                // With more drafts, the engine picks their number from the time of each step, so two runs can differ.
+                configuration.mtpDrafts = 1
+                configuration.memoryGuard = .off
+                configuration.sources["prefill_step_size"] = "test"
+                configuration.keepWarm = .zero
+                configuration.diskCache = .zero
+                configuration.cacheDirectory =
+                    FileManager.default.temporaryDirectory
+                    .appendingPathComponent("oiu-head-experts-\(UUID().uuidString)").path
+                defer { try? FileManager.default.removeItem(atPath: configuration.cacheDirectory) }
+                let engine = try await Engine.load(configuration)
+                try #require(engine.hasDrafter)
+                let plan = try #require(await engine.runtime.expertPlan)
+                /// The experts per layer of the head that are in memory, or nil when they never leave it.
+                func headSlots() async throws -> Int? {
+                    try await engine.performForTesting { _, _, drafter in
+                        drafter.flatMap { expertStreaming(of: $0) }?.slotsPerLayer
+                    }
+                }
+                #expect(try await headSlots() == (streamingHead ? plan.current : nil))
+                // A change that stops halfway leaves both as they were.
+                let checks = OSAllocatedUnfairLock(initialState: 0)
+                let hasChanged = await engine.runtime.resizeExperts(to: plan.smallest, because: "for a test") {
+                    checks.withLock { count in
+                        count += 1
+                        return count > 2
+                    }
+                }
+                #expect(!hasChanged)
+                #expect(try await headSlots() == (streamingHead ? plan.current : nil))
+
+                var result = Run()
+                var used = 0
+                // A token uses two experts, so two is the fewest.
+                for (first, second) in [(2, 2), (3, plan.expertsPerLayer), (plan.expertsPerLayer, 2)] {
+                    await engine.releaseCaches()
+                    for (slots, messages) in [(first, Self.question), (second, Self.toolStep)] {
+                        await engine.runtime.resizeExperts(to: slots, because: "for a test")
+                        #expect(try await headSlots() == (streamingHead ? slots : nil))
+                        var request = try Self.request(messages)
+                        request.temperature = 0
+                        let answer = try await Self.generate(
+                            request, prompt: try engine.renderer.render(request), on: engine)
+                        #expect(answer.summary.draftedTokens > 0)
+                        #expect((answer.summary.reusedTokens > 0) == (messages.count > 2))
+                        #expect((answer.summary.readExperts > 0) == (slots < plan.expertsPerLayer))
+                        used += answer.summary.usedExperts
+                        result.texts.append("\(answer.reasoning)|\(answer.content)")
+                        result.drafts += [answer.summary.draftedTokens, answer.summary.acceptedDraftTokens]
+                        result.caches += try await engine.performForTesting { _, cache, _ in
+                            let layers = cache.entries.compactMap(\.drafter).flatMap(\.layers)
+                            return layers.flatMap(\.state).map { $0.asType(.float32).asArray(Float.self) }
+                        }
+                    }
+                }
+                // Only the head reports a failure here, and it must reach the handler of the request.
+                if streamingHead {
+                    try await engine.performForTesting { context, _, drafter in
+                        let streaming = try #require(StreamedExperts(model: context.model, drafter: drafter))
+                        let messages = OSAllocatedUnfairLock(initialState: [String]())
+                        streaming.onReadFailure = { message in messages.withLock { $0.append(message) } }
+                        let head = try #require(drafter.flatMap { expertStreaming(of: $0) })
+                        head.onReadFailure?("the head")
+                        #expect(messages.withLock { $0 } == ["the head"])
+                        streaming.onReadFailure = nil
+                    }
+                }
+                return (result, used, plan)
+            }
+
+            let resident = try await run(streamingHead: false)
+            Memory.clearCache()
+            let streamed = try await run(streamingHead: true)
+            #expect(streamed.0.texts == resident.0.texts)
+            #expect(streamed.0.drafts == resident.0.drafts)
+            // A failed comparison would print all numbers of the caches.
+            #expect((streamed.0.caches == resident.0.caches) == true, "the caches of the head differ")
+            #expect(!resident.0.caches.isEmpty)
+            #expect(streamed.used > resident.used)
+            // The head adds the experts of one layer to the plan.
+            let headBytes = streamed.plan.bytesPerSlot - resident.plan.bytesPerSlot
+            #expect(headBytes > 0 && headBytes < resident.plan.bytesPerSlot)
+        }
+    #endif
+
     /// Experts that leave between two parts of a prompt or two tokens of an answer change no token, with and without the MTP head.
     @Test(.enabled(if: TestCheckpoint.hasStreamedExperts, "Needs a model with experts."), arguments: [false, true])
     func expertsShrinkDuringARequest(mtp: Bool) async throws {
@@ -806,23 +913,36 @@ struct PromptCacheCorrectnessTests {
         let prompt = try engine.renderer.render(request)
 
         /// Answers with all experts at first. Memory is asked for at the given checks, which come between the parts of the prompt and before each token.
-        func answer(shrinkingAt checks: Set<Int>) async throws -> (text: String, checks: Int, shrinks: [Int]) {
+        /// A read of the head fails at the check `failingCheck`.
+        func answer(
+            shrinkingAt checks: Set<Int>, failingAt failingCheck: Int? = nil
+        ) async throws -> (text: String, checks: Int, shrinks: [Int], accepted: Int, headCaches: [Float]) {
             await engine.runtime.resizeExperts(to: plan.current, because: "for a test")
             await engine.releaseCaches()
             let failure = MLXFailure()
             let text = OSAllocatedUnfairLock(initialState: "")
             let count = OSAllocatedUnfairLock(initialState: 0)
             let shrinks = OSAllocatedUnfairLock(initialState: [Int]())
+            #if OIU_REQUIRED_PATCHES_ONLY
+                let failHead: @Sendable () -> Void = {}
+            #else
+                // The hooks run on the thread of the request, so nothing else uses the head then.
+                let head = try await engine.performForTesting { _, _, drafter in
+                    NonSendableHead(streaming: drafter.flatMap { expertStreaming(of: $0) })
+                }
+                let failHead: @Sendable () -> Void = { head.streaming?.onReadFailure?("the head") }
+            #endif
             let hooks = EngineStopHooks(
                 isStopRequested: { false }, stopAPIError: { nil }, registerPrefillCancel: { _ in false },
                 clearPrefillCancel: {},
                 takeReliefRequest: {
                     count.withLock { count in
                         defer { count += 1 }
+                        if count == failingCheck { failHead() }
                         return checks.contains(count)
                     }
                 })
-            _ = try await engine.runtime.generate(
+            let summary = try await engine.runtime.generate(
                 prompt: prompt, request: request, maxTokens: answerTokens,
                 parameters: engine.sampling.parameters(
                     for: request, maxTokens: answerTokens, prefillStepSize: engine.prefillStepSize,
@@ -838,24 +958,52 @@ struct PromptCacheCorrectnessTests {
                     }
                 })
             #expect(failure.message == nil)
-            return (text.withLock { $0 }, count.withLock { $0 }, shrinks.withLock { $0 })
+            let headCaches = try await engine.performForTesting { _, cache, _ in
+                let layers = cache.entries.compactMap(\.drafter).flatMap(\.layers)
+                return layers.flatMap(\.state).flatMap { $0.asType(.float32).asArray(Float.self) }
+            }
+            return (
+                text.withLock { $0 }, count.withLock { $0 }, shrinks.withLock { $0 }, summary.acceptedDraftTokens,
+                headCaches
+            )
         }
 
         let expected = try await answer(shrinkingAt: [])
         #expect(expected.shrinks.isEmpty)
+        #expect(expected.headCaches.isEmpty == !engine.hasDrafter)
         let last = expected.checks - 1
         try #require(last > 4)
         for checks in [[0], [last / 2], [last], [1, 2, last / 2], Array(0...last)] {
             let shrunk = try await answer(shrinkingAt: Set(checks))
             #expect(shrunk.text == expected.text, "asked at \(checks)")
             #expect(shrunk.checks == expected.checks)
+            // A wrong draft never changes the text, so the head needs checks of its own.
+            #expect(shrunk.accepted == expected.accepted)
+            #expect((shrunk.headCaches == expected.headCaches) == true, "the caches of the head differ")
             #expect(!shrunk.shrinks.isEmpty)
             #expect(shrunk.shrinks == shrunk.shrinks.sorted(by: >))
             #expect(await engine.runtime.expertPlan?.current == shrunk.shrinks.last)
         }
         // The last round asked at every check, which leaves the smallest number.
         #expect(await engine.runtime.expertPlan?.current == plan.smallest)
+
+        #if !OIU_REQUIRED_PATCHES_ONLY
+            guard mtp, engine.hasDrafter else { return }
+            // A read of the head that fails ends the request, and leaves nothing for the next one.
+            await #expect(throws: (any Error).self) { try await answer(shrinkingAt: [], failingAt: last / 2) }
+            #expect(try await engine.performForTesting { _, cache, _ in cache.entries.isEmpty })
+            let next = try await answer(shrinkingAt: [])
+            #expect(next.text == expected.text)
+            #expect((next.headCaches == expected.headCaches) == true, "the caches of the head differ")
+        #endif
     }
+
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// Carries the experts of the head out of the engine.
+        private struct NonSendableHead: @unchecked Sendable {
+            let streaming: ExpertStreaming?
+        }
+    #endif
 
     /// Experts grow after a pause, a cancelled growth changes nothing, and memory pressure makes them shrink.
     @Test(.enabled(if: TestCheckpoint.hasStreamedExperts && TestCheckpoint.isTiny, "Needs a small model with experts."))

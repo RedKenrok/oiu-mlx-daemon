@@ -165,6 +165,9 @@ Where lookup tables such as the n\-gram table of Qwen4 stay: in the checkpoint f
 .B expert_memory, \-\-expert\-memory
 Most memory for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set. Default: all.
 .TP
+.B mtp_expert_streaming, \-\-mtp\-expert\-streaming
+Let the experts of the MTP head of Qwen4 or Mistral 5 Nano leave memory together with those of the model. With false, all experts of the head stay in memory. It has no effect while all experts of the model are in memory, or without an MTP head. Default: true.
+.TP
 .B wire_memory, \-\-wire\-memory
 Keep MLX weight and cache buffers wired up to the GPU working set between requests. Default: true.
 .TP

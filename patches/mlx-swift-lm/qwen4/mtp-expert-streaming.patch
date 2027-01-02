@@ -1,0 +1,157 @@
+diff --git a/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift b/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
+index 7091c32..f2e137e 100644
+--- a/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
++++ b/Libraries/MLXLLM/Models/Qwen4ExpMTP.swift
+@@ -120,6 +120,10 @@ public final class Qwen4ExpMTPDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ }
+ 
++extension Qwen4ExpMTPDraftModel: ExpertStreamingModel {
++    package var expertStreamingLayers: [any ExpertStreamingLayer] { mtp.expertStreamingLayers }
++}
++
+ extension Qwen4ExpMTPDraftModel: MTPDrafterPreparing {
+     public func prepareDrafter() throws {
+         try mtp.prepareFusedProjections()
+diff --git a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+index 01fa300..3c20ef3 100644
+--- a/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
++++ b/Libraries/MLXLMCommon/Models/Qwen4Exp.swift
+@@ -3434,6 +3434,9 @@ package final class Qwen4ExpMTPPredictor: Module {
+         super.init()
+     }
+ 
++    /// The layers whose routed experts can stay in the checkpoint file.
++    package var expertStreamingLayers: [any ExpertStreamingLayer] { layers.map(\.mlp) }
++
+     package func newCache() -> [KVCache] {
+         layers.map { _ in CacheList(KVCacheSimple(), Qwen4ExpIndexerKeyCache()) }
+     }
+diff --git a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+index 88984fc..d0165ab 100644
+--- a/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
++++ b/Libraries/MLXVLM/Models/Qwen4MoEMTP.swift
+@@ -119,6 +119,10 @@ public final class Qwen4MoEMTPDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ }
+ 
++extension Qwen4MoEMTPDraftModel: ExpertStreamingModel {
++    package var expertStreamingLayers: [any ExpertStreamingLayer] { mtp.expertStreamingLayers }
++}
++
+ extension Qwen4MoEMTPDraftModel: MTPDrafterPreparing {
+     public func prepareDrafter() throws {
+         try mtp.prepareFusedProjections()
+diff --git a/Tests/MLXLMTests/ExpertStreamingTests.swift b/Tests/MLXLMTests/ExpertStreamingTests.swift
+index a1aceb1..4d36fc1 100644
+--- a/Tests/MLXLMTests/ExpertStreamingTests.swift
++++ b/Tests/MLXLMTests/ExpertStreamingTests.swift
+@@ -311,6 +311,108 @@ final class ExpertStreamingTests: XCTestCase {
+         XCTAssertFalse(failures.messages.isEmpty)
+     }
+ 
++    // MARK: - The MTP head
++
++    /// Saves a random head with quantized experts next to nothing else, as a draft model has it.
++    private func writeHead() throws {
++        MLXRandom.seed(9)
++        let head = Qwen4ExpMTPDraftModel(try configuration(), normsConverted: true)
++        quantize(model: head, groupSize: 64, bits: 4) { path, module in
++            path.contains("mlp") && !path.hasSuffix("mlp.gate") && !path.contains("hyper")
++                && (module is Linear || module is SwitchLinear)
++        }
++        let weights = Dictionary(
++            uniqueKeysWithValues: head.parameters().flattened().map { name, value in
++                (name, value.dtype == .float32 ? value.asType(.bfloat16) : value)
++            })
++        try save(arrays: weights, url: directory.appendingPathComponent("model.safetensors"))
++    }
++
++    private func loadHead(slots: Int?) throws -> Qwen4ExpMTPDraftModel {
++        let head = Qwen4ExpMTPDraftModel(try configuration(), normsConverted: true)
++        try loadWeights(
++            modelDirectory: directory, model: head, quantization: Self.quantization,
++            expertMemoryBytes: try slots.map { $0 * (try expertBytes()) })
++        head.train(false)
++        return head
++    }
++
++    /// What two turns with a head leave behind: the answers, the drafts and the head's caches.
++    private struct Turns {
++        var tokens = [Int]()
++        var proposed = [Int]()
++        var accepted = [Int]()
++        var caches = [MLXArray]()
++    }
++
++    /// Two turns of one conversation. `between` runs after the first one.
++    private func turns(
++        _ target: Qwen4ExpModel, _ head: Qwen4ExpMTPDraftModel, between: () -> Void = {}
++    ) throws -> Turns {
++        final class Handoff: @unchecked Sendable {
++            var continuation: MTPDrafterContinuation?
++        }
++        let cache = try target.newCache(parameters: nil)
++        var turns = Turns()
++        var continuation: MTPDrafterContinuation?
++        var held = 0
++        var sequence = [Int]()
++        for turn in 0 ..< 2 {
++            // The first prompt is longer than one prompt step of the head.
++            sequence += (0 ..< (turn == 0 ? 600 : 90)).map { (11 + $0 * 37 + turn * 5) % 9000 }
++            let handoff = Handoff()
++            var iterator = try MTPSpeculativeTokenIterator(
++                input: LMInput(tokens: MLXArray(sequence[held...].map(Int32.init))),
++                mainModel: target, drafter: head, mainCache: cache, mtpContinuation: continuation,
++                parameters: GenerateParameters(maxTokens: 12, temperature: 0), blockSize: 4
++            ) { handoff.continuation = $0 }
++            let answer = Array(AnyIterator { iterator.next() })
++            iterator.finalizeGeneration()
++            XCTAssertNil(iterator.passthroughReason)
++            continuation = try XCTUnwrap(handoff.continuation)
++            held = continuation!.targetProcessedTokenCount
++            sequence += answer
++            turns.tokens += answer
++            turns.proposed.append(iterator.proposedDraftTokens)
++            turns.accepted.append(iterator.acceptedDraftTokens)
++            turns.caches += KVCacheTree.leaves(
++                in: continuation!.state.cache, includingAuxiliary: true
++            ).flatMap { $0.cache.state.map { $0 * 1 } }
++            eval(turns.caches)
++            if turn == 0 { between() }
++        }
++        return turns
++    }
++
++    /// The number of the head's experts in memory changes no bit of its caches and no draft, also
++    /// when it changes between two turns.
++    func testHeadDoesNotDependOnTheSlots() throws {
++        try writeCheckpoint(dtype: .bfloat16)
++        let target = try load(slots: nil)
++        eval(target)
++        try writeHead()
++        let whole = try loadHead(slots: nil)
++        XCTAssertNil(expertStreaming(of: whole))
++        XCTAssertTrue(canStreamExperts(of: whole))
++        let expected = try turns(target, whole)
++        XCTAssertGreaterThan(expected.proposed.min()!, 0)
++        for (slots, later) in [
++            (Self.expertsPerToken, Self.expertsPerToken), (7, Self.experts), (Self.experts, 5),
++        ] {
++            let head = try loadHead(slots: slots)
++            let streaming = try XCTUnwrap(expertStreaming(of: head))
++            XCTAssertEqual(streaming.slotsPerLayer, slots)
++            let result = try turns(target, head) { streaming.resize(slotsPerLayer: later) }
++            let label = "\(slots), then \(later) slots"
++            XCTAssertEqual(result.tokens, expected.tokens, label)
++            XCTAssertEqual(result.proposed, expected.proposed, label)
++            XCTAssertEqual(result.accepted, expected.accepted, label)
++            XCTAssertEqual(result.caches.count, expected.caches.count, label)
++            assertSame(result.caches, expected.caches, label)
++            XCTAssertGreaterThan(streaming.statistics.read, slots, label)
++        }
++    }
++
+     private final class Failures: @unchecked Sendable {
+         private(set) var messages = [String]()
+         func add(_ message: String) { messages.append(message) }
