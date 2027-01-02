@@ -17,12 +17,14 @@ public enum LaunchdSocketNames {
 public final class CacheLock: Sendable {
     let descriptor: Int32
 
-    /// Creates the directory (mode 0700) when needed and takes the lock, or throws
+    /// Creates the directory when needed, makes it private (mode 0700) and takes the lock, or throws
     /// when another process holds it. The kernel releases the lock when the
     /// process ends, even after a crash, so a stale lock file never blocks a start.
     public init(directory: String) throws {
         try FileManager.default.createDirectory(
             atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        // Another program, or macOS itself, can have made the folder first. Some drives keep no modes, and that must not stop a start.
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory)
         let path = (directory as NSString).appendingPathComponent("lock")
         // The descriptor stays local until the lock is held. Swift runs `deinit` when an
         // initializer throws after every stored property is set, so assigning it first would close

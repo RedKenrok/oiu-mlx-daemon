@@ -289,7 +289,9 @@ public struct SettingDescriptor: Sendable {
             defaultDisplay: "`~/Library/Caches/oiu`",
             defaultValue: { Configuration().cacheDirectory }, scopes: [.global], group: .basic,
             reloadBehavior: .restartDaemon,
-            purpose: "Directory for prompt caches, daemon state and recordings.", placeholderOverride: "DIR"),
+            purpose:
+                "Directory for prompt caches, daemon state and recordings. oiu makes it private to your user account, so give it a folder of its own.",
+            placeholderOverride: "DIR"),
         SettingDescriptor(
             key: "tls.address", flag: "tls-address", valueType: .string(allowEmpty: false),
             defaultDisplay: "`loopback`",

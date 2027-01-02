@@ -124,7 +124,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `disk_cache` | `--disk-cache` | `5GB` | live | Disk space for saved conversations, shared by all models; 0 turns the disk cache off, for all models or for one. Takes a [size](#sizes-and-times). |
 | `memory_guard` | `--memory-guard` | `balanced` | live | How much memory pressure the daemon accepts before refusing prompts or freeing caches. |
 | `socket` | `--socket` | `~/run/oiu.sock` | reinstall | Unix socket path. |
-| `cache_directory` | `--cache-directory` | `~/Library/Caches/oiu` | restart | Directory for prompt caches, daemon state and recordings. |
+| `cache_directory` | `--cache-directory` | `~/Library/Caches/oiu` | restart | Directory for prompt caches, daemon state and recordings. oiu makes it private to your user account, so give it a folder of its own. |
 | `tls.address` | `--tls-address` | `loopback` | reinstall | Bind address for the HTTPS listener: loopback, lan, tailscale, all or one explicit IP. |
 | `tls.port` | `--tls-port` | none | reinstall | HTTPS TCP port; setting a port enables the TLS listener. |
 | `tls.certificate` | `--tls-certificate` | none | live | PEM certificate chain for HTTPS. |

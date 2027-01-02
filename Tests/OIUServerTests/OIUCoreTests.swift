@@ -263,6 +263,17 @@ struct CacheLockTests {
         // The first lock ends with its object, so the directory is free again.
         _ = try CacheLock(directory: directory)
     }
+
+    /// A folder that another program made with open permissions becomes private.
+    @Test func makesAnExistingFolderPrivate() throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: "oiu-mode-\(UUID().uuidString)").path
+        defer { try? FileManager.default.removeItem(atPath: directory) }
+        try FileManager.default.createDirectory(
+            atPath: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o755])
+        _ = try CacheLock(directory: directory)
+        let mode = try FileManager.default.attributesOfItem(atPath: directory)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o700)
+    }
 }
 
 /// The count of active generations behind the idle unload and exit timers.
