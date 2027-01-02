@@ -50,7 +50,7 @@ struct LazyModelTests {
     static func makeCheckpoint(in root: URL, name: String) throws -> URL {
         let folder = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: folder.appendingPathComponent("config.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent("config.json"))
         try Data().write(to: folder.appendingPathComponent("model.safetensors"))
         var lines: [String] = []
         for byte in 0..<256 {

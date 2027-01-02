@@ -42,6 +42,13 @@ public struct APIError: Error, Equatable, CustomStringConvertible {
             status: 404, type: "invalid_request_error", code: "model_not_found", message: "Unknown model: \(model)")
     }
 
+    /// Returns a 400 error for a short model name that more than one owner uses, with the full names to choose from.
+    public static func ambiguousModel(_ model: String, names: [String]) -> APIError {
+        APIError(
+            status: 400, type: "invalid_request_error", code: "ambiguous_model",
+            message: "The name \(model) fits more than one model. Use one of: \(names.joined(separator: ", ")).")
+    }
+
     public static let invalidAPIKey = APIError(
         status: 401, type: "invalid_request_error", code: "invalid_api_key", message: "Missing or wrong API key.")
 

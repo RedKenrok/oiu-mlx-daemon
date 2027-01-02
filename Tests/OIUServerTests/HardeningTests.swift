@@ -463,8 +463,8 @@ struct HardeningTests {
         defer { try? FileManager.default.removeItem(at: directory) }
         let checkpoint = directory.appending(path: "DemoModel")
         try FileManager.default.createDirectory(at: checkpoint, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: checkpoint.appending(path: "config.json"))
-        try Data("{}".utf8).write(to: checkpoint.appending(path: "tokenizer.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: checkpoint.appending(path: "config.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: checkpoint.appending(path: "tokenizer.json"))
         try Data().write(to: checkpoint.appending(path: "weights.safetensors"))
 
         let config = try Configuration.resolve(
@@ -486,8 +486,8 @@ struct HardeningTests {
 
         let modelDir = directory.appending(path: "ModelA")
         try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
-        try Data("{}".utf8).write(to: modelDir.appending(path: "config.json"))
-        try Data("{}".utf8).write(to: modelDir.appending(path: "tokenizer.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appending(path: "config.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appending(path: "tokenizer.json"))
         try Data().write(to: modelDir.appending(path: "weights.safetensors"))
 
         let programDir = directory.appending(path: "bin")

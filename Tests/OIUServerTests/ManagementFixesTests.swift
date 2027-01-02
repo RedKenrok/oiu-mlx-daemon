@@ -232,7 +232,7 @@ struct ManagementFixesTests {
             mtpDrafts: model.mtpDrafts,
             prefillStepSize: model.prefillStepSize + 256,
             wireMemory: model.wireMemory)
-        try staleRecord.save(folder: model.folderName, cacheDirectory: configuration.cacheDirectory)
+        try staleRecord.save(name: model.name.fullName, cacheDirectory: configuration.cacheDirectory)
 
         // Start a real Server with Unix + HTTPS + HTTP listeners and probe all three with `doctor --live`.
         let host = ModelHost(engineLoader: { _, _, _ in FakeHostedEngine() })

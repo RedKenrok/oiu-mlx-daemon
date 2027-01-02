@@ -513,6 +513,66 @@ struct PromptCacheCorrectnessTests {
         #expect(used == loaded)
     }
 
+    /// The same files in the layout of the Hugging Face cache, where every file is a link to a blob without an extension, must give the same model: the weights, the tables that stay in the file, the streamed experts and the MTP head.
+    @Test(.enabled(if: TestCheckpoint.isTiny, "Only the small checkpoints are quick to load twice."))
+    func aCacheEntryGivesTheSameAnswers() async throws {
+        let checkpoint = try #require(TestCheckpoint.directory)
+        let manager = FileManager.default
+        let root = manager.temporaryDirectory.appendingPathComponent("oiu-layout-\(UUID().uuidString)")
+        defer { try? manager.removeItem(at: root) }
+        let entry = root.appendingPathComponent("models--owner--Tiny")
+        let snapshot = entry.appendingPathComponent("snapshots/0123abcd")
+        for folder in ["blobs", "refs", "snapshots/0123abcd"] {
+            try manager.createDirectory(at: entry.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try Data("0123abcd".utf8).write(to: entry.appendingPathComponent("refs/main"))
+        for path in try manager.subpathsOfDirectory(atPath: checkpoint.path) {
+            let source = checkpoint.appendingPathComponent(path).resolvingSymlinksInPath()
+            let link = snapshot.appendingPathComponent(path)
+            if try source.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true {
+                try manager.createDirectory(at: link, withIntermediateDirectories: true)
+                continue
+            }
+            let blob = entry.appendingPathComponent("blobs/\(UUID().uuidString)")
+            try manager.copyItem(at: source, to: blob)
+            try manager.createSymbolicLink(at: link, withDestinationURL: blob)
+        }
+
+        var base = Configuration()
+        base.chatTemplate = Self.testChatTemplate
+        base.cacheDirectory = root.appendingPathComponent("cache").path
+        base.diskCache = .zero
+        base.keepWarm = .zero
+        base.embeddingStorage = .file
+        base.expertMemory = TestCheckpoint.hasStreamedExperts ? .automatic : .all
+        // A model that leaves its head off by default must load it here too, because the head comes from the same links.
+        base.sources["drafting"] = "file"
+        var directory = base
+        directory.modelsDirectory = root.path
+        let found = try #require(try ModelCatalog(directory).models.first)
+        #expect(found.name.fullName == "owner/Tiny")
+        base.model = checkpoint.path
+        let plain = try #require(try ModelCatalog(base).models.first)
+
+        #expect(
+            try CacheDirectorySupport.checkpointFingerprint(modelDirectory: URL(fileURLWithPath: found.model))
+                == CacheDirectorySupport.checkpointFingerprint(modelDirectory: checkpoint))
+        #expect(ModelCatalog.auxiliaryMTPFile(in: snapshot) == ModelCatalog.auxiliaryMTPFile(in: checkpoint))
+        var request = try Self.request(Self.question)
+        request.temperature = 0
+        var answers: [String] = []
+        for model in [plain, found] {
+            // With the fewest experts in memory, most of them come from the file during the prompt.
+            let engine = try await Engine.load(model, keepsFewestExperts: TestCheckpoint.hasStreamedExperts)
+            #expect(engine.hasDrafter == TestCheckpoint.hasMTPHead)
+            let prompt = try engine.renderer.render(request)
+            let answer = try await Self.generate(request, prompt: prompt, on: engine)
+            #expect(answer.summary.generatedTokens > 0)
+            answers.append("\(answer.reasoning)|\(answer.content)")
+        }
+        #expect(answers[0] == answers[1])
+    }
+
     /// Exercises MTP drafting (zero, partial, and full acceptance across rewind steps) and checks
     /// that the next cached turn still matches a fresh read, plus checks that 10 MTP-rewind turns
     /// do not leak GPU active memory after the second turn.

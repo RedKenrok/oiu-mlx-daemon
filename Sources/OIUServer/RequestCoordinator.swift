@@ -133,7 +133,8 @@ final class RequestCoordinator: Sendable {
     private let keepAlivePollInterval: Duration
     private let stoppingError: @Sendable () -> APIError?
     private let recordBody: @Sendable (Data) -> Void
-    private let refreshCatalog: @Sendable () -> ModelCatalog
+    /// Gives the current catalog. With `true`, it scans `models_directory` even when nothing seems to have changed.
+    private let refreshCatalog: @Sendable (_ force: Bool) -> ModelCatalog
     private let refuseNeverFit: @Sendable (RenderedPrompt, Configuration) async throws -> Void
     private let checkExactMemory: @Sendable (RenderedPrompt, String?, Configuration) async throws -> Void
 
@@ -152,7 +153,7 @@ final class RequestCoordinator: Sendable {
         keepAlivePollInterval: Duration,
         stoppingError: @escaping @Sendable () -> APIError?,
         recordBody: @escaping @Sendable (Data) -> Void,
-        refreshCatalog: (@Sendable () -> ModelCatalog)? = nil,
+        refreshCatalog: (@Sendable (_ force: Bool) -> ModelCatalog)? = nil,
         refuseNeverFit: @escaping @Sendable (RenderedPrompt, Configuration) async throws -> Void,
         checkExactMemory: @escaping @Sendable (RenderedPrompt, String?, Configuration) async throws -> Void
     ) {
@@ -169,7 +170,7 @@ final class RequestCoordinator: Sendable {
         self.keepAlivePollInterval = keepAlivePollInterval
         self.stoppingError = stoppingError
         self.recordBody = recordBody
-        self.refreshCatalog = refreshCatalog ?? { catalog }
+        self.refreshCatalog = refreshCatalog ?? { _ in catalog }
         self.refuseNeverFit = refuseNeverFit
         self.checkExactMemory = checkExactMemory
     }
@@ -179,9 +180,13 @@ final class RequestCoordinator: Sendable {
         if let selected = catalog.model(named: modelName) {
             return (selected, catalog)
         }
-        let refreshed = refreshCatalog()
+        // A name that is known to fit several models needs no scan. Otherwise each request with it would read the whole folder.
+        let refreshed = refreshCatalog(catalog.ambiguousNames[modelName] == nil)
         if let selected = refreshed.model(named: modelName) {
             return (selected, refreshed)
+        }
+        if let names = refreshed.ambiguousNames[modelName] {
+            throw APIError.ambiguousModel(modelName, names: names)
         }
         throw APIError.modelNotFound(modelName)
     }
@@ -490,7 +495,7 @@ final class RequestCoordinator: Sendable {
             if let requestedModel {
                 (selected, activeCatalog) = try resolveModel(named: requestedModel)
             } else {
-                let currentCatalog = refreshCatalog()
+                let currentCatalog = refreshCatalog(true)
                 guard currentCatalog.models.count == 1, let only = currentCatalog.models.first else {
                     throw APIError.invalidRequest("Missing \"model\".")
                 }

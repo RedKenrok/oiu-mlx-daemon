@@ -19,7 +19,7 @@ struct ObservabilityAndDiscoveryCommandTests {
         let modelDir = root.appendingPathComponent("ModelA")
         try FileManager.default.createDirectory(at: modelDir, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "weights.safetensors"] {
-            try Data("{}".utf8).write(to: modelDir.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appendingPathComponent(file))
         }
         let apiKeyFile = root.appendingPathComponent("api-key")
         try Data("super-secret-api-key\n".utf8).write(to: apiKeyFile)

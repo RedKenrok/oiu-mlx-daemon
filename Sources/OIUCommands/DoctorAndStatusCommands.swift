@@ -142,7 +142,7 @@ extension Commands {
                     return nil
                 }
                 return ChatTemplateFetcher.missingTemplateMessage(
-                    for: folder, modelName: model.resolvedModelID, folderName: model.folderName)
+                    for: folder, modelName: model.resolvedModelID, settingsName: model.settingsName)
             }
             warnings.append(contentsOf: missingTemplates)
             warnings.append(contentsOf: CalibrationMetadata.warnings(for: catalog.models))
@@ -402,10 +402,11 @@ extension Commands {
             if !ChatTemplateFetcher.hasChatTemplate(in: folder, configuredPath: model.chatTemplate) {
                 warnings.append(
                     ChatTemplateFetcher.missingTemplateMessage(
-                        for: folder, modelName: model.resolvedModelID, folderName: model.folderName))
+                        for: folder, modelName: model.resolvedModelID, settingsName: model.settingsName))
             }
         }
 
+        warnings.append(contentsOf: catalog.warnings)
         warnings.append(contentsOf: catalog.memoryCacheWarnings(totalMemory: totalMemory))
 
         // Check free disk space in cache_directory against disk_cache.
@@ -431,7 +432,7 @@ extension Commands {
             let wiredLimitBytes = currentWiredLimitMB * 1024 * 1024
             let calibrationRecords = CalibrationMetadata.Record.load(cacheDirectory: configuration.cacheDirectory)
             for model in catalog.models {
-                guard let record = calibrationRecords[model.folderName],
+                guard let record = calibrationRecords[model.name.fullName],
                     wiredLimitBytes < record.workingSetBytes
                 else { continue }
                 warnings.append(

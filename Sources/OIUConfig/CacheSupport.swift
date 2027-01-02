@@ -244,16 +244,16 @@ public enum CalibrationMetadata {
             self.mtpExpertStreaming = mtpExpertStreaming
         }
 
-        /// The file with the records of all models, keyed by folder name.
+        /// The file with the records of all models, keyed by the full name of the model.
         public static func file(cacheDirectory: String) -> URL {
             URL(fileURLWithPath: Configuration.expand(cacheDirectory)).appendingPathComponent("calibration.json")
         }
 
         /// Adds or replaces this model's record with mode 0600.
-        public func save(folder: String, cacheDirectory: String) throws {
+        public func save(name: String, cacheDirectory: String) throws {
             let file = Record.file(cacheDirectory: cacheDirectory)
             var records = Record.load(cacheDirectory: cacheDirectory)
-            records[folder] = self
+            records[name] = self
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
@@ -370,7 +370,7 @@ public enum CalibrationMetadata {
     ) -> [String] {
         var messages: [String] = []
         for model in models {
-            guard let record = Record.load(cacheDirectory: model.cacheDirectory)[model.folderName] else { continue }
+            guard let record = Record.load(cacheDirectory: model.cacheDirectory)[model.name.fullName] else { continue }
             let fingerprint = try? checkpointFingerprint(for: model)
             let reasons = record.mismatches(
                 for: model, workingSetBytes: workingSetBytes, currentFingerprint: fingerprint)

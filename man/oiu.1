@@ -66,13 +66,13 @@ unload [\-\-timeout SECONDS | \-\-weights\-only [\-\-if\-idle]]  Stop a running 
 .SH BASIC SETTINGS
 .TP
 .B model, \-\-model
-Path to one MLX checkpoint folder, with config.json, weights and tokenizer. Default: none.
+Path to one MLX checkpoint folder, or OWNER/NAME of an entry of the Hugging Face cache in models_directory. Default: none.
 .TP
 .B models_directory, \-\-models\-directory
-Parent directory of MLX checkpoints, used when model is unset. Default: ~/Models when model is unset.
+Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset. Default: ~/Models when model is unset.
 .TP
 .B model_id, \-\-model\-id
-Alias listed by /v1/models instead of the checkpoint folder name. Default: none.
+Alias listed by /v1/models instead of the name of the checkpoint. Default: none.
 .TP
 .B context_window, \-\-context\-window
 Maximum prompt and answer tokens combined, capped at the checkpoint's limit. Default: 32768, or 65536 on a Mac with 32 GB or more.

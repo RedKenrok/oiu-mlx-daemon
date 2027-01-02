@@ -82,13 +82,14 @@ public struct PromptRenderer: Sendable {
     /// Counts how many prompts fell back from segmented encoding to one-pass tokenizing.
     let segmentationFallbackCount = OSAllocatedUnfairLock(initialState: 0)
 
-    /// Initializes a prompt renderer for `modelDirectory` using pure-Swift image geometry for VLMs.
+    /// Initializes a prompt renderer for `modelDirectory` using pure-Swift image geometry for VLMs. The message about a missing template uses `settingsName`, the name of the `[models."NAME"]` table for this checkpoint.
     public init(
         modelDirectory: URL, tokenizer: any PromptTokenizer, chatTemplate: String? = nil,
-        modelName: String? = nil, cacheDirectory: URL? = nil,
+        modelName: String? = nil, settingsName: String? = nil, cacheDirectory: URL? = nil,
         imageGeometry: ImagePlaceholderGeometry? = nil
     ) throws {
-        let resolvedName = modelName ?? modelDirectory.lastPathComponent
+        let checkpointName = CheckpointName(path: modelDirectory.path)
+        let resolvedName = modelName ?? checkpointName.shortName
         self.modelName = resolvedName
         let configuration =
             (try? Data(contentsOf: modelDirectory.appending(path: "tokenizer_config.json")))
@@ -96,17 +97,17 @@ public struct PromptRenderer: Sendable {
         let source: String
         do {
             guard let found = try ChatTemplateLookup.find(in: modelDirectory, configuredPath: chatTemplate) else {
-                let folderName = modelDirectory.lastPathComponent
                 throw APIError.server(
                     ChatTemplateFetcher.missingTemplateMessage(
-                        for: modelDirectory, modelName: resolvedName, folderName: folderName))
+                        for: modelDirectory, modelName: resolvedName,
+                        settingsName: settingsName ?? checkpointName.fullName))
             }
             source = found.text
         } catch let error as ConfigurationError {
             // Clients on other machines get the answer, and the path of a local file is not for them.
             log(error.message, category: .config)
             throw APIError.server(
-                "The daemon cannot read the template file in the setting `models.\(modelDirectory.lastPathComponent).chat_template`. Its log shows the path."
+                "The daemon cannot read the template file in the setting `models.\(settingsName ?? checkpointName.fullName).chat_template`. Its log shows the path."
             )
         }
         template = try Template(source, with: .init(lstripBlocks: true, trimBlocks: true))

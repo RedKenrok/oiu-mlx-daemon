@@ -29,7 +29,7 @@ struct NetworkAccessTests {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("{\"model_type\":\"llama\",\"max_position_embeddings\":4096}".utf8).write(
             to: folder.appendingPathComponent("config.json"))
-        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
         try Data().write(to: folder.appendingPathComponent("model.safetensors"))
         return folder
     }

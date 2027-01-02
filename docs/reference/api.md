@@ -38,7 +38,7 @@ The daemon speaks HTTP/1.1 only on all listeners (Unix socket, HTTPS and plain H
 }
 ```
 
-The list holds each enabled model once, under its alias or else its exact folder name. A request may also name the model by its folder name or by the folder name in lower case. `GET /v1/models/{id}` returns the single matching model object, or HTTP 404 (`model_not_found`) when unknown. Each `max_model_len` is the context window the daemon enforces for that model. uio reads it as the context window and as the output limit, as it does for vLLM and oMLX. `capabilities` is inspected from checkpoint files at startup without loading weights. `fill_in_middle` says that the model accepts a [`suffix`](#completing-in-the-middle). For vision checkpoints whose model family defines its own image sizing contract (such as Qwen3-VL, Muse Glimmer or Gemma 4), `capabilities` also includes `image_size` (`patch_size`, `merge_size`, and pixel or patch bounds when applicable).
+The list holds each enabled model once, under its alias or else its name. [Names](configuration.md#names) says which other names a request may use. `GET /v1/models/{id}` returns the single matching model object, HTTP 404 (`model_not_found`) when the name is unknown, or HTTP 400 (`ambiguous_model`) when a short name fits two owners. A name with an owner, such as `mlx-community/Qwen3.5-4B-OptiQ-4bit`, works with a plain `/` and with `%2F`. Each `max_model_len` is the context window the daemon enforces for that model. uio reads it as the context window and as the output limit, as it does for vLLM and oMLX. `capabilities` is inspected from checkpoint files at startup without loading weights. `fill_in_middle` says that the model accepts a [`suffix`](#completing-in-the-middle). For vision checkpoints whose model family defines its own image sizing contract (such as Qwen3-VL, Muse Glimmer or Gemma 4), `capabilities` also includes `image_size` (`patch_size`, `merge_size`, and pixel or patch bounds when applicable).
 
 ## `POST /v1/chat/completions`
 
@@ -46,7 +46,7 @@ The request body may be at most 256 MiB on the Unix socket and at most 32 MiB on
 
 | Field | Status | Meaning |
 |---|---|---|
-| `model` | Honoured | Must be one of the listed IDs. Other IDs get 404. |
+| `model` | Honoured | One of the listed IDs, or [another name](configuration.md#names) of the model. Unknown names get 404. |
 | `messages` | Honoured | `system`, `developer`, `user`, `assistant` (with `tool_calls`) and `tool` messages. Content is a string or a list of `text` parts (flattened to one string when no images are present); `user` messages also accept `image_url` parts with a base64 `data:` URL (see [Inline images](#inline-images)). Other part types get 400. |
 | `stream` | Honoured | `true` streams Server-Sent Events (SSE, the `data:` lines a streaming API sends). `false` or missing returns one JSON object. |
 | `stream_options.include_usage` | Honoured | Send a final chunk with `usage` when streaming. |
@@ -153,7 +153,7 @@ Serves the Anthropic Messages API using the same engine, queue, prompt renderer 
 
 | Field | Meaning |
 |---|---|
-| `model` | Must be one of the listed IDs. Other IDs get 404. |
+| `model` | One of the listed IDs, or [another name](configuration.md#names) of the model. Unknown names get 404. |
 | `max_tokens` | Required (at least 1). A value larger than the room after the prompt is cut down, not refused. |
 | `system` | Optional string or array of `text` blocks, placed as the first `system` message. |
 | `messages` | `user` and `assistant` messages. Content is a string or a list of blocks: `user` accepts `text`, `image` (`source.type = "base64"`, see [Inline images](#inline-images)) and `tool_result` (mapped to `tool` messages, including `text` and base64 `image` blocks); `assistant` accepts `text`, `thinking`, `redacted_thinking` (ignored) and `tool_use` (mapped to `tool_calls` with key order preserved). Remote `image` URLs, `document` and `compaction` blocks get 400. |
@@ -184,7 +184,7 @@ Serves the stateless OpenAI Responses API using the same engine, queue, prompt r
 
 | Field | Meaning |
 |---|---|
-| `model` | Must be one of the listed IDs. Other IDs get 404. |
+| `model` | One of the listed IDs, or [another name](configuration.md#names) of the model. Unknown names get 404. |
 | `input` | A string (one `user` message) or a non-empty array of items: `message` items (`system`, `developer`, `user`, `assistant`, with string content or `input_text`/`output_text` parts, plus base64 `input_image` parts in `user` messages), `reasoning` items, `function_call` items and `function_call_output` items (string or array of `input_text` and base64 `input_image` parts). Adjacent `reasoning`, assistant `message` and `function_call` items merge into one assistant turn. Remote `input_image` URLs, `input_file`, `compaction` and `compaction_trigger` items get 400. |
 | `instructions` | Optional string, placed as the first `system` message when non-empty. |
 | `tools` | Flat function definitions `{type: "function", name, description, parameters, strict}` (or `namespace` tool groups), converted with `parameters` key order preserved. |
@@ -265,6 +265,7 @@ OpenAI endpoints use `{"error": {"message": "...", "type": "...", "code": "..."}
 | Missing or wrong API key on an HTTPS or plain HTTP port | 401 | `invalid_api_key` |
 | Request with an `Origin` header or non-loopback `Host` header on a plain HTTP port | 403 | `forbidden` |
 | Unknown model | 404 | `model_not_found` |
+| Short model name that fits two owners | 400 | `ambiguous_model` |
 | Unknown path (or `/v1/oiu/load`, `/v1/oiu/unload`, or `/v1/oiu/metrics` on an HTTPS or plain HTTP port) | 404 | `not_found` |
 | `POST /v1/oiu/unload` with `if_idle: true` while a request is running or queued | 409 | `server_busy` |
 | The body is larger than 32 MiB | 413 | `request_too_large` |

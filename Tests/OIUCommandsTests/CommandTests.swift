@@ -18,7 +18,7 @@ struct CommandTests {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             if name == "Ignored" { continue }
             for file in ["config.json", "tokenizer.json", "model.safetensors"] {
-                try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+                try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent(file))
             }
         }
         let source = """
@@ -137,10 +137,11 @@ struct ModelDefaultsTests {
     static func checkpoint(_ root: URL, _ name: String, limit: Int? = nil, temperature: Double? = nil) throws {
         let folder = root.appendingPathComponent(name)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let config: [String: Any] = limit.map { ["text_config": ["max_position_embeddings": $0]] } ?? [:]
+        var config: [String: Any] = ["model_type": "llama"]
+        if let limit { config["text_config"] = ["max_position_embeddings": limit] }
         try JSONSerialization.data(withJSONObject: config).write(to: folder.appendingPathComponent("config.json"))
         for file in ["tokenizer.json", "model.safetensors"] {
-            try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent(file))
         }
         if let temperature {
             try JSONSerialization.data(withJSONObject: ["temperature": temperature]).write(
@@ -209,10 +210,10 @@ struct ModelDefaultsTests {
         let catalog = try ModelCatalog(
             Self.load(root, "models_directory = \"\(root.path)\"\n[models.\"Qwen-Large\"]\nmodel_id = \"large\""))
         #expect(catalog.models.map(\.resolvedModelID) == ["large", "Qwen-Small"])
-        #expect(catalog.model(named: "Qwen-Small")?.folderName == "Qwen-Small")
-        #expect(catalog.model(named: "qwen-small")?.folderName == "Qwen-Small")
-        #expect(catalog.model(named: "large")?.folderName == "Qwen-Large")
-        #expect(catalog.model(named: "Qwen-Large")?.folderName == "Qwen-Large")
+        #expect(catalog.model(named: "Qwen-Small")?.name.fullName == "Qwen-Small")
+        #expect(catalog.model(named: "qwen-small")?.name.fullName == "Qwen-Small")
+        #expect(catalog.model(named: "large")?.name.fullName == "Qwen-Large")
+        #expect(catalog.model(named: "Qwen-Large")?.name.fullName == "Qwen-Large")
         #expect(catalog.model(named: "QWEN-SMALL") == nil)
         let single = try ModelCatalog(Self.load(root, "model = \"\(root.path)/Qwen-Small\"\nmodel_id = \"small\""))
         #expect(single.models.map(\.acceptedNames) == [["small", "Qwen-Small", "qwen-small"]])
@@ -257,7 +258,7 @@ struct ModelDefaultsTests {
         ]
         for (name, config) in configs {
             try Self.checkpoint(root, name)
-            try JSONSerialization.data(withJSONObject: config).write(
+            try JSONSerialization.data(withJSONObject: config.merging(["model_type": "llama"]) { $1 }).write(
                 to: root.appendingPathComponent(name).appendingPathComponent("config.json"))
         }
         let profile = "[models.\"Tuned\"]\nprefill_step_size = 1024"

@@ -49,7 +49,7 @@ private final class ErrorRecorderHandler: ChannelInboundHandler, @unchecked Send
         let folder = root.appendingPathComponent("models/Alpha")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "model.safetensors"] {
-            try Data("{}".utf8).write(to: folder.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent(file))
         }
         var configuration = Configuration()
         configuration.modelsDirectory = root.appendingPathComponent("models").path
@@ -315,7 +315,7 @@ private final class ErrorRecorderHandler: ChannelInboundHandler, @unchecked Send
 
         // 2. Calibration record (`calibration.json`).
         let record = Calibration.Record(contextWindow: 4096, largestPrompt: 4096, workingSetBytes: 8 << 30)
-        try record.save(folder: "TestModel", cacheDirectory: root.path)
+        try record.save(name: "TestModel", cacheDirectory: root.path)
         #expect(try Self.posixMode(at: Calibration.Record.file(cacheDirectory: root.path).path) == 0o600)
 
         // 3. ChatTemplateFetcher saved Jinja template.
@@ -345,8 +345,8 @@ private final class ErrorRecorderHandler: ChannelInboundHandler, @unchecked Send
         #expect(try Self.posixMode(at: fetched.metadataPath) == 0o600)
 
         // 4. Tailscale key via RemoteCommand.
-        try Data("{}".utf8).write(to: modelDir.appendingPathComponent("config.json"))
-        try Data("{}".utf8).write(to: modelDir.appendingPathComponent("tokenizer.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appendingPathComponent("config.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDir.appendingPathComponent("tokenizer.json"))
         try Data().write(to: modelDir.appendingPathComponent("weights.safetensors"))
         let settings = try Settings(explicit: configFile.path)
         let environment = RemoteCommand.Environment(

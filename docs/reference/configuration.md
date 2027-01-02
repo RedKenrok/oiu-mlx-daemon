@@ -48,15 +48,15 @@ SETTINGS: [--config FILE] [--model DIR | --models-directory DIR] [--model-id NAM
 | `bench` | Preloads the target chat model through `POST /v1/oiu/load` and runs `--runs` (default 1) pairs of cold and cached streaming turns over the Unix socket (`--prompt-tokens`, default 512; `--output-tokens`, default 64) to measure cold prefill throughput, cold TTFT, cached TTFT, and decode throughput without linking MLX into `oiu`. |
 | `unload` | Stops a running daemon (`SIGTERM`, then `SIGUSR1` after `--timeout` seconds, 60 by default) so macOS reclaims all model memory without waking a waiting service. Add `--weights-only` (and optionally `--if-idle`) to call `POST /v1/oiu/unload` on the Unix socket instead, persisting caches and dropping weights while keeping the daemon running. See [unload behaviour](#unload-behaviour) below. |
 | `reload` | Validates the settings file, model catalog, TLS files and API keys, then sends `SIGHUP` to a running LaunchAgent daemon. API keys, renewed TLS certificates, the model list and live settings apply immediately without dropping active requests; model-level changes finish any running request and exit cleanly so launchd starts a fresh daemon; listener address or port changes require `oiu install`. `settings set`, `remote renew` and `models template` trigger a reload automatically when a daemon is running. |
-| `models` | List each checkpoint offline: the ID that `/v1/models` lists, every name a request may use, the path and the served context limit. With `template NAME`, reads `base_model` from the checkpoint's `README.md`, downloads only its published `chat_template.jinja` from Hugging Face (with a 15-second timeout and 1 MiB size limit) into the config directory's `templates/` folder (leaving the checkpoint folder unchanged), and sets `models.FOLDER.chat_template`. |
+| `models` | List each checkpoint offline: the ID that `/v1/models` lists, every name a request may use, the path and the served context limit. Models that oiu [skips](#models-that-oiu-skips) follow, with the reason. With `template NAME`, reads `base_model` from the checkpoint's `README.md`, downloads only its published `chat_template.jinja` from Hugging Face (with a 15-second timeout and 1 MiB size limit) into the config directory's `templates/` folder (leaving the checkpoint folder unchanged), and sets `models.NAME.chat_template`. |
 | `doctor` | Check model files, writable directories, socket path length, HTTPS/HTTP files, resolved addresses, stale fixed IPs, certificate days left, sibling `oiud` parity (`sibling_daemon`), and whether the installed LaunchAgent program matches this `oiu` binary. This does not load weights. Add `--live` to request `/health` and `/v1/models` through the socket. This can wake the service. |
 | `remote` | Enable HTTPS (`--local`, `--lan [--bonjour]`, or `--tailscale`), inspect active listeners and certificate metadata (`status`, never printing keys), renew the certificate in place (`renew`), manage per-device named keys (`keys list`, `keys add LABEL`, `keys revoke LABEL`), or turn off all network listeners (`disable`). If reinstalling the LaunchAgent fails, the previous settings file is restored when nothing else edited it meanwhile. |
-| `settings` | List settings and their sources. Each checkpoint also gets rows with its effective `model_id`, `context_window`, `temperature`, `draft_model` and `chat_template`. The source names the place the value came from: `LaunchAgent` (a saved flag), the settings file, a `[models."FOLDER"]` table, `checkpoint limit in config.json`, `generation_config.json`, `checkpoint` (a file in the checkpoint), `folder name`, `default for large dense models` or `default`. A checkpoint also gets a row for `prefill_step_size` when its default differs from that of the Mac. `describe` adds explanations. `get KEY` shows one setting. |
+| `settings` | List settings and their sources. Each checkpoint also gets rows with its effective `model_id`, `context_window`, `temperature`, `draft_model` and `chat_template`. The source names the place the value came from: `LaunchAgent` (a saved flag), the settings file, a `[models."NAME"]` table, `checkpoint limit in config.json`, `generation_config.json`, `checkpoint` (a file in the checkpoint), `folder name`, `repository name` (the name of a cache entry), `default for large dense models` or `default`. A checkpoint also gets a row for `prefill_step_size` when its default differs from that of the Mac. `describe` adds explanations. `get KEY` shows one setting. |
 | `settings set`, `settings unset` | Edit plain single-line TOML settings atomically. Per-model profile keys are validated in both single-model and directory mode; model discovery runs only when `model`, `models_directory` or a `models.*` key is edited. Symlinked config files and config folders are preserved when the link and its target path are owned by the user or root and not writable by group or others. Setting a key to its current value leaves the file untouched and reports `unchanged`. Use multiple key and value pairs to set the HTTPS port and required files together. Edit legacy JSON, quoted keys and multiline values by hand. |
 | `cache list`, `cache clear` | Report bytes by model fingerprint (plus recorded requests and derived tokenizers) or delete stored prompt caches, recorded requests, and derived tokenizers for all models. Clearing requires the daemon lock so it never races an active daemon. |
 | `env` | Print shell export lines for `eval "$(oiu env)"`: `OIU_SOCKET`, plus `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` when loopback HTTP is enabled. Without loopback HTTP it prints `OIU_SOCKET` and a comment explaining how HTTP clients can connect. With `--json`, returns the structured values and `endpoint_file` path. |
 | `logs` | Print the last 50 entries from the macOS unified log for subsystem `local.oiu` (`log show --last 1h`), or report cleanly when none exist yet. `--follow` streams live entries with `log stream`. |
-| `calibrate` | Finds the longest prompt that fits in the GPU's memory on this Mac, and saves 95% of it, prompt and answer together, as `models."FOLDER".context_window` in the settings file. See [calibrating the context window](#calibrating-the-context-window). |
+| `calibrate` | Finds the longest prompt that fits in the GPU's memory on this Mac, and saves 95% of it, prompt and answer together, as `models."NAME".context_window` in the settings file. See [calibrating the context window](#calibrating-the-context-window). |
 
 Use `--json` with help, version, status, load, bench, unload, models, doctor, settings, cache and env commands. Each returns one JSON object. A failed report contains an `error` field and returns a nonzero exit code.
 
@@ -113,9 +113,9 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 
 | Key | Flag | Default | Reload | Meaning |
 |---|---|---|---|---|
-| `model` | `--model` | none | restart | Path to one MLX checkpoint folder, with config.json, weights and tokenizer. |
-| `models_directory` | `--models-directory` | `~/Models` when `model` is unset | restart | Parent directory of MLX checkpoints, used when model is unset. |
-| `model_id` | `--model-id` | none | restart | Alias listed by /v1/models instead of the checkpoint folder name. |
+| `model` | `--model` | none | restart | Path to one MLX checkpoint folder, or OWNER/NAME of an entry of the Hugging Face cache in models_directory. |
+| `models_directory` | `--models-directory` | `~/Models` when `model` is unset | restart | Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset. |
+| `model_id` | `--model-id` | none | restart | Alias listed by /v1/models instead of the name of the checkpoint. |
 | `context_window` | `--context-window` | 32768, or 65536 on a Mac with 32 GB or more | restart | Maximum prompt and answer tokens combined, capped at the checkpoint's limit. |
 | `max_output_tokens` | `--max-output-tokens` | 16384 | live | Default output token limit for requests that send no max_tokens or max_output_tokens. |
 | `temperature` | `--temperature` | checkpoint `generation_config.json`, then 0.7 | live | Sampling temperature when a request sends none. |
@@ -158,11 +158,11 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | `record_requests` | `--record-requests` | false | live | Write full request bodies into requests/ in cache_directory for local replay. |
 <!-- END GENERATED SETTINGS -->
 
-A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `prefill_bits = 8` are slower in longer steps. `oiu settings get models.FOLDER.prefill_step_size` shows the step of one model.
+A large dense model has a hidden size of at least 5,120 in its `config.json` and no experts, such as Qwen3.8-27B and Muse Glimmer. It reads prompts in steps of 512 tokens, because long prompts of Muse Glimmer with `prefill_bits = 8` are slower in longer steps. `oiu settings get models.NAME.prefill_step_size` shows the step of one model.
 
 ## Prompt caches (`memory_cache` and `disk_cache`)
 
-oiu keeps the work of reading a conversation, so that the next turn only reads what is new. Both settings take a [size](#sizes-and-times), globally or inside `[models."FOLDER"]`.
+oiu keeps the work of reading a conversation, so that the next turn only reads what is new. Both settings take a [size](#sizes-and-times), globally or inside `[models."NAME"]`.
 
 **`memory_cache`** is the memory for older conversations.
 
@@ -173,7 +173,7 @@ oiu keeps the work of reading a conversation, so that the next turn only reads w
 
 **`disk_cache`** is the disk space for saved conversations, which also survive an exit of the daemon and a restart of the Mac.
 
-- All models share it. When it is full, the conversations that were used the longest ago go first. Inside `[models."FOLDER"]`, `0` turns it off for that model only.
+- All models share it. When it is full, the conversations that were used the longest ago go first. Inside `[models."NAME"]`, `0` turns it off for that model only.
 - The files are in `prompts` in `cache_directory`. Any drive works. A slow drive makes it slower to continue an old conversation.
 - `0` stops reading and writing, and leaves the saved files where they are. `oiu cache clear` removes them.
 
@@ -190,7 +190,7 @@ Both clocks count the time without generation. An open connection, `/health` and
 
 ## 8-bit KV cache (`kv_bits`)
 
-The KV cache holds the keys and values of the attention for every token of the conversation. `kv_bits` sets how many bits each number takes, globally or inside `[models."FOLDER"]`:
+The KV cache holds the keys and values of the attention for every token of the conversation. `kv_bits` sets how many bits each number takes, globally or inside `[models."NAME"]`:
 
 | Value | Bits |
 |---|---|
@@ -198,7 +198,7 @@ The KV cache holds the keys and values of the attention for every token of the c
 | `8` | 8 on every Mac. In a build with only the required patches, Qwen4 and Mistral 5 get 16, with a log line |
 | `16` | 16 |
 
-`oiu settings get models.FOLDER.kv_bits` shows the number that a model gets.
+`oiu settings get models.NAME.kv_bits` shows the number that a model gets.
 
 With 8 bits, oiu stores plain attention caches (`KVCacheSimple`) as 8-bit affine `QuantizedKVCache` with `group_size = 64` from token 0. Sliding-window caches (`RotatingKVCache`), recurrent layers (`MambaCache`), and MTP drafter caches stay 16-bit. On Qwen4 and Mistral 5, the attention keys and values take 8 bits, and the indexer keys next to them stay 16-bit, because they decide what the attention reads. A build with only the required patches keeps both at 16 bits. When a model has no fast kernel that reads an 8-bit cache while it writes, the log says so at the load of the model. A change of the bits separates disk cache fingerprints automatically and marks existing calibrations as stale.
 
@@ -219,7 +219,7 @@ M1 to M4 read prompts over an 8-bit cache without MLX's fused attention, and tha
 
 ## INT8 prefill (`prefill_bits = 8`)
 
-Setting `prefill_bits = 8` (globally, inside `[models."FOLDER"]`, with `--prefill-bits 8`, or with `oiu settings set models.FOLDER.prefill_bits 8`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
+Setting `prefill_bits = 8` (globally, inside `[models."NAME"]`, with `--prefill-bits 8`, or with `oiu settings set models.NAME.prefill_bits 8`) reads long prompts with 8-bit activations. It is off by default, and a daemon restart applies it. The products then run on the integer path of the GPU's tensor units. Which products do so depends on the model family:
 
 - **Qwen3.5, Qwen3.8, Qwen4 and Muse Glimmer: the large dense products**, with MLX's own INT8 path ([patch](../../patches/mlx/int8-dense-products.md)). It takes prompt steps of at least 32 tokens, and 4-bit, 6-bit or 8-bit weights of at least 4,194,304 values in groups of 64 or more. Each group of the activations gets its own scale. Smaller products stay 16-bit, because rounding costs them more than it gains.
 - **Qwen4: also the routed experts**, with a kernel based on oMLX (`qwen4/int8-prefill-experts`). It takes prompt steps of at least 128 tokens, and rounds each token row with one scale (`max|x| / 127`). The router and the shared expert stay 16-bit.
@@ -297,7 +297,7 @@ The guard counts system memory. A large model can also run out of GPU memory fir
 
 1. It asks launchd without connecting to the socket, refuses to start while a LaunchAgent daemon or another oiu, oMLX or mlx-lm runs, and holds the cache directory's lock while it runs so a daemon that launchd starts meanwhile exits at once. It only probes the socket when no LaunchAgent is installed, so an asleep LaunchAgent is never woken.
 2. It loads the model with the disk cache and the in-memory cache off, and reads two short prompts of random tokens. From their memory use, it works out how many tokens fit. Between tries it frees all memory of the last try. It stops when swap grows by more than 2 GB.
-3. It takes 95% of that number, prompt and 512-token answer together, rounded down to a multiple of 1,024. It then tries a prompt of that length. When that fails, it tries 10% less, and after that it searches below. It only saves a window that passed. `/v1/models` reports the saved window as `max_model_len`, and clients such as uio keep their own margin below it, so the daemon keeps only a small one. The setting goes into the model's `[models."FOLDER"]` table, so other settings and comments stay as they are. `--dry-run` measures without saving.
+3. It takes 95% of that number, prompt and 512-token answer together, rounded down to a multiple of 1,024. It then tries a prompt of that length. When that fails, it tries 10% less, and after that it searches below. It only saves a window that passed. `/v1/models` reports the saved window as `max_model_len`, and clients such as uio keep their own margin below it, so the daemon keeps only a small one. The setting goes into the model's `[models."NAME"]` table, so other settings and comments stay as they are. `--dry-run` measures without saving.
 4. With `--thorough`, it searches with full prompts instead: it doubles the length from 32,768 tokens until a prompt fails, and then halves the gap until 4,096 tokens are left. This takes about eight times as long, and gave a 4% larger window on Qwen4.
 5. It records the GPU working set it measured with in `calibration.json` in the cache directory. The daemon also uses the measured limit, the longest prompt that fit plus its answer, as a budget for the prompt caches in memory: before a request, the least recently used caches leave memory until their tokens and the request's new tokens and the room for its answer fit, except the cache the request continues. The room for the answer is the longest of the last 8 answers, at least 4,096 tokens and at most `max_tokens`. When an answer outgrows its room, more caches leave memory while it is written. Without a calibration, only `memory_cache` limits them. When the working set differs at a later start, for example after a change of `iogpu.wired_limit_mb`, the daemon logs that the context window should be calibrated again.
 
@@ -305,9 +305,46 @@ It takes 3 to 7 minutes for a large model, and up to 25 minutes when the first e
 
 ## Directory settings
 
-The daemon scans visible immediate children at startup. A candidate contains `config.json`, at least one `.safetensors` file, and either `tokenizer.json` or `tiktoken.model` with `tokenizer_config.json`. Discovery checks filenames. Loading the selected model checks whether MLX supports it. Names must be unique after applying IDs. A named profile must match a folder. A command-line model selection replaces the file selection.
+The daemon scans the visible entries of `models_directory` at startup. The folder may hold plain checkpoint folders, entries of the Hugging Face cache, or both. The cache is the folder where `hf download` and mlx-lm put their models, normally `~/.cache/huggingface/hub`. oiu only reads it. A command-line model selection replaces the file selection.
 
-Each `[models."FOLDER"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `memory_cache`, `disk_cache`, `drafting`, `mtp_drafts`, `kv_bits`, `prefill_bits`, `prompt_kernels`, `embedding_storage`, `expert_memory`, `mtp_expert_streaming`, `wire_memory`, `keep_warm`, `keep_warm_on_battery`, `preload` and `unload_after`. `chat_template` points to a Jinja file, which wins from [the templates in the checkpoint](../getting-started.md#checkpoints-without-tokenizerjson-or-a-jinja-chat-template). `draft_model` points to a separate MTP drafter folder (such as `Qwen3.8-27B-MTP-4bit`); when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.FOLDER.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table of its folder name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.FOLDER.KEY`. See [the directory example](../getting-started.md#serve-several-models).
+### Which version of a cache entry
+
+A cache entry, such as `models--mlx-community--Qwen3.5-4B-OptiQ-4bit`, can hold several versions (snapshots). oiu uses the one that `refs/main` names when it is complete. Otherwise it uses the complete one that changed last. So an update that is still downloading does not hide the version that works, and a download with `--revision` works too. oiu ignores an entry without any snapshot.
+
+### Models that oiu skips
+
+A shared cache also holds models for other programs. `oiu models` and `oiu doctor` show the models that oiu skips, each with its reason. `/v1/models` does not list them.
+
+| Reason | Meaning |
+|---|---|
+| `incomplete download` | A weight file is missing, or the Hugging Face tools are still downloading. `model.safetensors.index.json` names the weight files. Without that file, a name such as `model-00001-of-00004.safetensors` gives the number of files. Some converted models have an index that names files of the original model. oiu then accepts the `model*.safetensors` files when they are complete by themselves and no download is busy. |
+| `unsupported model type TYPE` | This build cannot load the `model_type` in `config.json` as a chat or embedding model. Image generators and draft models get this reason too. |
+| `no supported tokenizer` | The model has neither `tokenizer.json` nor `tiktoken.model`. |
+| `no safetensors weights` | The model has no `.safetensors` file, for example because it is a GGUF or PyTorch model. |
+| `no config.json`, `unreadable config.json`, `no model_type in config.json` | oiu cannot tell what the model is. A plain folder without `config.json` counts as no model, so oiu does not report it. |
+
+A download that stopped early can lack any file, also `config.json` or the tokenizer. So when a model from the cache has a reason in one of the last three rows, run `hf download` for it again. It only downloads what is missing.
+
+### Names
+
+A model from the cache has a short name, such as `Qwen3.5-4B-OptiQ-4bit`, and a full name with its owner, such as `mlx-community/Qwen3.5-4B-OptiQ-4bit`. A plain folder has no owner, so its folder name is both.
+
+| Case | Name in `/v1/models` | Also accepted |
+|---|---|---|
+| One model has the short name | the short name | the full name, and both in lower case |
+| Two owners have the short name | the full name of each | the full names in lower case. The short name gives an error that lists both |
+| A plain folder and a cache entry have the same name | the short name for the folder, the full name for the cache entry | the same names in lower case |
+| `model_id` is set | the alias | the names above |
+
+An alias wins over the short name of a cache entry. The daemon refuses to start when an alias equals another alias or the name of a plain folder, because one name would then select two checkpoints.
+
+`model` and `draft_model` accept a path or the full name of a cache entry, which oiu looks up in `models_directory`. A value that starts with `/`, `~` or `.` is always a path. When `model` is a full name, `models_directory` may be set next to it. oiu accepts the full name in any case, and uses it as the folder in the cache spells it.
+
+### Settings per model
+
+A `[models."NAME"]` table accepts the short or the full name. Put quotes around the name. When the file has a table for both, the values under the full name win. A table does not apply when no model has its name, when oiu skips that model, or when the short name fits two owners. When `model` selects one model, a table with its short name always applies, because oiu then does not look at the other models. When a table does not apply, the daemon logs a warning and starts without it, because other programs can change the cache. `oiu doctor` shows the same warning. There is no warning for a table that only has `enabled = false` when the model is skipped or off already. The daemon also warns for a `draft_model` with a full name that it cannot find. `oiu settings set` refuses a name that fits no model, because that is most likely a typing mistake.
+
+Each `[models."NAME"]` table accepts `enabled` (default true), `model_id`, `chat_template`, `draft_model`, `context_window`, `max_output_tokens`, `temperature`, `prefill_step_size`, `snapshot_interval`, `memory_cache`, `disk_cache`, `drafting`, `mtp_drafts`, `kv_bits`, `prefill_bits`, `prompt_kernels`, `embedding_storage`, `expert_memory`, `mtp_expert_streaming`, `wire_memory`, `keep_warm`, `keep_warm_on_battery`, `preload` and `unload_after`. `chat_template` points to a Jinja file, which wins over [the templates in the checkpoint](../getting-started.md#checkpoints-without-tokenizerjson-or-a-jinja-chat-template). `draft_model` names a separate MTP drafter (such as `Qwen3.8-27B-MTP-4bit`) by its path or its full name; when it is unset, oiu uses the checkpoint's own MTP head from top-level weight files or `optiq/mtp.safetensors`. `oiu settings get models.NAME.draft_model` reports which drafter is in use and where it came from. A profile only holds the settings that differ. The others come from the global values. A single `model` also uses the table with its name, so a checkpoint keeps its settings when it moves into a directory. The equivalent CLI key is `models.NAME.KEY`. See [the directory example](../getting-started.md#serve-several-models).
 
 Each value goes through these layers. A later layer wins.
 
@@ -316,8 +353,6 @@ Each value goes through these layers. A later layer wins.
 | `context_window` | the default (32768, or 65536 with 32 GB or more), the global TOML value, the profile, an explicit flag. Then the checkpoint's declared limit caps the result. |
 | `temperature` | 0.7, the checkpoint's `generation_config.json`, the global TOML value, the profile, an explicit flag, the request. |
 | other numbers | the default, the global TOML value, the profile, an explicit flag. |
-
-`/v1/models` lists each checkpoint once, under its alias or else its exact folder name. A request may also use the folder name, or the folder name in lower case. The daemon refuses to start when one name could select two checkpoints, for example an alias that equals another folder's name.
 
 ## Signals and exit codes
 

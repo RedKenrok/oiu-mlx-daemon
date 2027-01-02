@@ -61,7 +61,7 @@ struct EmbeddingsEndpointTests {
         ]
         try JSONSerialization.data(withJSONObject: config).write(to: folder.appendingPathComponent("config.json"))
         try Data().write(to: folder.appendingPathComponent("model.safetensors"))
-        try Data("{}".utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
+        try Data(#"{"model_type":"llama"}"#.utf8).write(to: folder.appendingPathComponent("tokenizer.json"))
         try Data(#"[{"type":"sentence_transformers.models.Normalize"}]"#.utf8).write(
             to: folder.appendingPathComponent("modules.json"))
         return folder

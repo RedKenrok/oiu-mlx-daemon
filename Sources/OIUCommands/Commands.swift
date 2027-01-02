@@ -229,17 +229,20 @@ public enum Commands {
             return try cache(configuration, clear: words == ["clear"])
         case "models" where words.isEmpty, "doctor" where words.isEmpty || words == ["--live"]:
             let catalog = try ModelCatalog(configuration)
-            // Show every accepted name, so a user can see that an old lowercase name or the folder name still works.
+            // Show every accepted name, so a user can see which short, full and lowercase names work.
             let models = catalog.models.map {
                 [
                     "id": $0.resolvedModelID, "names": $0.acceptedNames.joined(separator: ","), "path": $0.model,
                     "context_window": $0.contextWindow,
                 ] as [String: Any]
             }
-            if command == "models" { return ["models": models] }
+            let skipped = catalog.skipped.map {
+                ["name": $0.name.fullName, "path": $0.path, "skipped": $0.skipReason ?? ""] as [String: Any]
+            }
+            if command == "models" { return ["models": models, "skipped": skipped] }
             let diagnostics = try diagnose(configuration, catalog: catalog, live: words == ["--live"])
             var result: [String: Any] = [
-                "file": settings.file.path, "models": models, "socket": configuration.socket,
+                "file": settings.file.path, "models": models, "skipped": skipped, "socket": configuration.socket,
                 "cache_directory": configuration.cacheDirectory, "live": !words.isEmpty, "status": "ok",
             ]
             result.merge(diagnostics) { _, new in new }
@@ -248,7 +251,7 @@ public enum Commands {
         }
     }
 
-    /// Downloads a pinned Jinja chat template for one configured model and saves `models.FOLDER.chat_template`.
+    /// Downloads a pinned Jinja chat template for one configured model and saves `models.NAME.chat_template`.
     public static func runModelsTemplate(
         _ arguments: [String],
         fetcher: ChatTemplateFetcher.DataFetcher = ChatTemplateFetcher.defaultFetch,
@@ -333,9 +336,7 @@ public enum Commands {
         }
         let settings = try Settings(explicit: explicit, installed: installed)
         let catalog = try ModelCatalog(settings.configuration)
-        guard let model = catalog.model(named: requestedName) else {
-            throw ConfigurationError(message: "unknown model: \(requestedName)")
-        }
+        let model = try catalog.requiredModel(named: requestedName)
         let targetRepository = try ChatTemplateFetcher.resolveRepository(for: model, fromRepository: fromRepository)
         if fromRepository == nil && !skipConfirmation {
             let confirmHandler = confirm ?? defaultConfirmTemplateRepository
@@ -464,8 +465,8 @@ public enum Commands {
         runLaunchctl: ([String]) throws -> String = { try LaunchAgent.runSystemLaunchctl($0) }
     ) throws -> [String: Any] {
         // Validate every configured profile, checkpoint list, TLS cert/key, and API key before signaling.
-        for (folderName, profileSettings) in configuration.profiles {
-            try ModelCatalog.validateProfileSettings(folderName: folderName, settings: profileSettings)
+        for (table, profileSettings) in configuration.profiles {
+            try ModelCatalog.validateProfileSettings(table: table, settings: profileSettings)
         }
         _ = try ModelCatalog(configuration)
         if let tls = configuration.tls {

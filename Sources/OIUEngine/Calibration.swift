@@ -221,7 +221,7 @@ public enum Calibration {
         let window = result.contextWindow
         print("Largest prompt that fit: \(passing) tokens. Context window: \(window) tokens.")
 
-        let key = "models.\(model.folderName).context_window"
+        let key = "models.\(model.settingsName).context_window"
         if dryRun {
             print("Dry run: \(key) stays at \(model.contextWindow).")
             return
@@ -234,7 +234,7 @@ public enum Calibration {
             prefillStepSize: model.prefillStepSize, wireMemory: model.wireMemory, kvBits: model.kvBits,
             expertMemory: model.expertMemory, mtpExpertStreaming: model.mtpExpertStreaming
         )
-        .save(folder: model.folderName, cacheDirectory: model.cacheDirectory)
+        .save(name: model.name.fullName, cacheDirectory: model.cacheDirectory)
         print("Saved \(key) = \(window) in \(settings.file.path) (was \(model.contextWindow)).")
         if model.sources["context_window"] == "flag" {
             print("The LaunchAgent sets --context-window, which wins over the file. Run oiu install again without it.")
@@ -398,10 +398,7 @@ public enum Calibration {
     /// The model to calibrate: the one named, or the only one.
     static func choose(_ name: String?, from catalog: ModelCatalog) throws -> Configuration {
         if let name {
-            guard let model = catalog.model(named: name) else {
-                throw ConfigurationError(message: "unknown model: \(name)")
-            }
-            return model
+            return try catalog.requiredModel(named: name)
         }
         guard catalog.models.count == 1, let only = catalog.models.first else {
             let names = catalog.models.map(\.resolvedModelID).joined(separator: ", ")
@@ -518,7 +515,7 @@ public enum Calibration {
     /// longest prompt that fit plus its answer. Nil without a calibration, or when the GPU
     /// working set, checkpoint, or settings changed since calibration.
     static func residentTokenLimit(for model: Configuration) -> Int? {
-        guard let record = Record.load(cacheDirectory: model.cacheDirectory)[model.folderName] else { return nil }
+        guard let record = Record.load(cacheDirectory: model.cacheDirectory)[model.name.fullName] else { return nil }
         let fingerprint = try? checkpointFingerprintForCalibration(for: model)
         guard
             record.mismatches(

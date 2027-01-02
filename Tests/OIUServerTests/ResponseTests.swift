@@ -154,7 +154,7 @@ struct ResponseTests {
         let modelDirectory = directory.appendingPathComponent("ModelA")
         try FileManager.default.createDirectory(at: modelDirectory, withIntermediateDirectories: true)
         for file in ["config.json", "tokenizer.json", "weights.safetensors"] {
-            try Data("{}".utf8).write(to: modelDirectory.appendingPathComponent(file))
+            try Data(#"{"model_type":"llama"}"#.utf8).write(to: modelDirectory.appendingPathComponent(file))
         }
 
         var configuration = Configuration()

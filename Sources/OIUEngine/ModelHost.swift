@@ -222,7 +222,7 @@ public actor ModelHost {
             let tokenizer = UpstreamPromptTokenizer(upstream: upstream)
             return try PromptRenderer(
                 modelDirectory: directory, tokenizer: tokenizer, chatTemplate: model.chatTemplate,
-                modelName: model.resolvedModelID, cacheDirectory: cacheDirectory)
+                modelName: model.resolvedModelID, settingsName: model.settingsName, cacheDirectory: cacheDirectory)
         }
         loading[model.resolvedModelID] = pending
         defer { loading[model.resolvedModelID] = nil }

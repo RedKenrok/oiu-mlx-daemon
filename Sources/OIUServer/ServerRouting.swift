@@ -150,11 +150,14 @@ extension Server {
                     var activeCatalog = catalog
                     var selected = activeCatalog.model(named: decodedIdentifier)
                     if selected == nil {
-                        activeCatalog = refreshCatalogIfNeeded(force: true)
+                        activeCatalog = refreshCatalogIfNeeded(
+                            force: activeCatalog.ambiguousNames[decodedIdentifier] == nil)
                         selected = activeCatalog.model(named: decodedIdentifier)
                     }
                     if let selected {
                         await writer.json(status: 200, modelJSON(selected, in: activeCatalog))
+                    } else if let names = activeCatalog.ambiguousNames[decodedIdentifier] {
+                        await writer.error(.ambiguousModel(decodedIdentifier, names: names), format: format)
                     } else {
                         await writer.error(.modelNotFound(decodedIdentifier), format: format)
                     }
@@ -424,6 +427,9 @@ extension Server {
         if oldIDs != newIDs {
             log("refreshed model catalog: \(newIDs.joined(separator: ", "))")
         }
+        if refreshed.warnings != snapshot.1.warnings {
+            for warning in refreshed.warnings { log(warning, category: .config) }
+        }
         return refreshed
     }
 
@@ -552,7 +558,7 @@ extension Server {
             keepAlivePollInterval: keepAlivePollInterval,
             stoppingError: { self.stoppingError },
             recordBody: { self.record($0) },
-            refreshCatalog: { self.refreshCatalogIfNeeded(force: true) },
+            refreshCatalog: { self.refreshCatalogIfNeeded(force: $0) },
             refuseNeverFit: { prompt, model in try await self.refuseWhatCanNeverFit(prompt, model: model) },
             checkExactMemory: { prompt, key, model in try await self.checkMemory(for: prompt, key: key, model: model) }
         )
