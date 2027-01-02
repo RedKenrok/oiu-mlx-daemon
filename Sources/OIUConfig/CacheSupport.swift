@@ -91,7 +91,8 @@ public enum CacheDirectorySupport {
     /// Computes the semantic checkpoint fingerprint used for disk cache isolation and calibration freshness.
     public static func checkpointFingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
-        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = [],
+        usesEmbeddedHead: Bool = false, chatTemplateFile: URL? = nil, kvBits: Int? = nil,
+        int8Prefill: Set<Int8PrefillPath> = [],
         modelCode: [String: String]? = nil
     ) throws -> String {
         var hasher = SHA256()
@@ -117,6 +118,8 @@ public enum CacheDirectorySupport {
                 hasher.update(data: data)
             }
         }
+        // A prompt that was saved without the state of the head cannot be continued with the head.
+        if usesEmbeddedHead { hasher.update(data: Data("embedded-head\n".utf8)) }
         if let drafterAuxiliaryFile {
             let fileURL = modelDirectory.appendingPathComponent(drafterAuxiliaryFile).resolvingSymlinksInPath()
             let attributes = try FileManager.default.attributesOfItem(atPath: fileURL.path)

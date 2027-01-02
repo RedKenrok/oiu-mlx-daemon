@@ -248,17 +248,19 @@ public final class DiskCache {
     ///
     /// Weight files (`.safetensors`) are hashed by name, size, safetensors header, and three 64 KB
     /// content samples. Config, tokenizer, template, and vision processor files are hashed in full.
-    /// Active drafter directories, auxiliary MTP files, external chat templates, KV cache bit width,
+    /// Active drafter directories, auxiliary MTP files, the use of the checkpoint's own head, external chat templates, KV cache bit width,
     /// and the checksum of the vendor code that the model's family can use are included, so a change
     /// in that code starts a clean disk cache.
     static func fingerprint(
         modelDirectory: URL, drafterDirectory: URL? = nil, drafterAuxiliaryFile: String? = nil,
-        chatTemplateFile: URL? = nil, kvBits: Int? = nil, int8Prefill: Set<Int8PrefillPath> = [],
+        usesEmbeddedHead: Bool = false, chatTemplateFile: URL? = nil, kvBits: Int? = nil,
+        int8Prefill: Set<Int8PrefillPath> = [],
         modelCode: [String: String]? = nil
     ) throws -> String {
         try CacheDirectorySupport.checkpointFingerprint(
             modelDirectory: modelDirectory, drafterDirectory: drafterDirectory,
-            drafterAuxiliaryFile: drafterAuxiliaryFile, chatTemplateFile: chatTemplateFile,
+            drafterAuxiliaryFile: drafterAuxiliaryFile, usesEmbeddedHead: usesEmbeddedHead,
+            chatTemplateFile: chatTemplateFile,
             kvBits: kvBits, int8Prefill: int8Prefill, modelCode: modelCode)
     }
 

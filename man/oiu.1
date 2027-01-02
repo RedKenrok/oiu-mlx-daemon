@@ -145,10 +145,10 @@ Memory for older conversations. The most recent one does not count, and stays in
 Tokens between extra snapshots during long prefills; zero disables them. Default: 16384.
 .TP
 .B drafting, \-\-drafting
-Ways to draft tokens, comma\-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, and copy repeats spans of the conversation. Default: all.
+Ways to draft tokens, comma\-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, and copy repeats spans of the conversation. Mistral 5 uses only copy by default, and does not copy with mtp. Default: all.
 .TP
 .B mtp_drafts, \-\-mtp\-drafts
-Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. Above 1, each step chooses how many. Use 3 for Qwen3.8\-27B. Default: 1 (the whole block with a DFlash 2 draft model).
+Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7, and the head of Mistral 5 drafts 1. Above 1, each step chooses how many. Use 3 for Qwen3.8\-27B. Default: 1 (the whole block with a DFlash 2 draft model).
 .TP
 .B kv_bits, \-\-kv\-bits
 Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs, except for Mistral 5, and otherwise 16. Default: auto.

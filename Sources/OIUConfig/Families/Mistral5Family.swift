@@ -18,10 +18,10 @@ public struct Mistral5Family: ModelFamily, Equatable, Sendable {
     public var choosesEightBitCache: Bool { false }
     /// The model marks the end of each row of an image, which `ImagePlaceholderGeometry` does not write.
     public var readsImages: Bool { false }
-    /// The head cannot continue across requests.
-    public var supportsOwnMTPHead: Bool { false }
-    /// The MTP head and the image encoder.
-    public var unusedWeightNames: [String] { ["mtp.", "vision_tower.", "multi_modal_projector."] }
+    /// The head takes 1.8 GB that experts could use, makes a prompt take more passes, and replaces copies from the conversation. Nothing has measured yet whether its drafts are worth that.
+    public var choosesOwnMTPHead: Bool { false }
+    /// The image encoder.
+    public var unusedWeightNames: [String] { ["vision_tower.", "multi_modal_projector."] }
     public var streamsExperts: Bool { true }
     /// Steps of 512 to 8,192 tokens took at most 0.75 MB per extra token. The 16-bit cache takes 10,240 bytes per token.
     public var promptStepMemory: PromptStepMemory? {

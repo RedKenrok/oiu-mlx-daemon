@@ -371,13 +371,15 @@ public struct SettingDescriptor: Sendable {
             reloadBehavior: .restartDaemon,
             purpose:
                 "Ways to draft tokens, comma-separated or TOML array (or none/all): mtp uses the checkpoint's MTP head or draft_model, "
-                + "and copy repeats spans of the conversation."),
+                + "and copy repeats spans of the conversation. Mistral 5 uses only copy by default, and does not copy with mtp."
+        ),
         SettingDescriptor(
             key: "mtp_drafts", flag: "mtp-drafts", valueType: .int(min: 1, max: 15),
             defaultDisplay: "1 (the whole block with a DFlash 2 draft model)",
             defaultValue: { Configuration().mtpDrafts }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .immediate,
-            purpose: "Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7. "
+            purpose:
+                "Maximum tokens drafted per model step, from 1 to 15. An MTP head drafts at most 7, and the head of Mistral 5 drafts 1. "
                 + "Above 1, each step chooses how many. Use 3 for Qwen3.8-27B."),
         SettingDescriptor(
             key: "kv_bits", flag: "kv-bits", valueType: .intSet([8, 16], allowsAuto: true), defaultDisplay: "`auto`",

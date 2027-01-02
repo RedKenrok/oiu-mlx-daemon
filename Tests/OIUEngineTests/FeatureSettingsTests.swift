@@ -249,7 +249,7 @@ struct FeatureSettingsTests {
             try Data(#"{"weight_map":{"a":"model-1.safetensors"}}"#.utf8).write(
                 to: root.appendingPathComponent("model.safetensors.index.json"))
             #expect(ModelCatalog.weightBytes(in: root) == 1_400)
-            #expect(ModelCatalog.weightBytes(in: root, excluding: Mistral5Family().unusedWeightNames) == 1_000)
+            #expect(ModelCatalog.weightBytes(in: root, excluding: Mistral5Family().unusedWeightNames) == 1_300)
 
             try writeHeader(
                 #"{"a":{"data_offsets":[0,9223372036854775807]},"b":{"data_offsets":[0,9223372036854775807]},"c":{"data_offsets":[-9223372036854775808,5]}}"#,
@@ -313,13 +313,6 @@ struct FeatureSettingsTests {
                 == .embedded(directory: large))
         #expect(Engine.hasMTPHead(large))
 
-        // oiu cannot draft with the head of Mistral 5.
-        let largeConfig = large.appendingPathComponent("config.json")
-        let original = try Data(contentsOf: largeConfig)
-        try Data(#"{"model_type":"mistral_large5"}"#.utf8).write(to: largeConfig)
-        #expect(Engine.resolveDrafterSource(for: large, configuredDraftModel: nil, mtpEnabled: true) == .none)
-        try original.write(to: largeConfig)
-
         // OptiQ auxiliary file resolves to auxiliaryFile.
         try Self.writeMinimalSafetensors(
             names: ["mtp.fc.weight"], to: small.appendingPathComponent("optiq/mtp.safetensors"))
@@ -382,6 +375,15 @@ struct FeatureSettingsTests {
         let int8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: [.experts])
         let denseInt8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: [.dense])
         let bothInt8Print = try DiskCache.fingerprint(modelDirectory: small, int8Prefill: [.dense, .experts])
+        // A prompt saved without the state of the head never gets that state back.
+        let headPrints = try [["copy"], ["mtp", "copy"]].map { drafting in
+            var configuration = Configuration()
+            configuration.drafting = drafting
+            return try Engine.diskCacheFingerprint(
+                for: configuration, modelDirectory: large, hasLoadedDrafter: configuration.mtp, effectiveKVBits: nil,
+                int8Prefill: [])
+        }
+        #expect(headPrints[0] != headPrints[1])
         #expect(Set([basePrint, int8Print, denseInt8Print, bothInt8Print]).count == 4)
         #expect(int8Print != denseInt8Print)
         #expect(basePrint != denseInt8Print)
@@ -569,6 +571,27 @@ struct FeatureSettingsTests {
             #expect(
                 GraphicsProcessor.hasTensorUnits(generation: generation, variant: variant) == expected,
                 "\(generation)\(variant)")
+        }
+    }
+
+    /// Mistral 5 drafts with its head only when a setting asks for drafts of the model.
+    @Test func mistralDraftsWithItsHeadOnlyOnRequest() throws {
+        let root = try Self.makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data(#"{"model_type":"mistral_large5"}"#.utf8).write(
+            to: root.appendingPathComponent("SmallModel/config.json"))
+        let configFile = root.appendingPathComponent("config.toml")
+        for (settings, flags, small, large) in [
+            ("", [String](), ["copy"], ["mtp", "copy"]),
+            ("[models.\"SmallModel\"]\ndrafting = \"all\"\n", [], ["mtp", "copy"], ["mtp", "copy"]),
+            ("[models.\"SmallModel\"]\ndraft_model = \"/drafter\"\n", [], ["mtp", "copy"], ["mtp", "copy"]),
+            ("", ["--drafting", "mtp"], ["mtp"], ["mtp"]),
+        ] {
+            try Data("models_directory = \"\(root.path)\"\n\(settings)".utf8).write(to: configFile)
+            let catalog = try ModelCatalog(
+                try Configuration.load(arguments: ["--config", configFile.path] + flags))
+            #expect(catalog.model(named: "SmallModel")?.drafting == small, "\(settings) \(flags)")
+            #expect(catalog.model(named: "LargeModel")?.drafting == large, "\(settings) \(flags)")
         }
     }
 

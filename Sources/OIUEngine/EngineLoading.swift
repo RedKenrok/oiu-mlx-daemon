@@ -446,6 +446,7 @@ extension Engine {
                 return configuration.expertMemory
             }
             var unloaded = family.unusedWeightNames
+            if !configuration.mtp { unloaded.append("mtp.") }
             // `embeddingStorage` keeps the tables of a model of this size in the file, unless the setting says otherwise.
             if configuration.embeddingStorage != .memory, let table = family.lookupTableName {
                 unloaded.append(table)
@@ -643,6 +644,7 @@ extension Engine {
             : .none
         let drafterDirectory: URL?
         let drafterAuxiliaryFile: String?
+        var usesEmbeddedHead = false
         switch drafterSource {
         case .configured(let directory):
             drafterDirectory = directory
@@ -650,7 +652,11 @@ extension Engine {
         case .auxiliaryFile(_, let relativePath):
             drafterDirectory = nil
             drafterAuxiliaryFile = relativePath
-        case .embedded, .disabled, .none:
+        case .embedded:
+            drafterDirectory = nil
+            drafterAuxiliaryFile = nil
+            usesEmbeddedHead = true
+        case .disabled, .none:
             drafterDirectory = nil
             drafterAuxiliaryFile = nil
         }
@@ -659,7 +665,7 @@ extension Engine {
         }
         return try DiskCache.fingerprint(
             modelDirectory: modelDirectory, drafterDirectory: drafterDirectory,
-            drafterAuxiliaryFile: drafterAuxiliaryFile, chatTemplateFile: chatTemplateFile,
-            kvBits: effectiveKVBits, int8Prefill: int8Prefill)
+            drafterAuxiliaryFile: drafterAuxiliaryFile, usesEmbeddedHead: usesEmbeddedHead,
+            chatTemplateFile: chatTemplateFile, kvBits: effectiveKVBits, int8Prefill: int8Prefill)
     }
 }
