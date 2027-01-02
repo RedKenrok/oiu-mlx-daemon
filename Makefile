@@ -95,10 +95,11 @@ test-engine: vendor metal-toolchain
 fuzz:
 	sh scripts/fuzz.sh
 
-# Checks the shell scripts that guard local work and saved caches, on throwaway git fixtures, that the list of source files per model family is right, and that mlx-swift's copy of the kernels equals MLX's.
+# Checks the shell scripts that guard local work, saved caches and stacked pull requests, on throwaway git fixtures, that the list of source files per model family is right, and that mlx-swift's copy of the kernels equals MLX's.
 test-scripts: vendor
 	sh scripts/test-apply-vendor-patches.sh
 	sh scripts/test-model-code-keys.sh
+	sh scripts/test-update-stack.sh
 	sh scripts/check-generated-kernels.sh vendor/mlx-swift
 	# The list names files that only the speed patches add, so a tree without them cannot be checked.
 	$(if $(filter required,$(PATCH_SET)),,sh scripts/model-code-keys.sh --check $(MODEL_CODE))
