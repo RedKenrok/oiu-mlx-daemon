@@ -608,11 +608,18 @@ extension Engine {
         guard let fingerprint else {
             throw ConfigurationError(message: "the files of the model could not be read when it was loaded")
         }
-        return try DiskCache(
-            cacheDirectory: configuration.cacheDirectory, fingerprint: fingerprint,
-            limit: configuration.diskCache.bytes,
-            minimumTokens: DiskCache.defaultMinimumTokens,
-            owner: DiskCache.Owner(name: configuration.resolvedModelID, modelDirectory: configuration.model))
+        do {
+            return try DiskCache(
+                cacheDirectory: configuration.cacheDirectory, fingerprint: fingerprint,
+                limit: configuration.diskCache.bytes,
+                minimumTokens: DiskCache.defaultMinimumTokens,
+                owner: DiskCache.Owner(name: configuration.resolvedModelID, modelDirectory: configuration.model),
+                encrypted: configuration.diskCacheEncryption)
+        } catch let error as DiskCacheKeyError {
+            // Plain files are no replacement for encrypted ones.
+            log("the disk cache is off until the model loads again: \(error)", category: .cache)
+            return nil
+        }
     }
 
     /// The name of the disk cache folder for the model files as they are now, with everything else that decides what a saved prompt holds.

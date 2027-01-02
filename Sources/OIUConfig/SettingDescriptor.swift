@@ -274,6 +274,13 @@ public struct SettingDescriptor: Sendable {
                 "Disk space for saved conversations, shared by all models; 0 turns the disk cache off, for all models or for one."
         ),
         SettingDescriptor(
+            key: "disk_cache_encryption", flag: "disk-cache-encryption", valueType: .bool, defaultDisplay: "false",
+            defaultValue: { Configuration().diskCacheEncryption }, scopes: [.global], group: .basic,
+            reloadBehavior: .restartDaemon,
+            purpose:
+                "Encrypt saved conversations with a key that only works on this Mac; a change removes the saved conversations of all models."
+        ),
+        SettingDescriptor(
             key: "memory_guard", flag: "memory-guard",
             valueType: .enumeration(["safe", "balanced", "aggressive", "off"]), defaultDisplay: "`balanced`",
             defaultValue: { Configuration().memoryGuard.rawValue }, scopes: [.global], group: .basic,

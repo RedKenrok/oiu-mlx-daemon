@@ -95,6 +95,9 @@ Load the model at startup instead of waiting for the first generation request. D
 .B disk_cache, \-\-disk\-cache
 Disk space for saved conversations, shared by all models; 0 turns the disk cache off, for all models or for one. Default: 5GB.
 .TP
+.B disk_cache_encryption, \-\-disk\-cache\-encryption
+Encrypt saved conversations with a key that only works on this Mac; a change removes the saved conversations of all models. Default: false.
+.TP
 .B memory_guard, \-\-memory\-guard
 How much memory pressure the daemon accepts before refusing prompts or freeing caches. Default: balanced.
 .TP

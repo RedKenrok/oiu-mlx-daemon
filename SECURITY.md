@@ -37,4 +37,5 @@ A report should contain:
 ## What does not count
 
 - Anyone with the API key, or with access to your user account, can use the model. That is the access control working as [documented](docs/remote-access.md).
+- A program that runs as your user, or an administrator, that reads the encrypted disk cache. `disk_cache_encryption` protects [copies of the files](docs/privacy.md#encryption-of-saved-conversations), not the running Mac.
 - The model's answers. oiu passes them on as they are. uio decides what runs, inside its own sandbox.

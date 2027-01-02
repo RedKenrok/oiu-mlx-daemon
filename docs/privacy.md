@@ -11,11 +11,25 @@ oiu runs local MLX models on your Mac and never sends prompts, answers, or telem
 
 Everything oiu writes for its own operation lives in `cache_directory` (`~/Library/Caches/oiu` by default) with directory permissions `0700` and file permissions `0600`, readable only by your user account:
 
-- **Disk prompt cache (`prompts/`).** When `disk_cache` is above 0 (`"5GB"` by default), oiu stores token IDs and KV-cache tensors for recent conversations of at least 4,000 tokens, so that the next request or daemon start can reuse them. They stay until the space is needed or no model can use them any more, without an age limit. Token IDs decode straight back to the conversation text with the model's tokenizer, so treat `prompts/` as storing conversation text on disk. Set `disk_cache = 0` to disable disk persistence, or run `oiu cache clear` to remove cached files.
+- **Disk prompt cache (`prompts/`).** When `disk_cache` is above 0 (`"5GB"` by default), oiu stores token IDs and KV-cache tensors for recent conversations of at least 4,000 tokens, so that the next request or daemon start can reuse them. They stay until the space is needed or no model can use them any more, without an age limit. Token IDs decode straight back to the conversation text with the model's tokenizer, so treat `prompts/` as storing conversation text on disk. Set `disk_cache_encryption = true` to [encrypt them](#encryption-of-saved-conversations), set `disk_cache = 0` to disable disk persistence, or run `oiu cache clear` to remove cached files.
 - **Daemon status (`daemon.json`).** Holds process state, memory usage, active model name, prompt token count and operational counters for `oiu status`. It contains no prompt or answer text.
 - **Discovery file (`~/Library/Application Support/oiu/endpoint.json`).** Written with mode `0600` on `oiu install` and daemon startup, and removed on `oiu uninstall`. It holds only listener paths/URLs, supported API names and API key file paths (never the API key itself and never model names).
 - **Recorded requests (`requests/`).** Written only when you explicitly enable `record_requests = true` for local replay and benchmarking. It is off by default. Recordings are automatically pruned after 7 days and capped at 1 GB (oldest first), reported by `oiu status` and `oiu cache list`, and removed by `oiu cache clear`.
 - **Derived tokenizers (`tokenizers/`).** For checkpoints that ship `tiktoken.model` without `tokenizer.json`, oiu caches the derived `tokenizer.json` here (it contains only vocabulary data, never conversation content). `oiu cache list` counts it and `oiu cache clear` removes it.
+
+## Encryption of saved conversations
+
+`disk_cache_encryption = true` encrypts the disk prompt cache with a key that the Secure Enclave of your Mac protects. It is off by default.
+
+| Situation | Protected |
+| --- | --- |
+| Someone copies the cache folder to another Mac or disk, or a sync or backup program does | Yes |
+| Old data stays in free space on the SSD or in an APFS snapshot after `oiu cache clear` | Yes, because the key is deleted too |
+| The Mac is stolen while it is off | Yes. FileVault, the disk encryption of macOS, protects against this as well |
+| Another program that runs as your user | No, because it can use the same key |
+| An administrator of the running Mac | No |
+
+Token counts, file sizes and times stay readable, and so do recorded requests (`requests/`). Data in free space from before you turned the encryption on is not protected.
 
 ## Access control
 
