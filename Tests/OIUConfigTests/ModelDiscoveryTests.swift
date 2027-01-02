@@ -162,6 +162,79 @@ private struct FakeCache {
         #expect(try commit() == "dddd")
     }
 
+    /// The Hugging Face tools link unchanged weights at once, so a new version can have all its weights before its template. Until the small files are there, the version in use stays.
+    @Test func aVersionWithoutItsSmallFilesWaits() throws {
+        let cache = try FakeCache()
+        defer { cache.remove() }
+        let small = ["chat_template.jinja", "tokenizer_config.json", "generation_config.json"]
+        let first = try cache.addSnapshot("a/Model", commit: "aaaa", files: FakeCache.wholeModel + small)
+        for name in ["", "model = \"a/Model\""] {
+            let second = try cache.addSnapshot("a/Model", commit: "bbbb", changed: 1)
+            let started = try ModelCatalog(cache.configuration(name), replacing: nil)
+            // Nothing is unfinished, so a new daemon takes the new version: its publisher may have removed the files.
+            #expect(started.models.map(\.model) == [second.path])
+            #expect(started.warnings.isEmpty)
+
+            let blobs = second.deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("blobs")
+            let unfinished = blobs.appendingPathComponent("cccc.incomplete")
+            try Data().write(to: unfinished)
+            let running = try cache.catalog(name)
+            #expect(running.models.map(\.model) == [first.path])
+            #expect(running.warnings.first?.contains("a/Model stays at version aaaa") == true)
+            #expect(running.warnings.first?.contains("bbbb has no chat_template.jinja") == true)
+            // A daemon that already uses the new version does not go back to the old one.
+            #expect(
+                try ModelCatalog(cache.configuration(name), replacing: started).models.map(\.model) == [second.path])
+
+            // Between two files, no download is visible. The running daemon still waits for the last file.
+            try FileManager.default.removeItem(at: unfinished)
+            for file in small {
+                let waiting = try ModelCatalog(cache.configuration(name), replacing: running)
+                #expect(waiting.models.map(\.model) == [first.path], "\(file)")
+                try Data("{}".utf8).write(to: second.appendingPathComponent(file))
+            }
+            let complete = try ModelCatalog(cache.configuration(name), replacing: running)
+            #expect(complete.models.map(\.model) == [second.path])
+            #expect(complete.warnings.isEmpty)
+            try FileManager.default.removeItem(at: second)
+        }
+    }
+
+    /// A publisher can move the template to another file. The new `tokenizer_config.json` then arrives without it, and the version has no template until the other file is there.
+    @Test func aMovedTemplateIsWaitedFor() throws {
+        let cache = try FakeCache()
+        defer { cache.remove() }
+        let files = FakeCache.wholeModel + ["tokenizer_config.json"]
+        let first = try cache.addSnapshot("a/Model", commit: "aaaa", files: files)
+        let configuration = first.appendingPathComponent("tokenizer_config.json")
+        try FileManager.default.removeItem(at: configuration)
+        try Data(#"{"chat_template":"text"}"#.utf8).write(to: configuration)
+        let running = try cache.catalog()
+        let second = try cache.addSnapshot("a/Model", commit: "bbbb", files: files, changed: 1)
+        let waiting = try ModelCatalog(cache.configuration(), replacing: running)
+        #expect(waiting.models.map(\.model) == [first.path])
+        #expect(waiting.warnings.first?.contains("has no chat template") == true)
+        try Data("text".utf8).write(to: second.appendingPathComponent("chat_template.jinja"))
+        #expect(
+            try ModelCatalog(cache.configuration(), replacing: running).models.map(\.model) == [second.path])
+    }
+
+    /// A draft model that the settings name follows the same rule as the model itself.
+    @Test func aDraftModelWaitsToo() throws {
+        let cache = try FakeCache()
+        defer { cache.remove() }
+        try cache.addSnapshot("a/Model")
+        let weights = ["config.json", "model.safetensors"]
+        let first = try cache.addSnapshot(
+            "a/Draft", commit: "aaaa", files: weights + ["tokenizer_config.json"], type: "draft")
+        let settings = "[models.\"a/Model\"]\ndraft_model = \"a/Draft\""
+        let running = try cache.catalog(settings)
+        try cache.addSnapshot("a/Draft", commit: "bbbb", files: weights, type: "draft", changed: 1)
+        let waiting = try ModelCatalog(cache.configuration(settings), replacing: running)
+        #expect(waiting.models.map(\.draftModel) == [first.path])
+        #expect(waiting.warnings.first?.contains("a/Draft stays at version aaaa") == true)
+    }
+
     /// The name comes from the cache entry, because the path of a snapshot ends in a commit.
     @Test func readsNamesFromPathsAndSettings() {
         let snapshot = "/cache/models--owner--Some-Model/snapshots/0123abcd"

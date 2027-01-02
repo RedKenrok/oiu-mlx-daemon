@@ -386,6 +386,7 @@ private final class RecordingResponseTransport: ResponseTransport, @unchecked Se
                 // Model switch persists the current model within `switchWriteBudget` before loading the next.
                 var secondModel = server.catalog.models[0]
                 secondModel.modelID = "Beta"
+                secondModel.model = root.appendingPathComponent("Beta").path
                 _ = try await host.loadHosted(for: secondModel)
             }
             let elapsed = started.duration(to: .now).secondsDouble

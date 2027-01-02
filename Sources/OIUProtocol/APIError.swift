@@ -42,6 +42,11 @@ public struct APIError: Error, Equatable, CustomStringConvertible {
             status: 404, type: "invalid_request_error", code: "model_not_found", message: "Unknown model: \(model)")
     }
 
+    /// A 404 error for every model name after the last model is gone. The reason names local folders, so only the log and `oiu doctor` show it.
+    public static let noModels = APIError(
+        status: 404, type: "invalid_request_error", code: "model_not_found",
+        message: "The daemon has no models to serve now. Run `oiu doctor` on its Mac to see the reason.")
+
     /// Returns a 400 error for a short model name that more than one owner uses, with the full names to choose from.
     public static func ambiguousModel(_ model: String, names: [String]) -> APIError {
         APIError(

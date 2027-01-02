@@ -54,12 +54,14 @@ public enum CacheDirectorySupport {
     public static let diskCacheFormat = 2
     /// Size of each content sample hashed from safetensors weight files.
     public static let weightSampleBytes = 64 * 1024
+    /// Size of the sample from the middle of each tensor.
+    static let tensorSampleBytes = 4 * 1024
     /// Maximum safetensors header size hashed into the model fingerprint.
     public static let maxHeaderBytes = 16 * 1024 * 1024
 
     /// Semantic model files that change the meaning of cached activations (unrelated files such as
     /// `README.md` or `LICENSE` are intentionally excluded).
-    private static let semanticModelFiles: Set<String> = [
+    static let semanticModelFiles: Set<String> = [
         "config.json",
         "tokenizer.json",
         "tokenizer_config.json",
@@ -169,17 +171,19 @@ public enum CacheDirectorySupport {
         }
     }
 
-    /// Hashes the safetensors header and up to three 64 KB samples (start, middle, end) of a weight file.
+    /// Hashes the safetensors header, up to three 64 KB samples (start, middle, end) and a small sample of each tensor of a weight file. Two versions of a model can differ in a few tensors only, and the samples of the file alone would miss those.
     private static func hashWeightSamples(url: URL, size: Int, into hasher: inout SHA256) throws {
         guard size > 0 else { return }
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        var tensorSamples: [(offset: UInt64, size: Int)] = []
         if let lengthData = try handle.read(upToCount: 8), lengthData.count == 8 {
             hasher.update(data: lengthData)
             let headerLength = lengthData.withUnsafeBytes { $0.loadUnaligned(as: UInt64.self).littleEndian }
             let boundedHeader = Int(min(headerLength, UInt64(maxHeaderBytes)))
             if boundedHeader > 0, let headerData = try handle.read(upToCount: boundedHeader) {
                 hasher.update(data: headerData)
+                tensorSamples = Self.tensorSamples(header: headerData, fileSize: size)
             }
         }
         let sampleSize = min(weightSampleBytes, size)
@@ -189,12 +193,26 @@ public enum CacheDirectorySupport {
             } else {
                 [0, UInt64((size - sampleSize) / 2), UInt64(size - sampleSize)]
             }
-        for offset in offsets {
+        for (offset, count) in offsets.map({ ($0, sampleSize) }) + tensorSamples {
             try handle.seek(toOffset: offset)
-            if let sample = try handle.read(upToCount: sampleSize) {
+            if let sample = try handle.read(upToCount: count) {
                 hasher.update(data: sample)
             }
         }
+    }
+
+    /// The places of a sample from the middle of each tensor that `header` describes, in the order of the file. A damaged header can hold any numbers, so a tensor outside the file has no sample.
+    private static func tensorSamples(header: Data, fileSize: Int) -> [(offset: UInt64, size: Int)] {
+        let tensors = (try? JSONSerialization.jsonObject(with: header)) as? [String: Any] ?? [:]
+        let dataStart = 8 + header.count
+        return tensors.values.compactMap { tensor -> (offset: UInt64, size: Int)? in
+            guard let range = (tensor as? [String: Any])?["data_offsets"] as? [Int], range.count == 2,
+                range[0] >= 0, range[1] > range[0], range[1] <= fileSize - dataStart
+            else { return nil }
+            let size = min(tensorSampleBytes, range[1] - range[0])
+            return (UInt64(dataStart + range[0] + (range[1] - range[0] - size) / 2), size)
+        }
+        .sorted { ($0.offset, $0.size) < ($1.offset, $1.size) }
     }
 }
 

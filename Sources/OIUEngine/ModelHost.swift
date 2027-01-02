@@ -101,6 +101,7 @@ public actor ModelHost {
     private var expertMemoryHandler: (@Sendable (ExpertMemoryStatus?) -> Void)?
     /// Gets the bytes that `persist` wrote.
     private var diskIOHandler: (@Sendable (DiskIOStats) -> Void)?
+    /// The name of the loaded chat model for people. A name can move to another checkpoint while the daemon runs, so every comparison uses the path of the checkpoint instead.
     private var identifier: String?
     private var loadedConfiguration: Configuration?
     /// The models as the last reload left them. A request can bring older settings, when it started before that reload.
@@ -110,7 +111,9 @@ public actor ModelHost {
     private var embeddingIdentifier: String?
     private var embeddingConfiguration: Configuration?
     private var embeddingLastActive: ContinuousClock.Instant?
-    private var prepared: (identifier: String, renderer: PromptRenderer)?
+    /// The renderer of a model that waits for its turn, with the path of its checkpoint.
+    private var prepared: (path: String, renderer: PromptRenderer)?
+    /// The renderers that are still loading, by the path of the checkpoint.
     private var loading: [String: Task<PromptRenderer, Error>] = [:]
     /// Sole owner of process-wide MLX limits (`Memory.memoryLimit`, `Memory.cacheLimit`, wired ticket).
     private let mlxSettings: MLXProcessSettings
@@ -181,6 +184,19 @@ public actor ModelHost {
     /// The embedding model that is loaded now, if any.
     public var loadedEmbeddingModel: String? { embeddingIdentifier }
 
+    /// Whether the checkpoint of `model` is the loaded chat model, also when it was loaded under another name.
+    public func hasLoaded(_ model: Configuration) -> Bool { engine(for: model) != nil }
+
+    /// Whether the checkpoint of `model` is the loaded embedding model, also when it was loaded under another name.
+    public func hasLoadedEmbedding(_ model: Configuration) -> Bool {
+        currentEmbedding != nil && embeddingConfiguration?.model == model.model
+    }
+
+    /// The loaded engine when it runs the checkpoint of `model`, or nil otherwise.
+    private func engine(for model: Configuration) -> (any HostedEngine)? {
+        loadedConfiguration?.model == model.model ? current : nil
+    }
+
     /// True when either a chat model or an embedding model currently holds weights in memory.
     public var hasAnyLoadedModel: Bool { current != nil || currentEmbedding != nil }
 
@@ -211,10 +227,10 @@ public actor ModelHost {
 
     /// Preparing a waiting request must never evict a running model.
     public func renderer(for model: Configuration) async throws -> PromptRenderer {
-        if identifier == model.resolvedModelID, let current { return current.renderer }
-        if let prepared, prepared.identifier == model.resolvedModelID { return prepared.renderer }
+        if let engine = engine(for: model) { return engine.renderer }
+        if let prepared, prepared.path == model.model { return prepared.renderer }
         // Parallel clients often request the same new model before its tokenizer has finished loading.
-        if let pending = loading[model.resolvedModelID] { return try await pending.value }
+        if let pending = loading[model.model] { return try await pending.value }
         let pending = Task {
             let directory = URL(fileURLWithPath: model.model)
             let cacheDirectory = URL(fileURLWithPath: model.cacheDirectory)
@@ -224,10 +240,10 @@ public actor ModelHost {
                 modelDirectory: directory, tokenizer: tokenizer, chatTemplate: model.chatTemplate,
                 modelName: model.resolvedModelID, settingsName: model.settingsName, cacheDirectory: cacheDirectory)
         }
-        loading[model.resolvedModelID] = pending
-        defer { loading[model.resolvedModelID] = nil }
+        loading[model.model] = pending
+        defer { loading[model.model] = nil }
         let renderer = try await pending.value
-        prepared = (model.resolvedModelID, renderer)
+        prepared = (model.model, renderer)
         return renderer
     }
 
@@ -235,12 +251,15 @@ public actor ModelHost {
     public func loadHosted(for model: Configuration) async throws -> any HostedEngine {
         try Task.checkCancellation()
         if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
-        if identifier == model.resolvedModelID, let current { return current }
+        if let engine = engine(for: model) {
+            identifier = model.resolvedModelID
+            return engine
+        }
         if current != nil { await unloadChatModelOnly(until: .now.advanced(by: switchWriteBudget)) }
         try Task.checkCancellation()
         if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
         let started: ContinuousClock.Instant = .now
-        let renderer = prepared?.identifier == model.resolvedModelID ? prepared?.renderer : nil
+        let renderer = prepared?.path == model.model ? prepared?.renderer : nil
         let baseline = mlxSettings.baselineMemoryLimit
         let loaded: any HostedEngine
         do {
@@ -255,7 +274,7 @@ public actor ModelHost {
             throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure
         }
         await mlxSettings.applyBackedTablesLimit(backedTableBytes: loaded.backedTableBytes)
-        if prepared?.identifier == model.resolvedModelID { prepared = nil }
+        if prepared?.path == model.model { prepared = nil }
         identifier = model.resolvedModelID
         loadedConfiguration = model
         current = loaded
@@ -295,7 +314,7 @@ public actor ModelHost {
         onStart: (@Sendable () -> Void)?, onFinish: (@Sendable (DiskIOStats) -> Void)?
     ) async {
         guard let engine = current, var model = loadedConfiguration,
-            let reloaded = reloadedCatalog?.models.first(where: { $0.resolvedModelID == model.resolvedModelID }),
+            let reloaded = reloadedCatalog?.models.first(where: { $0.model == model.model }),
             (reloaded.memoryCache, reloaded.diskCache) != (model.memoryCache, model.diskCache)
         else { return }
         model.memoryCache = reloaded.memoryCache
@@ -320,7 +339,8 @@ public actor ModelHost {
     public func loadEmbedding(for model: Configuration) async throws -> any HostedEmbeddingEngine {
         try Task.checkCancellation()
         if let reason = stopReason { throw reason == .shuttingDown ? APIError.shuttingDown : APIError.memoryPressure }
-        if embeddingIdentifier == model.resolvedModelID, let currentEmbedding {
+        if let currentEmbedding, hasLoadedEmbedding(model) {
+            embeddingIdentifier = model.resolvedModelID
             embeddingLastActive = .now
             return currentEmbedding
         }
@@ -484,14 +504,14 @@ public actor ModelHost {
     public func checkMemory(for model: Configuration, prompt: RenderedPrompt, key: String?, memoryGuard: MemoryGuard)
         async throws
     {
-        guard identifier == model.resolvedModelID, let current else { return }
-        try await current.checkMemory(for: prompt, key: key, memoryGuard: memoryGuard)
+        guard let engine = engine(for: model) else { return }
+        try await engine.checkMemory(for: prompt, key: key, memoryGuard: memoryGuard)
     }
 
     /// Computes the cache reuse and memory plan for `prompt` when `model` is currently loaded.
     public func memoryPlan(for model: Configuration, prompt: RenderedPrompt, key: String?) async -> PromptCache.Plan? {
-        guard identifier == model.resolvedModelID, let current else { return nil }
-        return await current.memoryPlan(for: prompt, key: key)
+        guard let engine = engine(for: model) else { return nil }
+        return await engine.memoryPlan(for: prompt, key: key)
     }
 
     /// Waits for any background n-gram page prefetch batch to finish before releasing a model,
@@ -504,7 +524,6 @@ public actor ModelHost {
 
     /// The memory estimate inputs of the loaded model, or nil when another model is loaded.
     public func memoryFacts(for model: Configuration) -> MemoryFacts? {
-        guard identifier == model.resolvedModelID, let current else { return nil }
-        return current.currentMemoryFacts
+        return engine(for: model)?.currentMemoryFacts
     }
 }

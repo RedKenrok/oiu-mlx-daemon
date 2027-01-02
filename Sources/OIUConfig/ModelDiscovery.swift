@@ -64,6 +64,8 @@ public struct DiscoveredModel: Sendable {
     public let name: CheckpointName
     /// Why oiu does not serve it, in a few words, or nil when it does.
     public let skipReason: String?
+    /// Why oiu keeps an older version of it, for the log and `oiu doctor`, or nil when it uses the newest one.
+    var versionWarning: String?
 }
 
 /// Finds the checkpoints in a folder that holds entries of the Hugging Face cache, plain checkpoint folders, or both. It reads no weights.
@@ -71,20 +73,27 @@ public enum ModelDiscovery {
     /// How the cache names the folder of a model. Datasets and spaces have other prefixes.
     static let cacheEntryPrefix = "models--"
 
-    /// Every checkpoint in `directory`, sorted by name, with the reason for each one that oiu cannot serve.
-    public static func models(in directory: String) throws -> [DiscoveredModel] {
+    /// Whether the folder `name` is an entry of the cache that never holds a model.
+    static func isDatasetOrSpace(_ name: String) -> Bool { name.hasPrefix("datasets--") || name.hasPrefix("spaces--") }
+
+    /// Every checkpoint in `directory`, sorted by name, with the reason for each one that oiu cannot serve. `versionsInUse` holds the folders of the versions that a running daemon uses.
+    public static func models(in directory: String, versionsInUse: Set<String> = []) throws -> [DiscoveredModel] {
         let root = URL(fileURLWithPath: directory)
         // The function that takes a path also reads a folder behind a symbolic link, which is common for a cache on another disk.
-        let names = try FileManager.default.contentsOfDirectory(atPath: root.path).filter { !$0.hasPrefix(".") }
+        let names = try FileManager.default.contentsOfDirectory(atPath: root.path)
+            .filter { !$0.hasPrefix(".") && !isDatasetOrSpace($0) }
         var found = names.compactMap { folderName -> DiscoveredModel? in
             let folder = root.appendingPathComponent(folderName)
             guard let name = CheckpointName(cacheEntry: folderName) else {
                 return plainFolder(folder)
             }
-            guard let snapshot = snapshot(of: folder, needsTokenizer: true) else { return nil }
+            guard let snapshot = snapshot(of: folder, needsTokenizer: true, versionsInUse: versionsInUse) else {
+                return nil
+            }
             return DiscoveredModel(
                 path: snapshot.folder.path, name: name,
-                skipReason: skipReason(for: snapshot.folder, missingPart: snapshot.missingPart))
+                skipReason: skipReason(for: snapshot.folder, missingPart: snapshot.missingPart),
+                versionWarning: snapshot.warning.map { "\(name.fullName) \($0)" })
         }
         found.sort { ($0.name.shortName, $0.name.fullName) < ($1.name.shortName, $1.name.fullName) }
         return found
@@ -102,8 +111,10 @@ public enum ModelDiscovery {
 
     /// The folder of the checkpoint `name` in `directory`, for a setting that names a model instead of a path.
     ///
-    /// A draft model often has no tokenizer, because it uses the one of the large model. So `needsTokenizer` is false for it.
-    static func folder(of name: CheckpointName, in directory: String, needsTokenizer: Bool) throws -> URL {
+    /// A draft model often has no tokenizer, because it uses the one of the large model. So `needsTokenizer` is false for it. The warning says why oiu keeps an older version, as in `DiscoveredModel`.
+    static func folder(
+        of name: CheckpointName, in directory: String, needsTokenizer: Bool, versionsInUse: Set<String> = []
+    ) throws -> (folder: URL, warning: String?) {
         let wanted = cacheEntryPrefix + name.fullName.replacingOccurrences(of: "/", with: "--")
         let folderNames = (try? FileManager.default.contentsOfDirectory(atPath: directory)) ?? []
         // The path must hold the name as it is on the disk, also when the user typed it in another case. The settings table and the calibration record have that name.
@@ -111,20 +122,27 @@ public enum ModelDiscovery {
             folderNames.first { $0 == wanted }
             ?? folderNames.sorted().first { $0.lowercased() == wanted.lowercased() }
         let entry = folderName.map { URL(fileURLWithPath: directory).appendingPathComponent($0) }
-        guard let snapshot = entry.flatMap({ snapshot(of: $0, needsTokenizer: needsTokenizer) }) else {
+        let found = entry.flatMap {
+            snapshot(of: $0, needsTokenizer: needsTokenizer, versionsInUse: versionsInUse)
+        }
+        guard let snapshot = found else {
             throw ConfigurationError(
                 message: "no model \(name.fullName) in \(directory). Start the value with ./ if it is a path")
         }
         if let missing = snapshot.missingPart {
             throw ConfigurationError(message: "cannot use \(name.fullName) in \(directory): \(missing)")
         }
-        return snapshot.folder
+        return (snapshot.folder, snapshot.warning.map { "\(name.fullName) \($0)" })
     }
 
     /// The version of a cache entry to use, with what it lacks, or nil when the entry has none, which is normal for an entry with only `refs/`.
     ///
     /// That is the snapshot that `refs/main` names when it is complete. Otherwise it is the complete snapshot that changed last, so that an update that is still downloading does not hide the version that works. Without a complete one, the same order gives the snapshot that explains what is missing.
-    private static func snapshot(of entry: URL, needsTokenizer: Bool) -> (folder: URL, missingPart: String?)? {
+    ///
+    /// The Hugging Face tools link weights that did not change at once, so a version can have all its weights while its template is still on the way. Nothing in the cache says that a download has ended. So a version that lacks a small file of the previous version waits, and the warning says so. It waits while the daemon that uses the previous version runs, and otherwise while a file for the entry is unfinished.
+    private static func snapshot(
+        of entry: URL, needsTokenizer: Bool, versionsInUse: Set<String>
+    ) -> (folder: URL, missingPart: String?, warning: String?)? {
         let manager = FileManager.default
         let root = entry.appendingPathComponent("snapshots")
         let names = ((try? manager.contentsOfDirectory(atPath: root.path)) ?? []).filter { !$0.hasPrefix(".") }
@@ -140,12 +158,47 @@ public enum ModelDiscovery {
                 ($0.name == current ? 1 : 0, $0.changed, $0.name) > ($1.name == current ? 1 : 0, $1.changed, $1.name)
             }
             .map { root.appendingPathComponent($0.name) }
-        var incomplete: (folder: URL, missingPart: String?)?
+        var complete: [URL] = []
+        var incomplete: (folder: URL, missingPart: String?, warning: String?)?
         for folder in newestFirst {
-            guard let missing = missingPart(of: folder, needsTokenizer: needsTokenizer) else { return (folder, nil) }
-            incomplete = incomplete ?? (folder, missing)
+            if let missing = missingPart(of: folder, needsTokenizer: needsTokenizer) {
+                incomplete = incomplete ?? (folder, missing, nil)
+            } else {
+                complete.append(folder)
+            }
         }
-        return incomplete
+        guard let newest = complete.first else { return incomplete }
+        guard !versionsInUse.contains(newest.path),
+            let previous = complete.first(where: { versionsInUse.contains($0.path) })
+                ?? (isDownloading(snapshot: newest) ? complete.dropFirst().first : nil),
+            let missing = missingSmallFile(of: newest, comparedWith: previous)
+        else { return (newest, nil, nil) }
+        let advice =
+            isDownloading(snapshot: newest)
+            ? "Finish the download, or remove its unfinished files with hf cache prune"
+            : "If the download has ended, run oiu reload to use the new version"
+        let warning =
+            "stays at version \(previous.lastPathComponent.prefix(8)), because version \(newest.lastPathComponent.prefix(8)) has no \(missing). \(advice)"
+        return (previous, nil, warning)
+    }
+
+    /// The small files of a checkpoint that change the prompts or the answers. `missingPart` covers `config.json` and the weights with their index.
+    private static let smallFiles =
+        CacheDirectorySupport.semanticModelFiles.subtracting(["config.json", "model.safetensors.index.json"]).sorted()
+        + [ChatTemplateLookup.compatibilityPath]
+
+    /// The first small file that `previous` has and `folder` does not have, or nil. A template can move to another file, so a version without any template lacks one too.
+    private static func missingSmallFile(of folder: URL, comparedWith previous: URL) -> String? {
+        /// Whether `name` is in the checkpoint, also behind a symbolic link.
+        func exists(_ name: String, in checkpoint: URL) -> Bool {
+            FileManager.default.fileExists(atPath: checkpoint.appendingPathComponent(name).path)
+        }
+        /// Whether the checkpoint has a template in one of the places where oiu looks.
+        func hasTemplate(_ checkpoint: URL) -> Bool {
+            (try? ChatTemplateLookup.find(in: checkpoint, configuredPath: nil)) != nil
+        }
+        return smallFiles.first { exists($0, in: previous) && !exists($0, in: folder) }
+            ?? (hasTemplate(previous) && !hasTemplate(folder) ? "chat template" : nil)
     }
 
     /// Why oiu does not serve the checkpoint in `folder`, which lacks `missingPart`, or nil when it can.

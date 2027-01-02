@@ -10,15 +10,33 @@ public struct ModelCatalog: Sendable {
     public let ambiguousNames: [String: [String]]
     /// The `[models."NAME"]` tables that apply to no model, each with the reason. The user did not cause this when the folder is a cache that other programs share, so it does not stop the daemon.
     public let unappliedTables: [String: String]
+    /// The state of the folder just before the scan, or nil when the settings name the path of one model.
+    public let directoryState: ModelsDirectoryState?
+    /// Why the catalog has no models, or nil when it has some. Only a scan of a running daemon gives an empty catalog.
+    public let emptyReason: String?
+    /// The capabilities of each model by the path of its checkpoint.
     private let modelCapabilities: [String: ModelCapabilities]
 
     /// Finds the models, applies their settings and decides which names lead to them.
-    public init(_ configuration: Configuration) throws {
+    ///
+    /// A running daemon passes its `previous` catalog when it scans again. The new one then keeps to the versions in use as `ModelDiscovery` describes, and it is empty when no model is left. A folder that cannot be read is an error, because its disk can come back. Without `previous`, a folder without models is an error too.
+    public init(_ configuration: Configuration, replacing previous: ModelCatalog? = nil) throws {
+        // Read before the scan, so that a change during the scan shows up at the next comparison.
+        directoryState = Self.directoryState(for: configuration)
         var resolvedModels: [Configuration] = []
         var skipped: [DiscoveredModel] = []
         var unappliedTables: [String: String] = [:]
+        var emptyReason: String?
+        if previous != nil, let directory = Self.searchedDirectory(for: configuration) {
+            do {
+                _ = try FileManager.default.contentsOfDirectory(atPath: directory)
+            } catch {
+                throw ConfigurationError(message: "cannot read \(directory): \(error.localizedDescription)")
+            }
+        }
+        let versionsInUse = Set(previous?.models.flatMap { [$0.model, $0.draftModel].compactMap { $0 } } ?? [])
         if let path = configuration.modelsDirectory {
-            guard let discovered = try? ModelDiscovery.models(in: path) else { throw Self.nothingFound(in: path) }
+            let discovered = (try? ModelDiscovery.models(in: path, versionsInUse: versionsInUse)) ?? []
             skipped = discovered.filter { $0.skipReason != nil }
             let usable = discovered.filter { $0.skipReason == nil }
             let assigned = try Self.assignTables(
@@ -28,29 +46,59 @@ public struct ModelCatalog: Sendable {
                 var model = configuration
                 model.model = found.path
                 model.modelsDirectory = nil
+                model.warnings += [found.versionWarning].compactMap { $0 }
                 resolvedModels.append(
                     try Self.configure(
-                        model, folder: URL(fileURLWithPath: found.path), name: found.name, table: table))
+                        model, folder: URL(fileURLWithPath: found.path), name: found.name, table: table,
+                        versionsInUse: versionsInUse))
             }
-            guard !resolvedModels.isEmpty else { throw Self.nothingFound(in: path, skipped: skipped) }
+            if resolvedModels.isEmpty {
+                let error = Self.nothingFound(in: path, skipped: skipped)
+                guard previous != nil else { throw error }
+                emptyReason = error.message
+            }
         } else {
             var model = configuration
             if let name = CheckpointName(setting: configuration.model) {
-                model.model = try ModelDiscovery.folder(
-                    of: name, in: configuration.searchDirectory, needsTokenizer: true
-                ).path
+                do {
+                    let version = try ModelDiscovery.folder(
+                        of: name, in: configuration.searchDirectory, needsTokenizer: true,
+                        versionsInUse: versionsInUse)
+                    model.model = version.folder.path
+                    model.warnings += [version.warning].compactMap { $0 }
+                } catch let error as ConfigurationError where previous != nil {
+                    emptyReason = error.message
+                }
             }
-            resolvedModels = [try Self.configure(model, folder: URL(fileURLWithPath: model.model))]
+            if emptyReason == nil {
+                resolvedModels = [
+                    try Self.configure(
+                        model, folder: URL(fileURLWithPath: model.model), versionsInUse: versionsInUse)
+                ]
+            }
         }
+        self.emptyReason = emptyReason
         ambiguousNames = try Self.assignNames(to: &resolvedModels)
         models = resolvedModels
         self.skipped = skipped
         self.unappliedTables = unappliedTables
         var capabilitiesMap: [String: ModelCapabilities] = [:]
         for model in resolvedModels {
-            capabilitiesMap[model.resolvedModelID] = Self.capabilities(for: model)
+            capabilitiesMap[model.model] = Self.capabilities(for: model)
         }
         modelCapabilities = capabilitiesMap
+    }
+
+    /// The present state of the folder in which `configuration` looks for models, or nil when it names the path of one model.
+    public static func directoryState(for configuration: Configuration) -> ModelsDirectoryState? {
+        searchedDirectory(for: configuration).map { ModelsDirectoryState(directory: $0) }
+    }
+
+    /// The folder in which `configuration` looks for models, or nil when it names the path of one model.
+    private static func searchedDirectory(for configuration: Configuration) -> String? {
+        if let directory = configuration.modelsDirectory { return directory }
+        // A model that is selected by its name can get a new version too.
+        return CheckpointName(setting: configuration.model) == nil ? nil : configuration.searchDirectory
     }
 
     /// The settings for one model, from its `[models."NAME"]` tables.
@@ -162,7 +210,7 @@ public struct ModelCatalog: Sendable {
 
     /// Returns the cached startup capabilities snapshot for `model`.
     public func capabilities(for model: Configuration) -> ModelCapabilities {
-        modelCapabilities[model.resolvedModelID] ?? Self.capabilities(for: model)
+        modelCapabilities[model.model] ?? Self.capabilities(for: model)
     }
 
     /// One warning for each `memory_cache` that is larger than the memory of this Mac, because older conversations could then push everything else out of memory.
@@ -196,17 +244,20 @@ public struct ModelCatalog: Sendable {
     }
 
     /// Applies the tables in `base` to the checkpoint in `folder`, for a model that the user selected by its path or name.
-    public static func configure(_ base: Configuration, folder: URL) throws -> Configuration {
+    public static func configure(
+        _ base: Configuration, folder: URL, versionsInUse: Set<String> = []
+    ) throws -> Configuration {
         let name = CheckpointName(path: folder.path)
         let table = try SettingsTable(
             name: name, full: base.profiles[name.fullName],
             short: name.owner == nil ? nil : base.profiles[name.shortName])
-        return try configure(base, folder: folder, name: name, table: table)
+        return try configure(base, folder: folder, name: name, table: table, versionsInUse: versionsInUse)
     }
 
     /// Apply the checkpoint's profile, cap the context window and record where each value came from.
     private static func configure(
-        _ base: Configuration, folder: URL, name checkpointName: CheckpointName, table: SettingsTable
+        _ base: Configuration, folder: URL, name checkpointName: CheckpointName, table: SettingsTable,
+        versionsInUse: Set<String>
     ) throws -> Configuration {
         var model = base
         model.checkpointName = checkpointName
@@ -228,10 +279,14 @@ public struct ModelCatalog: Sendable {
         }
         if let draftPath = settings["draft_model"] {
             do {
-                model.draftModel =
-                    try CheckpointName(setting: draftPath).map {
-                        try ModelDiscovery.folder(of: $0, in: base.searchDirectory, needsTokenizer: false).path
-                    } ?? Configuration.expand(draftPath)
+                if let name = CheckpointName(setting: draftPath) {
+                    let version = try ModelDiscovery.folder(
+                        of: name, in: base.searchDirectory, needsTokenizer: false, versionsInUse: versionsInUse)
+                    model.draftModel = version.folder.path
+                    model.warnings += [version.warning].compactMap { $0 }
+                } else {
+                    model.draftModel = Configuration.expand(draftPath)
+                }
                 model.sources["draft_model"] = "profile"
             } catch {
                 // The model also works without its draft model, which another program can remove from a shared cache.

@@ -246,8 +246,8 @@ public final class DiskCache {
     /// Computes a meaning-based fingerprint of the model files without hashing modification times or
     /// unrelated files such as `README.md`.
     ///
-    /// Weight files (`.safetensors`) are hashed by name, size, safetensors header, and three 64 KB
-    /// content samples. Config, tokenizer, template, and vision processor files are hashed in full.
+    /// Weight files (`.safetensors`) are hashed by name, size, safetensors header, three 64 KB
+    /// content samples and 4 KB of each tensor. Config, tokenizer, template, and vision processor files are hashed in full.
     /// Active drafter directories, auxiliary MTP files, the use of the checkpoint's own head, external chat templates, KV cache bit width,
     /// and the checksum of the vendor code that the model's family can use are included, so a change
     /// in that code starts a clean disk cache.
