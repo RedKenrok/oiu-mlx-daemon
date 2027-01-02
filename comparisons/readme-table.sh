@@ -4,7 +4,7 @@
 # Usage: comparisons/readme-table.sh all [ROUNDS] | speed [ROUNDS] | answers | context | table
 #   all      builds both programs, runs everything below, and writes the section to table.md
 #   speed    runs every row once per round with readme-bench.sh (default 2 rounds), one row after another
-#   answers  compares the predictions of the optimised settings with those of the default settings
+#   answers  compares the predictions of the two rows of oiu
 #   context  finds the longest prompt that gets an answer, once per row
 #   table    prints the section from the results so far
 #
@@ -40,7 +40,7 @@ heading_of() {
     case $1 in
     qwen4) echo "**Qwen4-35B-A3B** (mixture of experts, fits in memory, drafts with its own MTP head)" ;;
     muse) echo "**Muse Glimmer 1.5 30B** (dense, fits in memory, drafts with Meta's draft model)" ;;
-    mistral) echo "**Mistral 5 Nano 95B** (mixture of experts, larger than the memory, no draft model)" ;;
+    mistral) echo "**Mistral 5 Nano 95B** (mixture of experts, larger than the memory, draft head off)" ;;
     esac
 }
 
@@ -78,11 +78,11 @@ run_row() { # MODEL ROW speed|context
     program=oiu
     case $2 in omlx*) program=omlx ;; esac
     if [ "$3" = context ]; then
-        # Longer than any prompt that is tried, so that only the memory decides.
+        # The longest context that these models allow, so that only the memory decides.
         if [ "$program" = omlx ]; then
-            settings=$(printf '%s' "$settings" | jq -c '. + {max_context_window: 300000}')
+            settings=$(printf '%s' "$settings" | jq -c '. + {max_context_window: 1048576}')
         else
-            settings=$(printf '%s\ncontext_window = 300000\n' "$settings")
+            settings=$(printf '%s\ncontext_window = 1048576\n' "$settings")
         fi
     fi
     keep=
@@ -98,7 +98,7 @@ run_rows() { # speed|context
     for model in $models; do for row in $(rows_of "$model"); do run_row "$model" "$row" "$1"; done; done
 }
 
-# Teacher forcing: both settings read the same prompt of 4,000 tokens and the same answer of 512 tokens, and the notes say how often they put the same token first. A third run with other prompt steps shows how much of the difference is only rounding.
+# Teacher forcing: both settings read the same prompt of 4,000 tokens and the same answer of 512 tokens, and the notes say how often they put another token first. A third run with other prompt steps shows how much of the difference is only rounding.
 compare_answers() {
     compare=comparisons/engine/.build/xcode/Build/Products/Release/oiu-compare
     [ -x "$compare" ] || { echo "build oiu-compare first (docs/technical/development.md)" >&2; exit 1; }
@@ -146,9 +146,9 @@ context_of() { # FILE
     jq -rs '[.[] | select(.metric == "context" and .fits)] | if length == 0 then "–" else max_by(.prompt_tokens) | "\(if .is_longest_try then "≥" else "≈" end)\(.prompt_tokens / 1000 | round)k tokens" end' "$1"
 }
 
-# Prints the share of answer tokens for which two runs put the same token first.
-agreement() { # FILE FILE
-    jq -rn --slurpfile a "$1" --slurpfile b "$2" '[$a[0].top_ids, $b[0].top_ids] | transpose | map(select(.[0][0] == .[1][0])) | length as $same | $same * 1000 / ($a[0].top_ids | length) | round / 10 | "\(.)%"'
+# Prints at how many places of the answer two runs put another token first, such as "8 of 512".
+changes() { # FILE FILE
+    jq -rn --slurpfile a "$1" --slurpfile b "$2" '[$a[0].top_ids, $b[0].top_ids] | transpose | "\(map(select(.[0][0] != .[1][0])) | length) of \(length)"'
 }
 
 # Prints the fewest and the most experts that oiu had in memory, as a share of all.
@@ -161,17 +161,17 @@ expert_shares() {
 print_section() {
     echo "## Performance"
     echo
-    echo "Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per second. The rows of oiu and oMLX without a note use settings that match as closely as possible: the same checkpoint, prompts read in 16 bits, a 16-bit cache, and the same way of drafting (guessing several tokens ahead). For oiu these are the defaults, apart from the draft model of Muse Glimmer. One difference remains: oiu also drafts by copying repeated text from the conversation, which helps with file edits. The long prompt has 31,600 to 35,000 tokens, depending on the model, and each speed is the mean of two runs."
+    echo "Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per second. The rows of oiu and oMLX without a note use settings that match as closely as possible: the same checkpoint, prompts read in 16 bits, a 16-bit cache, and the same way of drafting (guessing several tokens ahead). In oiu, the 16-bit cache of Qwen4 and Muse Glimmer and the draft model of Muse Glimmer are set by hand. On this Mac, the default for both is an 8-bit cache. One difference remains: oiu also drafts by copying repeated text from the conversation, which helps with file edits. The long prompt has 31,600 to 35,000 tokens, depending on the model, and each speed is the mean of two runs."
     for model in $models; do
         echo
         heading_of "$model"
         echo
-        echo "| Program | Answer | File edit | Prompt of 32k tokens | Next agent turn | Max. context | Memory |"
-        echo "|---|---|---|---|---|---|---|"
+        echo "| Program | Answer | File edit | Prompt of 32k tokens | Answer after it | Next agent turn | Max. context | Memory |"
+        echo "|---|---|---|---|---|---|---|---|"
         for row in $(rows_of "$model"); do
             case $row in matched) program=oiu ;; optimised) program="oiu, optimised <sup>[1]</sup>" ;; omlx) program=oMLX ;; omlx-optimised) program="oMLX, optimised <sup>[2]</sup>" ;; esac
             file="$out/$model-$row-speed.jsonl"
-            echo "| $program | $(middle "$file" decode story decode_tps "%.1f tps") | $(middle "$file" decode edit decode_tps "%.1f tps") | $(middle "$file" prefill long prefill_seconds "%.1fs") | $(middle "$file" agent_turn 2-test prefill_seconds "%.2fs") | $(context_of "$out/$model-$row-context.jsonl") | $(memory_of "$file") |"
+            echo "| $program | $(middle "$file" decode story decode_tps "%.1f tps") | $(middle "$file" decode edit decode_tps "%.1f tps") | $(middle "$file" prefill long prefill_seconds "%.1fs") | $(middle "$file" prefill long decode_tps "%.1f tps") | $(middle "$file" agent_turn 2-test prefill_seconds "%.2fs") | $(context_of "$out/$model-$row-context.jsonl") | $(memory_of "$file") |"
         done
         if [ "$model" = mistral ]; then
             echo
@@ -179,13 +179,13 @@ print_section() {
         fi
     done
     echo
-    echo "<sup>[1]</sup> Reads prompts in 8 bits (\`prefill_bits = 8\`), and stores the conversation in 8 bits (\`kv_bits = 8\`). The answers change a little:"
+    echo "<sup>[1]</sup> Reads prompts in 8 bits (\`prefill_bits = 8\`), and stores the conversation in 8 bits (\`kv_bits = 8\`). This changes the answers of oiu a little. To show how much, oiu reads the same text twice, with the settings of its two rows, and the list counts at how many places it expects another next token. These numbers do not compare oiu with oMLX, and do not say which token is better:"
     echo
     for model in $models; do
         results="$out/answers-$model"
         [ -s "$results/optimised.json" ] || continue
         case $model in qwen4) name=Qwen4 ;; *) name="Muse Glimmer" ;; esac
-        echo "- **$name** picks the same next token at $(agreement "$results/default.json" "$results/optimised.json") of the places. Only reading the prompt in shorter steps, with the default settings, gives $(agreement "$results/default.json" "$results/rounding.json")."
+        echo "- **$name** expects another token at $(changes "$results/default.json" "$results/optimised.json") places. Part of that is rounding: when only the length of the prompt steps changes, it is $(changes "$results/default.json" "$results/rounding.json")."
     done
     echo
     echo "<sup>[2]</sup> The same two choices in oMLX: \`a8_prefill_enabled\`, and \`turboquant_kv_enabled\` with the scheme \`affine8\` and 8 bits. oMLX keeps the last layer of the cache in 16 bits. How much its answers change was not measured."

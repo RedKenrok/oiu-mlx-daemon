@@ -320,10 +320,10 @@ footprint_json() {
     footprint -p "$server_pid" 2>/dev/null | grep "phys_footprint:" | head -1 | sed 's/^[[:space:]]*//' | jq -cR '{phys_footprint: .}' | grep . || echo '{}'
 }
 
-# Finds the longest prompt that gets an answer, in steps of 25,000 characters of source code. It doubles the length until a prompt fails, and then halves the gap. A prompt that makes swap grow by more than 2 GB counts as failed, as in `oiu calibrate`. Each try starts a new server, because a failed prompt can leave the old one in a bad state.
+# Finds the longest prompt that gets an answer, in steps of 25,000 characters of source code. It doubles the length until a prompt fails, and then halves the gap until it is one step, or 5% of a long prompt, because each try of a long prompt takes long. A prompt that makes swap grow by more than 2 GB counts as failed, as in `oiu calibrate`. Each try starts a new server, because a failed prompt can leave the old one in a bad state.
 measure_context() {
-    # 900,000 characters are about 260,000 tokens. Longer prompts would take most of an hour each on the slowest rows.
-    longest=900000; low=0; high=; size=100000
+    # 3,500,000 characters are a little less than the 1,048,576 tokens that the models allow.
+    longest=3500000; low=0; high=; size=100000
     while :; do
         start_server
         prepare_source_body 0 "$size" 64 "$work/context.json"
@@ -342,7 +342,7 @@ measure_context() {
         if [ -z "$high" ]; then
             size=$((size * 2)); [ "$size" -le "$longest" ] || size=$longest
         else
-            [ $((high - low)) -gt 25000 ] || break
+            [ $((high - low)) -gt 25000 ] && [ $(((high - low) * 20)) -gt "$low" ] || break
             size=$(((low + high) / 50000 * 25000))
         fi
     done
@@ -381,7 +381,8 @@ while [ "$run" -le "$runs" ]; do
     echo "=== $model / $program run $run/$runs ==="
     # Use a distinct source-text offset on every run so long prefill never hits a prefix cache.
     prefill_offset=$(( 2600000 + (run - 1) * 150000 ))
-    prepare_source_body "$prefill_offset" "$prefill_chars" 16 "$work/prefill-$run.json"
+    # The long answer shows how fast the model writes after a long prompt.
+    prepare_source_body "$prefill_offset" "$prefill_chars" 256 "$work/prefill-$run.json"
 
     start_server
 
