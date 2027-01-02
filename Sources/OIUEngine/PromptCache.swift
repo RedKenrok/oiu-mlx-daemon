@@ -155,6 +155,10 @@ public final class PromptCache {
         /// Preferred snapshot lengths to persist as SSD point files (stableStart, lastQueryEnd, resumeLength).
         /// When nil, all snapshots are persisted (used by direct cache unit tests).
         var persistentPointLengths: Set<Int>? = nil
+        /// The end of the system prompt and the tools, when the prompt has one.
+        var stableStart: Int?
+        /// Whether a second conversation has continued from `stableStart`.
+        var stableStartIsShared = false
         /// The MTP head's cache, or nil when the model drafts without one or the head cannot
         /// continue this entry. Without it, the next request drafts only copies.
         var drafter: Drafter?
@@ -401,11 +405,19 @@ public final class PromptCache {
             if let preferred = persistentPointLengths {
                 persistentPointLengths = preferred.filter { $0 <= length }
             }
+            forgetStableStart(after: length)
             states = states.filter { $0.key <= length }
             if drafter?.restore(to: length) == false { drafter = nil }
             #if !OIU_REQUIRED_PATCHES_ONLY
                 copyProposer?.trim(to: length)
             #endif
+        }
+
+        /// Forgets the end of the system prompt when it lies after `length`.
+        private func forgetStableStart(after length: Int) {
+            guard let stableStart, stableStart > length else { return }
+            self.stableStart = nil
+            stableStartIsShared = false
         }
 
         /// Drops the snapshots at other lengths. Every snapshot of a mixed model costs
@@ -456,6 +468,9 @@ public final class PromptCache {
             entry.snapshots = snapshots.filter { $0.length <= length }
             entry.writtenBlocks = writtenBlocks.filter { $0.end <= length }
             entry.persistentPointLengths = persistentPointLengths?.filter { $0 <= length }
+            entry.stableStart = stableStart
+            entry.stableStartIsShared = stableStartIsShared
+            entry.forgetStableStart(after: length)
             entry.drafter = drafter?.branch(at: length)
             entry.states = states.filter { $0.key <= length }
             #if !OIU_REQUIRED_PATCHES_ONLY
@@ -643,6 +658,8 @@ public final class PromptCache {
             entry.key = key ?? entry.key
             return Lease(entry: entry, reused: length, decision: .hit)
         }
+        // The source can be written before the conversation that starts here.
+        if length == entry.stableStart { entry.stableStartIsShared = true }
         let copy = entry.branch(at: length)
         copy.key = key
         copy.lastUse = clock
@@ -692,10 +709,10 @@ public final class PromptCache {
         }
         let dropped = entries.filter { candidate in !kept.contains { $0 === candidate } }
         entries = kept
-        if disk != nil {
-            // Writing takes a moment, so it waits until the response is out (see `writePending`).
-            pending += dropped
-        } else if !dropped.isEmpty {
+        // Writing takes a moment, so it waits until the response is out (see `writePending`).
+        let waiting = disk.map { disk in dropped.filter { $0.tokens.count >= disk.minimumTokens } } ?? []
+        pending += waiting
+        if waiting.count < dropped.count {
             // MLX keeps freed buffers for reuse. Freeing them gives the memory of the
             // dropped entries back to the system.
             Memory.clearCache()
@@ -1002,8 +1019,7 @@ public final class PromptCache {
         var written = 0
         for entry in ordered {
             if let deadline, ContinuousClock.now >= deadline { break }
-            write(entry, to: disk, deadline: deadline)
-            written += 1
+            if write(entry, to: disk, deadline: deadline) { written += 1 }
         }
         pending = []
         return written
@@ -1015,19 +1031,22 @@ public final class PromptCache {
         var written = 0
         for entry in list {
             if stop() { break }
-            write(entry, to: disk)
-            written += 1
+            if write(entry, to: disk) { written += 1 }
         }
         return written
     }
 
-    /// Writes one entry. A failure is logged and loses only that cache.
-    private func write(_ entry: Entry, to disk: DiskCache, deadline: ContinuousClock.Instant? = nil) {
+    /// Writes one entry, unless it is too short to be worth the space, and returns whether it did. A failure is logged and loses only that cache.
+    @discardableResult
+    private func write(_ entry: Entry, to disk: DiskCache, deadline: ContinuousClock.Instant? = nil) -> Bool {
+        guard entry.tokens.count >= disk.minimumTokens else { return false }
         do {
             try disk.write(entry, deadline: deadline)
+            return true
         } catch {
             // A failed write loses only a cache. The request it served has its answer.
             log("could not write a prompt cache to disk: \(error)")
+            return false
         }
     }
 

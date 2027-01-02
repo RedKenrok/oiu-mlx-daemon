@@ -42,15 +42,16 @@ extension EngineActor {
         }
     }
 
-    /// Puts three conversations of different text into the cache of `engine`.
+    /// Puts three conversations of different text into the cache of `engine`, each just long enough for the disk cache.
     private static func addConversations(to engine: Engine) async throws {
         try await engine.performForTesting { _, cache, _ in
-            for start in [100, 200, 300] {
+            let length = DiskCache.defaultMinimumTokens
+            for start in [10_000, 20_000, 30_000] {
                 let layer = KVCacheSimple()
-                let values = MLXArray.zeros([1, 1, 4, 8])
+                let values = MLXArray.zeros([1, 1, length, 8])
                 _ = layer.update(keys: values, values: values)
                 let entry = PromptCache.Entry(layers: [layer])
-                entry.tokens = Array(start..<(start + 4))
+                entry.tokens = Array(start..<(start + length))
                 entry.takeSnapshot()
                 entry.lastUse = start
                 cache.store(entry)

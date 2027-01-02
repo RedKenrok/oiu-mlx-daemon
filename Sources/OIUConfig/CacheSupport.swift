@@ -138,6 +138,11 @@ public enum CacheDirectorySupport {
         modelCode[family] ?? modelCode["all"] ?? "unknown"
     }
 
+    /// Names the cache format and the vendor code with which this build saves the prompts of a model of `family`. Caches with another name are of no use to it.
+    public static func codeName(forFamily family: String, modelCode: [String: String]? = nil) -> String {
+        "\(diskCacheFormat) \(codeKey(for: family, in: modelCode ?? BuildInfo.modelCode))"
+    }
+
     /// Hashes only semantic checkpoint files (weights by size/header/samples without mtimes, plus
     /// config/tokenizer/template/vision files in full). Ignores README and other non-model files.
     private static func hashSemanticDirectoryFiles(_ directory: URL, into hasher: inout SHA256) throws {

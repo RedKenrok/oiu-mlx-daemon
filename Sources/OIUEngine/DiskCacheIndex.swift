@@ -88,6 +88,7 @@ final class DiskCacheIndex {
             try execute("DROP TABLE IF EXISTS points;")
             try execute("DROP TABLE IF EXISTS blocks;")
             try execute("DROP TABLE IF EXISTS models;")
+            try execute("DROP TABLE IF EXISTS owners;")
             try execute("PRAGMA user_version = \(Self.schemaVersion);")
         }
         try execute(
@@ -129,6 +130,13 @@ final class DiskCacheIndex {
                 resumable_points TEXT NOT NULL,
                 last_use REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS owners (
+                name TEXT PRIMARY KEY,
+                fingerprint TEXT NOT NULL,
+                directory TEXT NOT NULL,
+                family TEXT NOT NULL,
+                code TEXT NOT NULL
+            );
             CREATE INDEX IF NOT EXISTS idx_conversations_model_first ON conversations (model, first_block_hash);
             CREATE INDEX IF NOT EXISTS idx_conversations_last_use ON conversations (last_use ASC);
             """)
@@ -144,6 +152,51 @@ final class DiskCacheIndex {
         } catch {
             try? execute("ROLLBACK;")
             throw error
+        }
+    }
+
+    /// Records that the model of `owner` now uses the caches of `fingerprint`, and no others.
+    func setOwner(_ owner: DiskCache.Owner, fingerprint: String) throws {
+        let statement = try prepare(
+            "INSERT OR REPLACE INTO owners (name, fingerprint, directory, family, code) VALUES (?, ?, ?, ?, ?);")
+        defer { sqlite3_finalize(statement) }
+        for (offset, value) in [owner.name, fingerprint, owner.modelDirectory, owner.family, owner.code].enumerated() {
+            bindText(statement, index: Int32(offset + 1), value: value)
+        }
+        try stepDone(statement)
+    }
+
+    /// The models that have used the disk cache, each with the fingerprint of its caches.
+    func owners() throws -> [(owner: DiskCache.Owner, fingerprint: String)] {
+        let statement = try prepare("SELECT name, fingerprint, directory, family, code FROM owners;")
+        defer { sqlite3_finalize(statement) }
+        var rows: [(owner: DiskCache.Owner, fingerprint: String)] = []
+        while sqlite3_step(statement) == SQLITE_ROW {
+            let owner = DiskCache.Owner(
+                name: columnText(statement, index: 0), modelDirectory: columnText(statement, index: 2),
+                family: columnText(statement, index: 3), code: columnText(statement, index: 4))
+            rows.append((owner: owner, fingerprint: columnText(statement, index: 1)))
+        }
+        return rows
+    }
+
+    /// Forgets the model called `name`.
+    func removeOwner(named name: String) throws {
+        let statement = try prepare("DELETE FROM owners WHERE name = ?;")
+        defer { sqlite3_finalize(statement) }
+        bindText(statement, index: 1, value: name)
+        try stepDone(statement)
+    }
+
+    /// Removes every row of the caches of `fingerprint`.
+    func removeModel(_ fingerprint: String) throws {
+        for (table, column) in [
+            ("conversations", "model"), ("points", "model"), ("blocks", "model"), ("models", "fingerprint"),
+        ] {
+            let statement = try prepare("DELETE FROM \(table) WHERE \(column) = ?;")
+            defer { sqlite3_finalize(statement) }
+            bindText(statement, index: 1, value: fingerprint)
+            try stepDone(statement)
         }
     }
 

@@ -27,6 +27,13 @@ import Testing
         let resumeLength = try #require(first.resumeLength)
         #expect(second.tokens.prefix(resumeLength).elementsEqual(first.tokens.prefix(resumeLength)))
 
+        // Both conversations share the system prompt and nothing after it.
+        let other = try render([("system", "Be brief."), ("user", "Another question")])
+        let stableStart = try #require(first.stableStart)
+        #expect(first.snapshotPoints.contains(stableStart))
+        #expect(other.stableStart == stableStart)
+        #expect(other.tokens.prefix(stableStart).elementsEqual(first.tokens.prefix(stableStart)))
+
         let toolStep = try render([("system", "Be brief."), ("user", "Hello"), ("assistant", "Hi"), ("tool", "ok")])
         #expect(toolStep.snapshotPoints.contains(first.tokens.count))
         #expect(toolStep.snapshotPoints.contains(toolStep.tokens.count - 1))

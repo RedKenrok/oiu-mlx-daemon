@@ -24,6 +24,8 @@ public struct RenderedPrompt: Sendable {
     /// Positions where the prompt cache should take a snapshot: the end of the
     /// stable start (system prompt and tools) and the end of the last message.
     public var snapshotPoints: [Int]
+    /// The end of the stable start (system prompt and tools), from which other conversations can start too.
+    public var stableStart: Int? = nil
     /// True when segmented encoding fell back to one-pass tokenizing for this prompt.
     public var segmentationFallback: Bool
     /// Tokens that end the answer to this prompt, next to the end tokens of the model.
@@ -237,10 +239,12 @@ public struct PromptRenderer: Sendable {
             for: prepared, text: text, messagesText: messagesText, tokens: baseTokens, boundaries: boundaries)
 
         guard !adapted.images.isEmpty else {
-            return RenderedPrompt(
+            var rendered = RenderedPrompt(
                 tokens: baseTokens, primedReasoning: primed, resumeLength: baseResumeLength,
                 snapshotPoints: [baseStableStart, baseLastQueryEnd, baseResumeLength].compactMap { $0 },
                 segmentationFallback: fellBack)
+            rendered.stableStart = baseStableStart
+            return rendered
         }
 
         return try renderWithImages(
@@ -392,10 +396,12 @@ public struct PromptRenderer: Sendable {
         let safeSnapshots = [stableStart, lastQueryEnd, resumeLength].compactMap { $0 }.filter { point in
             !imageRanges.contains { $0.lowerBound < point && point < $0.upperBound }
         }
-        return RenderedPrompt(
+        var rendered = RenderedPrompt(
             tokens: tokens, cacheKeys: cacheKeys, imageRanges: imageRanges, pendingImages: pendingImages,
             primedReasoning: primedReasoning, resumeLength: resumeLength, snapshotPoints: safeSnapshots,
             segmentationFallback: segmentationFallback)
+        rendered.stableStart = stableStart
+        return rendered
     }
 
     /// Maps a token index in the pre-expansion `baseTokens` array to its corresponding index
