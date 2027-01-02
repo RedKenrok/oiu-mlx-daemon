@@ -138,6 +138,9 @@ extension EngineActor {
         let expectedStep = await shrinkExpertsForRequest()
         let usualPrefillStepSize = self.prefillStepSize
         let prefillStepSize = await promptStepForRequest(expecting: expectedStep)
+        if prefillStepSize != usualPrefillStepSize {
+            log("reading this prompt in steps of \(prefillStepSize) tokens, because there is room", category: .engine)
+        }
         let parameters = {
             var changed = parameters
             changed.prefill = PrefillParameters(stepSize: prefillStepSize)
