@@ -532,6 +532,26 @@ struct FeatureSettingsTests {
         #endif
     }
 
+    #if !OIU_REQUIRED_PATCHES_ONLY
+        /// A model whose attention has no kernel for an 8-bit cache gets a line in the log. Without tensor units, only a head size of 256 has one.
+        @Test func fastEightBitDecodeFollowsTheShape() {
+            let museGlimmer = ModelCatalog.AttentionShape(headDimension: 128, heads: 32, keyHeads: 2)
+            let qwen35 = ModelCatalog.AttentionShape(headDimension: 256, heads: 16, keyHeads: 4)
+            let unknown = ModelCatalog.AttentionShape(headDimension: 64, heads: 16, keyHeads: 4)
+            func isFast(_ family: any ModelFamily, _ shape: ModelCatalog.AttentionShape, _ hasTensorUnits: Bool) -> Bool
+            {
+                Engine.hasFastEightBitDecode(family: family, shape: shape, hasTensorUnits: hasTensorUnits)
+            }
+            #expect(isFast(MuseGlimmerFamily(), museGlimmer, true))
+            #expect(!isFast(MuseGlimmerFamily(), museGlimmer, false))
+            #expect(isFast(Qwen35Family(), qwen35, true))
+            #expect(isFast(Qwen35Family(), qwen35, false))
+            #expect(!isFast(GemmaFamily(isGemma4: true), qwen35, true))
+            #expect(!isFast(GenericFamily(), unknown, true))
+            #expect(isFast(Qwen4Family(), unknown, false))
+        }
+    #endif
+
     /// `kv_bits = "auto"` gives 8 bits only when the family, the build and the GPU all support it.
     @Test func automaticKVBitsNeedSupportAndTensorUnits() {
         for (family, tensorUnits, patches, bits): (any ModelFamily, Bool, Bool, Int) in [
