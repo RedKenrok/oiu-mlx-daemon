@@ -179,7 +179,7 @@ launchd starts the daemon once right after the installation. That daemon exits a
 
 The daemon writes its operational log to the macOS unified log (subsystem `local.oiu`), which macOS rotates automatically. Read it with `oiu logs` or `oiu logs --follow`. A daemon started by hand with `oiu serve` also writes each log line to its terminal, and never exits on its own. Under launchd, it exits after the time in `exit_after`, such as `"10m"`.
 
-Before an idle exit, a model switch, or a graceful stop, the daemon writes its prompt caches to disk under `prompts` in the cache directory. The next request can reuse the saved work. `disk_cache` sets the disk space that all models share (`"5GB"` by default). Stopping a foreground daemon with `SIGINT` or `SIGTERM` writes the prompt caches and removes its socket. Use `oiu cache list` to see disk usage and `oiu logs --follow` to follow the installed service.
+Before an idle exit, a model switch, or a graceful stop, the daemon writes its prompt caches of at least 4,000 tokens to disk under `prompts` in the cache directory. The next request can reuse the saved work. `disk_cache` sets the disk space that all models share (`"5GB"` by default). Stopping a foreground daemon with `SIGINT` or `SIGTERM` writes the prompt caches and removes its socket. Use `oiu cache list` to see disk usage and `oiu logs --follow` to follow the installed service.
 
 To remove the LaunchAgent and the installed program:
 

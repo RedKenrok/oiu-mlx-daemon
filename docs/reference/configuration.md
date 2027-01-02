@@ -173,6 +173,9 @@ oiu keeps the work of reading a conversation, so that the next turn only reads w
 
 - All models share it. When it is full, the conversations that were used the longest ago go first. Inside `[models."FOLDER"]`, `0` turns it off for that model only.
 - The files are in `prompts` in `cache_directory`. Any drive works. A slow drive makes it slower to continue an old conversation.
+- Only conversations of at least 4,000 tokens are saved. The model reads a shorter one again after it has left memory.
+- The state after a system prompt is saved once a second conversation uses it. So after a restart, the first new conversation can have to read its system prompt again.
+- oiu deletes saved conversations that no model can use any more: when a model loads with other settings that change the saved numbers, such as `kv_bits`, when an update changes the code of a model, and when the folder of a model is gone. It does this when it loads a model, and it skips models on a drive that is not connected.
 - `0` stops reading and writing, and leaves the saved files where they are. `oiu cache clear` removes them.
 
 ## Idle times (`exit_after` and `unload_after`)

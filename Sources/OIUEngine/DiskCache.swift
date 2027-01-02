@@ -62,6 +62,8 @@ public final class DiskCache {
         let blockHash: String
         let hasDrafter: Bool
         let stateKind: String
+        /// Whether this is the end of the system prompt and the tools.
+        var isStableStart: Bool? = nil
 
         /// File name inside `<model>/points/`.
         var fileName: String { id + ".safetensors" }
@@ -83,10 +85,53 @@ public final class DiskCache {
         }
     }
 
+    /// A model that uses the disk cache, as its caches stay only while this model can use them.
+    struct Owner: Equatable, Sendable {
+        let name: String
+        let modelDirectory: String
+        let family: String
+        /// What `CacheDirectorySupport.codeName` gave for `family` when the model was loaded.
+        let code: String
+
+        /// Creates an owner from its stored values.
+        init(name: String, modelDirectory: String, family: String, code: String) {
+            self.name = name
+            self.modelDirectory = modelDirectory
+            self.family = family
+            self.code = code
+        }
+
+        /// Creates the owner for a model that this build loads.
+        init(name: String, modelDirectory: String) {
+            // A later start can have another working directory, and a link can lead to a drive that is then not connected.
+            let directory = URL(fileURLWithPath: modelDirectory).resolvingSymlinksInPath()
+            let family = ModelFamilyRegistry.detect(in: directory).identifier
+            self.init(
+                name: name, modelDirectory: directory.path, family: family,
+                code: CacheDirectorySupport.codeName(forFamily: family))
+        }
+
+        /// Whether the files of the model are gone. The model of a drive that is not connected only seems to be gone.
+        var isRemoved: Bool {
+            let manager = FileManager.default
+            guard !manager.fileExists(atPath: modelDirectory) else { return false }
+            let parts = URL(fileURLWithPath: modelDirectory).pathComponents
+            guard parts.count > 2, parts[1] == "Volumes" else { return true }
+            // An ordinary folder can stay behind under the name of a drive.
+            let volume = URL(fileURLWithPath: "/Volumes/\(parts[2])")
+            return (try? volume.resourceValues(forKeys: [.isVolumeKey]).isVolume) == true
+        }
+
+        /// Whether this build can still use the caches of the model.
+        var isCurrent: Bool { code == CacheDirectorySupport.codeName(forFamily: family) && !isRemoved }
+    }
+
     /// Format version 2: fixed blocks + SQLite WAL index (`prompts/index.sqlite`).
     public static let format = CacheDirectorySupport.diskCacheFormat
     /// Default fixed token count per full attention block.
     static let defaultBlockSize = 1_024
+    /// The shortest conversation that the engine saves. A model reads a shorter one again in little time, and each saved conversation of a recurrent model takes the same space for its state, however short it is.
+    static let defaultMinimumTokens = 4_000
     /// Size of each content sample hashed from safetensors weight files.
     static let weightSampleBytes = CacheDirectorySupport.weightSampleBytes
     /// Maximum safetensors header size hashed into the model fingerprint.
@@ -107,6 +152,8 @@ public final class DiskCache {
     /// The bytes that the files of all models may take together.
     private(set) var limit: Int
     let blockSize: Int
+    /// The turn cache does not save shorter conversations.
+    let minimumTokens: Int
     let saveArrays: FileSaver
     let index: DiskCacheIndex
 
@@ -153,7 +200,7 @@ public final class DiskCache {
     /// any unreferenced files left by an interrupted crash are cleaned up at startup.
     init(
         cacheDirectory: String, fingerprint: String, limit: Int,
-        blockSize: Int = DiskCache.defaultBlockSize,
+        blockSize: Int = DiskCache.defaultBlockSize, minimumTokens: Int = 0, owner: Owner? = nil,
         saveArrays: @escaping FileSaver = DiskCache.save(arrays:metadata:to:)
     ) throws {
         root = URL(fileURLWithPath: cacheDirectory).appendingPathComponent("prompts")
@@ -163,6 +210,7 @@ public final class DiskCache {
         self.fingerprint = fingerprint
         self.limit = limit
         self.blockSize = max(blockSize, 1)
+        self.minimumTokens = minimumTokens
         self.saveArrays = saveArrays
 
         let manager = FileManager.default
@@ -174,8 +222,36 @@ public final class DiskCache {
         Self.migrateLegacyFolders(under: root)
         index = try DiskCacheIndex(databaseURL: root.appendingPathComponent("index.sqlite"))
         try index.touchModel(fingerprint, lastUse: Date().timeIntervalSince1970)
+        if let owner { try removeUnusableCaches(owner: owner) }
         try reconcileFilesOnStartup()
         trim()
+    }
+
+    /// Records that `owner` uses this cache, and removes the caches that no model can use any more: of earlier settings or files of a model, of a build with other model code, and of a model whose files are gone.
+    private func removeUnusableCaches(owner: Owner) throws {
+        var used: Set<String> = []
+        try index.inTransaction {
+            try index.setOwner(owner, fingerprint: fingerprint)
+            for (other, fingerprint) in try index.owners() {
+                if other.name == owner.name || other.isCurrent {
+                    used.insert(fingerprint)
+                } else {
+                    try index.removeOwner(named: other.name)
+                }
+            }
+            for model in try index.allModels() where !used.contains(model) { try index.removeModel(model) }
+        }
+        let keys: [URLResourceKey] = [.isDirectoryKey]
+        let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: keys)
+        var removedBytes = 0
+        for folder in children where !used.contains(folder.lastPathComponent) {
+            guard try folder.resourceValues(forKeys: Set(keys)).isDirectory == true else { continue }
+            let bytes = Self.size(of: folder)
+            if (try? FileManager.default.removeItem(at: folder)) != nil { removedBytes += bytes }
+        }
+        if removedBytes > 0 {
+            log("removed \(removedBytes)B of prompt caches that no model can use any more", category: .cache)
+        }
     }
 
     /// Deletes legacy format-1 `entries/` and `segments/` folders under `prompts/*/` on first v2 start.
@@ -296,7 +372,7 @@ public final class DiskCache {
         return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Content-addressed block file hash chaining previous block hash, token keys, layout, drafter, and resumable flag.
+    /// Content-addressed block file hash chaining previous block hash (the fingerprint of the model for the first block), token keys, layout, drafter, and resumable flag.
     static func blockHash(
         previousHash: String, tokens: ArraySlice<Int>, layout: String, hasDrafter: Bool, resumable: Bool
     ) -> String {
@@ -306,20 +382,22 @@ public final class DiskCache {
         return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Content-addressed point file ID chaining the covering block's token hash, prefix tokens within the block,
+    /// Content-addressed point file ID chaining the fingerprint of the model, the covering block's token hash, prefix tokens within the block,
     /// drafter flag, and state kind.
     static func pointID(
-        previousBlockTokenHash: String, remainingTokens: ArraySlice<Int>, hasDrafter: Bool, stateKind: String
+        fingerprint: String, previousBlockTokenHash: String, remainingTokens: ArraySlice<Int>, hasDrafter: Bool,
+        stateKind: String
     ) -> String {
         var hasher = SHA256()
-        hasher.update(data: Data("pt:\(previousBlockTokenHash):\(hasDrafter ? 1 : 0):\(stateKind):".utf8))
+        hasher.update(
+            data: Data("pt:\(fingerprint):\(previousBlockTokenHash):\(hasDrafter ? 1 : 0):\(stateKind):".utf8))
         Array(remainingTokens).withUnsafeBytes { hasher.update(bufferPointer: $0) }
         return hasher.finalize().prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Conversation primary key derived from the final chained block hash and token count.
-    static func conversationName(lastTokenHash: String, tokenCount: Int) -> String {
-        "\(lastTokenHash)-\(tokenCount)"
+    /// Conversation primary key derived from the fingerprint of the model, the final chained block hash and the token count. All models share one index, so equal tokens alone would give two models the same row.
+    static func conversationName(fingerprint: String, lastTokenHash: String, tokenCount: Int) -> String {
+        "\(fingerprint)-\(lastTokenHash)-\(tokenCount)"
     }
 
     /// On-disk URL for one block file.
@@ -477,7 +555,7 @@ public final class DiskCache {
 
         // Partition `0..<totalEnd` into fixed full blocks of `blockSize` plus an optional tail block.
         var blocks: [BlockRef] = []
-        var previousBlockHash = ""
+        var previousBlockHash = fingerprint
         var previousTokenHash = ""
         var blockStart = 0
         var blockBytesWritten = 0
@@ -510,8 +588,14 @@ public final class DiskCache {
         }
 
         guard let coveredEnd = blocks.last?.end, coveredEnd > 0 else { return }
-        let coveredSnapshots = storableSnapshots.filter { $0.snapshot.length <= coveredEnd }
-        guard !coveredSnapshots.isEmpty else { return }
+        var coveredSnapshots = storableSnapshots.filter { $0.snapshot.length <= coveredEnd }
+        guard let lastCovered = coveredSnapshots.last?.snapshot.length else { return }
+        // The copy of the layers after the system prompt is as large as any other, and only helps another conversation. Without a later point, it is all that this conversation can resume from.
+        if !entry.snapshotLayers.isEmpty, let start = entry.stableStart, lastCovered > start,
+            !entry.stableStartIsShared, try !anotherConversation(than: entry.tokens, startsWith: start)
+        {
+            coveredSnapshots.removeAll { $0.snapshot.length == start }
+        }
 
         // Write point files newest-first when a deadline is active so the newest resumable point lands first.
         let writeOrder = deadline != nil ? Array(coveredSnapshots.reversed()) : coveredSnapshots
@@ -527,13 +611,15 @@ public final class DiskCache {
             let previousCoveringTokenHash = coveringIndex > 0 ? blocks[coveringIndex - 1].tokenHash : ""
             let remainingSlice = tokens[coveringBlock.start..<length]
             let pointId = Self.pointID(
+                fingerprint: fingerprint,
                 previousBlockTokenHash: previousCoveringTokenHash,
                 remainingTokens: remainingSlice,
                 hasDrafter: item.withDrafter,
                 stateKind: item.stateKind)
             let pointRef = PointRef(
                 id: pointId, length: length, blockHash: coveringBlock.hash,
-                hasDrafter: item.withDrafter, stateKind: item.stateKind)
+                hasDrafter: item.withDrafter, stateKind: item.stateKind,
+                isStableStart: length == entry.stableStart ? true : nil)
             let url = pointURL(pointRef)
             if !FileManager.default.fileExists(atPath: url.path) {
                 try writePoint(
@@ -560,7 +646,7 @@ public final class DiskCache {
         guard hasResumable else { return }
 
         let conversationKey = Self.conversationName(
-            lastTokenHash: blocks.last?.tokenHash ?? "", tokenCount: coveredTokens.count)
+            fingerprint: fingerprint, lastTokenHash: blocks.last?.tokenHash ?? "", tokenCount: coveredTokens.count)
         let firstBlockHash = blocks.first.flatMap { ($0.end - $0.start) == blockSize ? $0.tokenHash : "" } ?? ""
         let tailLength = coveredEnd % blockSize
         let now = Date().timeIntervalSince1970
@@ -654,15 +740,28 @@ public final class DiskCache {
         trim()
     }
 
-    /// Finds the earliest point below `length` in the conversations that `tokens` continues, to keep it when they are replaced.
+    /// Whether a saved conversation starts with the first `length` of `tokens`, and is not an earlier or later state of the same conversation.
+    private func anotherConversation(than tokens: [Int], startsWith length: Int) throws -> Bool {
+        let start = tokens[..<length]
+        let firstBlock = length >= blockSize ? Self.tokenBlockHash(previousHash: "", tokens: tokens[..<blockSize]) : nil
+        for saved in try index.listConversations(model: fingerprint, firstBlockHashes: firstBlock.map { [$0] })
+        where saved.tokenCount >= length {
+            guard let savedTokens = try index.conversationTokens(named: saved.name), savedTokens.starts(with: start)
+            else { continue }
+            if !savedTokens.starts(with: tokens), !tokens.starts(with: savedTokens) { return true }
+        }
+        return false
+    }
+
+    /// Finds the end of the system prompt and the tools in the conversations that `tokens` continues, when it is below `length`, to keep it when they are replaced.
     ///
-    /// This is normally the end of the system prompt and the tools, from which new conversations start. An entry that was read from the SSD no longer holds it. Only the first point is kept, so the number of points does not grow with each turn.
+    /// New conversations start from this point, and an entry that was read from the SSD no longer holds it. The other points of earlier turns go, so their number does not grow with each turn.
     private func startPoint(
         of tokens: [Int], blocks: [BlockRef], before length: Int
     ) throws -> (ref: PointRef, bytes: Int)? {
         var start: (ref: PointRef, bytes: Int)?
         for earlier in try index.listConversations(model: fingerprint) where earlier.tokenCount <= tokens.count {
-            guard let point = earlier.points.min(by: { $0.length < $1.length }),
+            guard let point = earlier.points.first(where: { $0.isStableStart == true }),
                 point.length < start?.ref.length ?? length,
                 earlier.blocks.first?.layout == blocks.first?.layout,
                 let block = blocks.first(where: { $0.start < point.length && point.length <= $0.end }),
@@ -672,7 +771,7 @@ public final class DiskCache {
             else { continue }
             let ref = PointRef(
                 id: point.id, length: point.length, blockHash: block.hash,
-                hasDrafter: point.hasDrafter, stateKind: point.stateKind)
+                hasDrafter: point.hasDrafter, stateKind: point.stateKind, isStableStart: true)
             start = (ref: ref, bytes: try index.bytesForPoint(id: point.id))
         }
         return start

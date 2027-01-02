@@ -93,7 +93,10 @@ struct DiskCacheTests {
         let directory = try Self.temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: directory) }
         let disk = try DiskCache(cacheDirectory: directory.path, fingerprint: "test", limit: 1 << 30, blockSize: 2)
-        try disk.write(Self.entry(tokens: Array(1...10), snapshots: [3, 6, 10]))
+        let first = Self.entry(tokens: Array(1...10), snapshots: [3, 6, 10])
+        first.stableStart = 3
+        first.stableStartIsShared = true
+        try disk.write(first)
         for length in [14, 18] {
             try disk.write(Self.entry(tokens: Array(1...length), snapshots: [length]))
             #expect(disk.records.count == 1)

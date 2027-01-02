@@ -34,6 +34,11 @@ extension Engine {
     ) throws -> Int {
         let entry = lease.entry
         entry.resumeLength = prompt.resumeLength ?? prompt.tokens.count
+        entry.stableStart = prompt.stableStart
+        // A copy of an entry, or one from the disk cache, that starts at the end of the system prompt belongs to another conversation. The entry itself is only taken again after a request that was cancelled there.
+        if lease.decision != .hit, lease.reused > 0, lease.reused == prompt.stableStart {
+            entry.stableStartIsShared = true
+        }
         let mandatoryPoints = Set(prompt.snapshotPoints.filter { $0 < prompt.tokens.count })
         if !mandatoryPoints.isEmpty {
             var preferred = entry.persistentPointLengths ?? []

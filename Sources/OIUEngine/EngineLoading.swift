@@ -609,8 +609,10 @@ extension Engine {
             throw ConfigurationError(message: "the files of the model could not be read when it was loaded")
         }
         return try DiskCache(
-            cacheDirectory: configuration.cacheDirectory, fingerprint: fingerprint, limit: configuration.diskCache.bytes
-        )
+            cacheDirectory: configuration.cacheDirectory, fingerprint: fingerprint,
+            limit: configuration.diskCache.bytes,
+            minimumTokens: DiskCache.defaultMinimumTokens,
+            owner: DiskCache.Owner(name: configuration.resolvedModelID, modelDirectory: configuration.model))
     }
 
     /// The name of the disk cache folder for the model files as they are now, with everything else that decides what a saved prompt holds.
