@@ -42,7 +42,12 @@ public struct ModelCatalog: Sendable {
             let assigned = try Self.assignTables(
                 configuration.profiles, to: usable.map(\.name), skipped: skipped)
             unappliedTables = assigned.unapplied
-            for (found, table) in zip(usable, assigned.tables) where table.isEnabled {
+            var disabled: [String] = []
+            for (found, table) in zip(usable, assigned.tables) {
+                guard table.isEnabled else {
+                    disabled.append(found.name.fullName)
+                    continue
+                }
                 var model = configuration
                 model.model = found.path
                 model.modelsDirectory = nil
@@ -53,7 +58,7 @@ public struct ModelCatalog: Sendable {
                         versionsInUse: versionsInUse))
             }
             if resolvedModels.isEmpty {
-                let error = Self.nothingFound(in: path, skipped: skipped)
+                let error = Self.nothingFound(for: configuration, skipped: skipped, disabled: disabled)
                 guard previous != nil else { throw error }
                 emptyReason = error.message
             }
@@ -222,14 +227,23 @@ public struct ModelCatalog: Sendable {
         }
     }
 
-    /// Name the searched path and the fix, because a new user may not know discovery exists.
-    public static func nothingFound(in path: String, skipped: [DiscoveredModel] = []) -> ConfigurationError {
-        let reasons = skipped.map { "\($0.name.fullName) (\($0.skipReason ?? ""))" }.joined(separator: ", ")
-        return ConfigurationError(
-            message:
-                "no enabled MLX checkpoints in \(path). Put a checkpoint folder there, or run: oiu settings set models_directory DIR"
-                + (reasons.isEmpty ? "" : ". Skipped: \(reasons)")
-        )
+    /// The error for a folder without a model to serve. It names the searched folder and the command that downloads a first model, because a new user may not know where oiu looks. `disabled` holds the names of the models that the settings turn off.
+    static func nothingFound(
+        for configuration: Configuration, skipped: [DiscoveredModel] = [], disabled: [String] = []
+    ) -> ConfigurationError {
+        let directory = configuration.modelsDirectory ?? configuration.searchDirectory
+        // `hf download` only finds a folder of the user when the command names it.
+        let option =
+            configuration.defaultCache == nil
+            ? "--cache-dir '\(directory.replacingOccurrences(of: "'", with: "'\\''"))' " : ""
+        var message =
+            "no models to serve in \(directory). To download one, run: hf download \(option)mlx-community/Qwen3.5-4B-OptiQ-4bit. To use another folder, run: oiu settings set models_directory DIR"
+        if !disabled.isEmpty { message += ". Turned off in the settings: \(disabled.joined(separator: ", "))" }
+        if !skipped.isEmpty {
+            let reasons = skipped.map { "\($0.name.fullName) (\($0.skipReason ?? ""))" }
+            message += ". Skipped: \(reasons.joined(separator: ", "))"
+        }
+        return ConfigurationError(message: message)
     }
 
     /// Validates all per-model profile settings through `SettingDescriptor` without touching the filesystem.

@@ -329,14 +329,35 @@ extension Commands {
         return 0
     }
 
+    /// The configuration of the LaunchAgent when it reads the settings file of `settings`, or nil otherwise. With `--config`, `settings` uses the variables of the shell, while the daemon uses those of its installation.
+    static func serviceConfiguration(for settings: Settings, installed: [String: Any]?) -> Configuration? {
+        guard let installed, let service = try? Settings(explicit: nil, installed: installed) else { return nil }
+        let files = [settings, service].map { $0.file.standardizedFileURL.resolvingSymlinksInPath().path }
+        return files[0] == files[1] ? service.configuration : nil
+    }
+
+    /// Warns when the LaunchAgent looks for models in another Hugging Face cache than the tools in this shell, whose variables are in `shell`. New downloads then do not appear. Returns nil when the settings name the folder or one path.
+    static func movedCacheWarning(_ configuration: Configuration, shell: [String: String]) -> String? {
+        let usesDirectory = configuration.modelsDirectory != nil || CheckpointName(setting: configuration.model) != nil
+        guard usesDirectory, let installed = configuration.defaultCache else { return nil }
+        let current = HuggingFaceCache(environment: shell)
+        let paths = [installed, current].map { URL(fileURLWithPath: $0.path).standardizedFileURL.path }
+        guard paths[0] != paths[1] else { return nil }
+        let reason = current.variable.map { " because of \($0)" } ?? ""
+        return
+            "the LaunchAgent looks for models in \(paths[0]), but the Hugging Face tools in this shell use \(paths[1])\(reason); run oiu install to use that folder"
+    }
+
     /// Catch missing files and unusable paths without allocating weights or opening a listener.
     /// Also checks Metal toolchain, chat templates, cache free disk space, calibration freshness,
     /// `iogpu.wired_limit_mb`, resolved network addresses, and certificate expiry; `--live` probes
     /// Unix socket, HTTPS, and plain HTTP listeners using SwiftNIO without spawning curl.
+    /// `service` is the configuration of the LaunchAgent when it differs from `configuration`.
     @discardableResult
     static func diagnose(
         _ configuration: Configuration,
         catalog: ModelCatalog,
+        service: Configuration? = nil,
         live: Bool,
         runTailscale: NetworkAddressResolver.TailscaleCommand = NetworkAddressResolver.defaultRunTailscale,
         localAddresses: () -> [String] = { NetworkAddressResolver.localInterfaceAddresses(includeLoopback: true) },
@@ -347,7 +368,8 @@ extension Commands {
         checkMetalToolchain: () -> (available: Bool, detail: String) = Commands.defaultCheckMetalToolchain,
         availableDiskBytes: (URL) -> Int64? = Commands.defaultAvailableDiskBytes,
         wiredLimitMB: () -> Int = Commands.defaultWiredLimitMB,
-        totalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory
+        totalMemory: UInt64 = ProcessInfo.processInfo.physicalMemory,
+        shell: [String: String] = ProcessInfo.processInfo.environment
     ) throws -> [String: Any] {
         let manager = FileManager.default
         for model in catalog.models {
@@ -406,6 +428,7 @@ extension Commands {
             }
         }
 
+        if let warning = movedCacheWarning(service ?? configuration, shell: shell) { warnings.append(warning) }
         warnings.append(contentsOf: catalog.warnings)
         warnings.append(contentsOf: catalog.memoryCacheWarnings(totalMemory: totalMemory))
 

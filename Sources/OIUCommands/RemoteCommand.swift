@@ -37,7 +37,7 @@ enum RemoteCommand {
                     return Array(programArguments.dropFirst(2))
                 },
                 reinstallLaunchAgent: { arguments in
-                    try LaunchAgent.install(arguments: arguments)
+                    try LaunchAgent.reinstall(arguments: arguments)
                 },
                 now: { Date() }
             )

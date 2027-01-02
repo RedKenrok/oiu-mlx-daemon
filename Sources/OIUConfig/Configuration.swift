@@ -15,7 +15,9 @@ public struct Configuration: Sendable {
     public var model: String = ""
     public var modelsDirectory: String?
     /// The folder in which `OWNER/NAME` in `model` and `draft_model` is looked up. It is the `models_directory`, also when `model` selects one model of it.
-    public var searchDirectory = Configuration.expand(Configuration.defaultModelsDirectory)
+    public var searchDirectory = HuggingFaceCache(environment: [:]).path
+    /// Where `searchDirectory` comes from when no setting or flag names it, or nil otherwise.
+    public var defaultCache: HuggingFaceCache?
     /// The name that discovery found. The path of a snapshot ends in a commit, so the name cannot always come from there.
     var checkpointName: CheckpointName?
     /// The `[models."NAME"]` table that applies to this checkpoint, or nil without one.
@@ -192,9 +194,6 @@ public struct Configuration: Sendable {
         }
     }
 
-    /// Discovery looks here when the settings name neither a model nor a directory.
-    public static let defaultModelsDirectory = "~/Models"
-
     /// The short name and the owner of the checkpoint.
     public var name: CheckpointName {
         checkpointName ?? CheckpointName(path: model)
@@ -302,15 +301,20 @@ public struct Configuration: Sendable {
     }
 
     /// Apply flags after flattening the TLS table so each flag overrides only its own field.
-    public static func load(arguments: [String]) throws -> Configuration {
-        try load(arguments: arguments, directory: URL(fileURLWithPath: expand("~/.config/oiu")))
+    public static func load(
+        arguments: [String], environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> Configuration {
+        try load(
+            arguments: arguments, directory: URL(fileURLWithPath: expand("~/.config/oiu")), environment: environment)
     }
 
     /// A separate directory lets tests exercise file selection without touching the user's settings.
     /// Accepts both `--flag value` and `--flag=value`.
-    public static func load(arguments: [String], directory: URL) throws -> Configuration {
+    public static func load(
+        arguments: [String], directory: URL, environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> Configuration {
         let (flags, file) = try parseFlags(arguments: arguments, directory: directory)
-        return try resolve(values: readSettings(at: file), flags: flags)
+        return try resolve(values: readSettings(at: file), flags: flags, environment: environment)
     }
 
     /// Parses `--flag value` and `--flag=value` arguments into normalized underscore keys plus the resolved config file URL.
@@ -404,8 +408,11 @@ public struct Configuration: Sendable {
         return label
     }
 
-    /// A command line model selection replaces the file's selection, including its mode.
-    static func resolve(values file: [String: Any], flags: [String: String]) throws -> Configuration {
+    /// A command line model selection replaces the file's selection, including its mode. `environment` only decides where the Hugging Face cache is.
+    static func resolve(
+        values file: [String: Any], flags: [String: String],
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> Configuration {
         for key in file.keys.sorted() where !knownFileKeys.contains(key) {
             if let message = RenamedSettings.message(forKey: key) { throw ConfigurationError(message: message) }
             throw ConfigurationError(
@@ -475,6 +482,10 @@ public struct Configuration: Sendable {
         // `values` no longer holds the directory of the file when a flag selects a model, but that model can still be in there.
         if let directory = flags["models_directory"] ?? file["models_directory"].map({ "\($0)" }) {
             configuration.searchDirectory = expand(directory)
+        } else {
+            let cache = HuggingFaceCache(environment: environment)
+            configuration.searchDirectory = cache.path
+            configuration.defaultCache = cache
         }
         if CheckpointName(setting: configuration.model) != nil { configuration.modelsDirectory = nil }
         if configuration.modelsDirectory != nil {
@@ -486,7 +497,7 @@ public struct Configuration: Sendable {
                 throw ConfigurationError(
                     message: "model_id needs model. In a directory, set models.\"NAME\".model_id instead")
             }
-            configuration.modelsDirectory = expand(defaultModelsDirectory)
+            configuration.modelsDirectory = configuration.searchDirectory
         }
         // A single model may have a profile too, so moving a checkpoint into a directory keeps its settings.
         if let profiles = values["models"] {

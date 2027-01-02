@@ -69,7 +69,7 @@ unload [\-\-timeout SECONDS | \-\-weights\-only [\-\-if\-idle]]  Stop a running 
 Path to one MLX checkpoint folder, or OWNER/NAME of an entry of the Hugging Face cache in models_directory. Default: none.
 .TP
 .B models_directory, \-\-models\-directory
-Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset. Default: ~/Models when model is unset.
+Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset. Default: the Hugging Face cache, ~/.cache/huggingface/hub.
 .TP
 .B model_id, \-\-model\-id
 Alias listed by /v1/models instead of the name of the checkpoint. Default: none.
@@ -179,7 +179,24 @@ Run keep\-warm GPU ticks while the Mac is on battery power. Default: true.
 .TP
 .B record_requests, \-\-record\-requests
 Write full request bodies into requests/ in cache_directory for local replay. Default: false.
+.SH ENVIRONMENT
+Without model and models_directory, oiu looks for models in the Hugging Face cache. The first of these variables that is set and not empty gives its path. Otherwise the path is ~/.cache/huggingface/hub. oiu install saves the variables in the LaunchAgent, because launchd does not pass on those of the shell.
+.TP
+.B HF_HUB_CACHE
+The path of the cache.
+.TP
+.B HUGGINGFACE_HUB_CACHE
+The old name of HF_HUB_CACHE.
+.TP
+.B HF_HOME
+The folder that holds the cache as hub.
+.TP
+.B XDG_CACHE_HOME
+The folder that holds the cache as huggingface/hub.
 .SH FILES
+.TP
+.I ~/.cache/huggingface/hub
+The Hugging Face cache, where hf download puts models. oiu reads it and never writes to it.
 .TP
 .I ~/.config/oiu/config.toml
 Main configuration file.

@@ -186,16 +186,18 @@ struct ModelDefaultsTests {
         return try Configuration.load(arguments: ["--config", file.path] + flags)
     }
 
-    /// Without settings, discovery uses ~/Models, and an empty result names the path and the fix.
-    @Test func defaultsToModelsDirectory() throws {
-        let configuration = try Configuration.resolve(values: [:], flags: [:])
-        #expect(configuration.modelsDirectory == Configuration.expand("~/Models"))
+    /// Without settings, discovery uses the Hugging Face cache. For a folder of the user, an empty result names the path and the fix.
+    @Test func defaultsToTheHuggingFaceCache() throws {
+        let configuration = try Configuration.resolve(values: [:], flags: [:], environment: ["HF_HOME": "/data/hf"])
+        #expect(configuration.modelsDirectory == "/data/hf/hub")
+        #expect(configuration.defaultCache?.variable == "HF_HOME")
         let missing = "/nonexistent/\(UUID().uuidString)"
         let error = #expect(throws: ConfigurationError.self) {
             try ModelCatalog(Configuration.resolve(values: ["models_directory": missing], flags: [:]))
         }
         #expect(error?.message.contains(missing) == true)
         #expect(error?.message.contains("oiu settings set models_directory") == true)
+        #expect(error?.message.contains("hf download --cache-dir '\(missing)' mlx-community/") == true)
         #expect(throws: ConfigurationError.self) {
             try Configuration.resolve(values: ["model_id": "alias"], flags: [:])
         }

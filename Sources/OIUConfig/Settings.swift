@@ -8,6 +8,10 @@ public struct Settings {
     public let flags: [String: String]
     public let stored: [String: Any]
     public let configuration: Configuration
+    /// The environment variables of the program to which the settings belong: the LaunchAgent, or the shell without one.
+    public let environment: [String: String]
+    /// Whether the settings are those of the LaunchAgent.
+    private let isInstalled: Bool
 
     /// Keep the command descriptions and writable scalar types derived from `SettingDescriptor.all`.
     public static var fields: [String: (value: any Sendable, purpose: String)] {
@@ -17,8 +21,11 @@ public struct Settings {
                 .map { ($0.key, ($0.defaultValue(), $0.purpose)) })
     }
 
-    /// Resolve relative paths from the working directory recorded at installation.
-    public init(explicit: String?, installed: [String: Any]? = nil) throws {
+    /// Resolve relative paths from the working directory recorded at installation. `shell` holds the variables of this process, which launchd does not pass on.
+    public init(
+        explicit: String?, installed: [String: Any]? = nil,
+        shell: [String: String] = ProcessInfo.processInfo.environment
+    ) throws {
         var overrides: [String: String] = [:]
         let working = installed?["WorkingDirectory"] as? String ?? FileManager.default.currentDirectoryPath
         if explicit == nil, let arguments = installed?["ProgramArguments"] as? [String] {
@@ -50,8 +57,10 @@ public struct Settings {
         }
         flags = overrides
         stored = try Configuration.readSettings(at: file)
-        var resolved = try Configuration.resolve(values: stored, flags: overrides)
-        if explicit == nil, installed != nil {
+        isInstalled = explicit == nil && installed != nil
+        environment = isInstalled ? installed?["EnvironmentVariables"] as? [String: String] ?? [:] : shell
+        var resolved = try Configuration.resolve(values: stored, flags: overrides, environment: environment)
+        if isInstalled {
             let base = URL(fileURLWithPath: working, isDirectory: true)
             /// launchd runs relative paths under the install directory, even when inspection runs elsewhere.
             func absolute(_ path: String) -> String {
@@ -141,8 +150,10 @@ public struct Settings {
                 if name == "model_id" { saved = nil }
                 saved = profiles[profile.folder]?[name] ?? saved
             }
+            // The full name of a model is looked up in the directory, so that one still counts then.
+            let usesDirectory = configuration.model.isEmpty || CheckpointName(setting: configuration.model) != nil
             let masked =
-                (flags["model"] != nil && key == "models_directory")
+                (flags["model"] != nil && key == "models_directory" && !usesDirectory)
                 || (flags["models_directory"] != nil && ["model", "model_id"].contains(key))
             let defaultVal = descriptor.defaultValue()
             var value: Any = masked ? "" : (flags[flag] ?? saved ?? defaultVal)
@@ -162,10 +173,11 @@ public struct Settings {
             }
             if key == "tls.port", configuration.tls == nil { row["value"] = "" }
             if key == "http.port", configuration.http == nil { row["value"] = "" }
-            if key == "models_directory", !configuration.model.isEmpty,
-                CheckpointName(setting: configuration.model) == nil
-            {
+            if key == "models_directory", !usesDirectory {
                 row["value"] = ""
+            } else if key == "models_directory", let cache = configuration.defaultCache {
+                row["value"] = cache.path
+                row["source"] = cache.variable.map { isInstalled ? "\($0) in the LaunchAgent" : $0 } ?? "default"
             }
             return row
         }
@@ -310,9 +322,12 @@ public struct Settings {
 
     /// Edit scalar settings together under a file lock so a TLS listener can be configured in one
     /// valid write and concurrent editors never overwrite each other's changes.
-    /// Returns true if the file changed, or false if the edit left every value identical.
+    /// Returns true if the file changed, or false if the edit left every value identical. `environment` decides where the Hugging Face cache is, in which the names of models are checked.
     @discardableResult
-    public static func edit(file: URL, arguments: [String], unset: Bool) throws -> Bool {
+    public static func edit(
+        file: URL, arguments: [String], unset: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> Bool {
         guard !arguments.isEmpty, unset || arguments.count.isMultiple(of: 2) else {
             throw ConfigurationError(message: "expected settings set KEY VALUE ... or settings unset KEY ...")
         }
@@ -347,14 +362,14 @@ public struct Settings {
                 text = try replacing(key, with: literal, in: text)
             }
             let values = try Configuration.parseTOML(text)
-            let resolved = try Configuration.resolve(values: values, flags: [:])
+            let resolved = try Configuration.resolve(values: values, flags: [:], environment: environment)
             // Always validate every per-model profile setting even in single-model mode so `settings set`
             // never saves a value that `serve` refuses on the next start.
             for (table, profileSettings) in resolved.profiles {
                 try ModelCatalog.validateProfileSettings(table: table, settings: profileSettings)
             }
             // Only run model directory discovery when the edit touches model selection or per-model profiles,
-            // so an empty ~/Models folder never blocks unrelated edits such as `exit_after`.
+            // so a folder without models never blocks unrelated edits such as `exit_after`.
             if touchedModelKeys, let directory = resolved.modelsDirectory,
                 values["models_directory"] != nil || manager.fileExists(atPath: directory)
             {
