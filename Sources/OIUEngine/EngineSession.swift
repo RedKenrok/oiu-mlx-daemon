@@ -149,7 +149,7 @@ extension EngineActor {
 
         let turnBox = NonSendableClosureBox { (context: ModelContext) async throws -> GenerationSummary in
             #if !OIU_REQUIRED_PATCHES_ONLY
-                let streaming = expertStreaming(of: context.model)
+                let streaming = StreamedExperts(model: context.model, drafter: drafter)
                 let expertsBefore = streaming?.statistics ?? .init()
                 let handlerBefore = streaming?.onReadFailure
                 streaming?.onReadFailure = { failure.record($0) }

@@ -141,11 +141,12 @@ public struct ModelCatalog: Sendable {
                 }
                 continue
             }
-            if ["wire_memory", "keep_warm_on_battery", "preload"].contains(key),
+            if ["mtp_expert_streaming", "wire_memory", "keep_warm_on_battery", "preload"].contains(key),
                 let flag = Bool(value)
             {
                 if base.sources[key] != "flag" {
                     switch key {
+                    case "mtp_expert_streaming": model.mtpExpertStreaming = flag
                     case "wire_memory": model.wireMemory = flag
                     case "keep_warm_on_battery": model.keepWarmOnBattery = flag
                     default: model.preload = flag

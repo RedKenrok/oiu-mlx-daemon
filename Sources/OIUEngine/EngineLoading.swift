@@ -223,15 +223,19 @@ extension Engine {
             configuration.mtp
             ? await loadDrafterContainer(
                 directory: directory, draftModel: configuration.draftModel, container: container,
-                tokenizer: tokenizer, cacheDirectory: cacheDirectory)
+                tokenizer: tokenizer, cacheDirectory: cacheDirectory,
+                streamsExperts: streamedExperts != nil && configuration.mtpExpertStreaming)
             : nil
+        let headBytesPerSlot = await Engine.prepareHeadExpertStreaming(
+            of: drafterContainer, configuration: configuration, modelStreams: streamedExperts != nil)
         let drafterLoaded: ContinuousClock.Instant = .now
         let hasDrafter = drafterContainer != nil
         let stepMemory = renderer.family.promptStepMemory
         let expertPlan = streamedExperts.map { experts in
             ExpertPlan(
                 memory: configuration.expertMemory, expertsPerLayer: experts.perLayer, fewest: experts.fewest,
-                bytesPerSlot: experts.bytesPerSlot, isFixed: keepsFewestExperts,
+                // The head gets as many experts as a layer of the model, so it counts as one layer more.
+                bytesPerSlot: experts.bytesPerSlot + (headBytesPerSlot ?? 0), isFixed: keepsFewestExperts,
                 promptBytes: min(configuration.contextWindow, ExpertPlan.promptTokens)
                     * (stepMemory?.cacheBytesPerToken ?? 0),
                 stepTokens: configuration.prefillStepSize,
@@ -323,9 +327,11 @@ extension Engine {
 
     /// Loads and validates a compatible `MTPDrafterContainer` so `EngineActor` can extract its
     /// non-Sendable drafter model inside the MLX serial executor without any `@unchecked Sendable` wrapper.
+    ///
+    /// With `streamsExperts`, the drafter loads with the fewest experts that a token can use, as the model does. The load grows both together afterwards.
     static func loadDrafterContainer(
         directory: URL, draftModel: String? = nil, container: ModelContainer,
-        tokenizer: (any MLXLMCommon.Tokenizer)? = nil, cacheDirectory: URL? = nil
+        tokenizer: (any MLXLMCommon.Tokenizer)? = nil, cacheDirectory: URL? = nil, streamsExperts: Bool = false
     ) async -> MTPDrafterContainer? {
         let source = resolveDrafterSource(for: directory, configuredDraftModel: draftModel, mtpEnabled: true)
         let sourceDirectory: URL
@@ -346,22 +352,32 @@ extension Engine {
         do {
             let isVLM = await container.perform { $0.model is any VLMModel }
             let primaryFactory = isVLM ? MTPDrafterModelFactory.visionLanguage : MTPDrafterModelFactory.shared
+            var drafterConfiguration = ModelConfiguration(directory: sourceDirectory)
+            #if !OIU_REQUIRED_PATCHES_ONLY
+                if streamsExperts { drafterConfiguration.expertMemoryBytes = 0 }
+            #endif
             let drafterContainer: MTPDrafterContainer
             do {
                 drafterContainer = try await primaryFactory.loadContainer(
-                    from: sourceDirectory,
-                    using: TransformersTokenizerLoader(prepared: tokenizer, cacheDirectory: cacheDirectory))
+                    from: LocalFilesOnly(),
+                    using: TransformersTokenizerLoader(prepared: tokenizer, cacheDirectory: cacheDirectory),
+                    configuration: drafterConfiguration)
             } catch {
                 guard isVLM else { throw error }
                 drafterContainer = try await MTPDrafterModelFactory.shared.loadContainer(
-                    from: sourceDirectory,
-                    using: TransformersTokenizerLoader(prepared: tokenizer, cacheDirectory: cacheDirectory))
+                    from: LocalFilesOnly(),
+                    using: TransformersTokenizerLoader(prepared: tokenizer, cacheDirectory: cacheDirectory),
+                    configuration: drafterConfiguration)
             }
             let summary = try await drafterContainer.perform { drafterContext -> (valid: Bool, bytes: Int) in
                 guard let resumable = drafterContext.model as? any ResumableMTPDrafterModel else {
                     return (false, 0)
                 }
-                let bytes = resumable.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
+                var bytes = resumable.parameters().flattened().reduce(0) { $0 + $1.1.nbytes }
+                #if !OIU_REQUIRED_PATCHES_ONLY
+                    // The log line about the experts in memory counts these, and their number changes.
+                    bytes -= expertStreaming(of: resumable)?.slotBytes ?? 0
+                #endif
                 let validateBox = NonSendableClosureBox { (targetContext: ModelContext) throws in
                     try resumable.validateCompatibility(with: targetContext.model)
                 }
@@ -374,11 +390,8 @@ extension Engine {
                 log("the MTP head of this checkpoint cannot continue across requests, so it is not used")
                 return nil
             }
-            if let sourceDescription {
-                log(String(format: "MTP head loaded from %@, %.2f GB", sourceDescription, Double(summary.bytes) / 1e9))
-            } else {
-                log(String(format: "MTP head loaded, %.2f GB", Double(summary.bytes) / 1e9))
-            }
+            let origin = sourceDescription.map { " from " + $0 } ?? ""
+            log(String(format: "MTP head loaded%@, %.2f GB", origin, Double(summary.bytes) / 1e9))
             return drafterContainer
         } catch {
             if let sourceDescription {
@@ -445,13 +458,7 @@ extension Engine {
             guard configuration.expertMemory == .all, family.streamsExperts, let workingSetBytes else {
                 return configuration.expertMemory
             }
-            var unloaded = family.unusedWeightNames
-            if !configuration.mtp { unloaded.append("mtp.") }
-            // `embeddingStorage` keeps the tables of a model of this size in the file, unless the setting says otherwise.
-            if configuration.embeddingStorage != .memory, let table = family.lookupTableName {
-                unloaded.append(table)
-            }
-            let bytes = ModelCatalog.weightBytes(in: directory, excluding: unloaded)
+            let bytes = configuration.weightBytesInMemory(family: family)
             guard bytes > workingSetBytes else { return .all }
             log(
                 String(
@@ -508,6 +515,38 @@ extension Engine {
                 return (streaming.expertsPerLayer, streaming.fewestSlotsPerLayer, streaming.bytesPerSlot)
             }
         #endif
+    }
+
+    /// Prepares the streamed experts of the head as `prepareExpertStreaming` does for the model, and logs when `mtp_expert_streaming` was set but has no effect.
+    ///
+    /// Returns the size of one expert of the head, or nil when its experts never leave memory.
+    static func prepareHeadExpertStreaming(
+        of container: MTPDrafterContainer?, configuration: Configuration, modelStreams: Bool
+    ) async -> Int? {
+        #if OIU_REQUIRED_PATCHES_ONLY
+            let head: (canStream: Bool, bytesPerSlot: Int)? = container.map { _ in (false, 0) }
+        #else
+            let head = await container?.perform { context -> (canStream: Bool, bytesPerSlot: Int) in
+                let streaming = expertStreaming(of: context.model)
+                streaming?.onReadFailure = { log($0, category: .engine) }
+                return (canStreamExperts(of: context.model), streaming?.bytesPerSlot ?? 0)
+            }
+        #endif
+        let isSet = (configuration.sources["mtp_expert_streaming"] ?? "default") != "default"
+        if isSet,
+            let reason = reasonHeadStreamingIsUnused(
+                modelStreams: modelStreams, headCanStream: head?.canStream)
+        {
+            log("mtp_expert_streaming has no effect: \(reason)", category: .engine)
+        }
+        return head.flatMap { $0.bytesPerSlot > 0 ? $0.bytesPerSlot : nil }
+    }
+
+    /// Why `mtp_expert_streaming` changes nothing, or nil when it does. `headCanStream` is nil without a head.
+    static func reasonHeadStreamingIsUnused(modelStreams: Bool, headCanStream: Bool?) -> String? {
+        if !modelStreams { return "all experts of the model are in memory" }
+        guard let headCanStream else { return "no MTP head is in use" }
+        return headCanStream ? nil : "the draft model has no experts that can leave memory"
     }
 
     /// Configures the Qwen4 prompt-step Metal kernel switches from `names` and logs the active set.

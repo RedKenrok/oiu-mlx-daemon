@@ -1,0 +1,128 @@
+diff --git a/Libraries/MLXLMCommon/Models/NemoChonk.swift b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+index d813b77..2e8c513 100644
+--- a/Libraries/MLXLMCommon/Models/NemoChonk.swift
++++ b/Libraries/MLXLMCommon/Models/NemoChonk.swift
+@@ -1113,6 +1113,8 @@ package final class NemoPredictionHead: Module {
+     @ModuleInfo(key: "eagle_linear") var projection: Linear
+     private let layers: [Layer]
+     fileprivate var indexHeadDim: Int { layers[0].attention.indexer.dsa.headDim }
++    /// The layer whose routed experts can stay in the checkpoint file.
++    package var expertStreamingLayers: [any ExpertStreamingLayer] { layers.map(\.mlp) }
+     let norm: RMSNorm
+ 
+     package init(_ args: NemoChonkConfiguration) {
+@@ -1140,7 +1142,7 @@ package final class NemoPredictionHead: Module {
+ public final class NemoChonkModel: Module, KVCacheDimensionProvider, LoRAModel,
+     InputOnlyEmbeddingsProviding, ExpertStreamingModel, StatePointModel
+ {
+-    /// The prediction head keeps all of its experts in memory.
++    /// The prediction head is a model of its own, which lists its own layer.
+     package var expertStreamingLayers: [any ExpertStreamingLayer] {
+         model.layers.compactMap { $0.mlp as? NemoMoE }
+     }
+diff --git a/Libraries/MLXVLM/Models/NemoChonkMTP.swift b/Libraries/MLXVLM/Models/NemoChonkMTP.swift
+index c509c67..c206091 100644
+--- a/Libraries/MLXVLM/Models/NemoChonkMTP.swift
++++ b/Libraries/MLXVLM/Models/NemoChonkMTP.swift
+@@ -166,6 +166,10 @@ final class NemoChonkMTPDraftModel: Module, ResumableMTPDrafterModel {
+     }
+ }
+ 
++extension NemoChonkMTPDraftModel: ExpertStreamingModel {
++    var expertStreamingLayers: [any ExpertStreamingLayer] { head.expertStreamingLayers }
++}
++
+ extension NemoChonkMTPDraftModel: MTPDrafterArchitecture {
+     static var modelTypes: [String] { ["mistral_large5"] }
+ 
+diff --git a/Tests/MLXLMTests/NemoChonkVisionTests.swift b/Tests/MLXLMTests/NemoChonkVisionTests.swift
+index 02490da..fb5bb8f 100644
+--- a/Tests/MLXLMTests/NemoChonkVisionTests.swift
++++ b/Tests/MLXLMTests/NemoChonkVisionTests.swift
+@@ -664,6 +664,86 @@ struct NemoChonkVisionTests {
+         }
+     }
+ 
++    /// The number of the head's experts in memory changes no answer, no draft and no bit of the
++    /// head's caches over two turns, also when it changes between them.
++    @Test func predictionDoesNotDependOnTheExpertsInMemory() throws {
++        final class Handoff: @unchecked Sendable {
++            var continuation: MTPDrafterContinuation?
++        }
++        let model = try predictionModel()
++        model.train(false)
++        let directory = try writeCheckpoint(target: model, drafter: try predictionDrafter())
++        defer { try? FileManager.default.removeItem(at: directory) }
++        let expertBytes =
++            try safetensorSpansInFileOrder(
++                url: directory.appendingPathComponent("model.safetensors")
++            )
++            .filter { $0.name.contains(".mtp.") && $0.name.contains("switch_mlp") }
++            .reduce(0) { $0 + Int($1.byteCount) } / 8
++        func load(slots: Int?) throws -> NemoChonkMTPDraftModel {
++            let drafter = try predictionDrafter()
++            try loadWeights(
++                modelDirectory: directory, model: drafter,
++                expertMemoryBytes: slots.map { $0 * expertBytes })
++            drafter.train(false)
++            return drafter
++        }
++        func run(_ drafter: NemoChonkMTPDraftModel, between: () -> Void = {}) throws
++            -> (tokens: [Int], drafts: [Int], caches: [MLXArray])
++        {
++            let cache = try model.newCache(parameters: nil)
++            var continuation: MTPDrafterContinuation?
++            var (tokens, drafts, caches) = ([Int](), [Int](), [MLXArray]())
++            var sequence = [Int]()
++            var held = 0
++            for turn in 0 ..< 2 {
++                sequence += (0 ..< (turn == 0 ? 90 : 40)).map { 20 + ($0 * 17 + turn) % 200 }
++                let handoff = Handoff()
++                var iterator = try MTPSpeculativeTokenIterator(
++                    input: LMInput(
++                        tokens: MLXArray(sequence[held...].map(Int32.init)).reshaped(1, -1)),
++                    mainModel: model, drafter: drafter, mainCache: cache,
++                    mtpContinuation: continuation,
++                    parameters: GenerateParameters(
++                        maxTokens: 10, temperature: 0, prefill: .init(stepSize: 32)), blockSize: 2
++                ) { handoff.continuation = $0 }
++                let answer = Array(AnyIterator { iterator.next() })
++                iterator.finalizeGeneration()
++                #expect(iterator.passthroughReason == nil)
++                let end = try #require(handoff.continuation)
++                continuation = end
++                held = end.targetProcessedTokenCount
++                sequence += answer
++                tokens += answer
++                drafts += [iterator.proposedDraftTokens, iterator.acceptedDraftTokens]
++                caches += KVCacheTree.leaves(in: end.state.cache, includingAuxiliary: true)
++                    .flatMap { $0.cache.state.map { $0 * 1 } }
++                eval(caches)
++                if turn == 0 { between() }
++            }
++            return (tokens, drafts, caches)
++        }
++
++        let whole = try load(slots: nil)
++        #expect(expertStreaming(of: whole) == nil)
++        #expect(canStreamExperts(of: whole))
++        let expected = try run(whole)
++        #expect(expected.drafts[0] > 0 && expected.drafts[2] > 0)
++        for (slots, later) in [(2, 2), (3, 8), (8, 4)] {
++            let drafter = try load(slots: slots)
++            let streaming = try #require(expertStreaming(of: drafter))
++            #expect(streaming.slotsPerLayer == slots)
++            let result = try run(drafter) { streaming.resize(slotsPerLayer: later) }
++            #expect(result.tokens == expected.tokens, "\(slots), then \(later) slots")
++            #expect(result.drafts == expected.drafts, "\(slots), then \(later) slots")
++            try #require(result.caches.count == expected.caches.count)
++            for (x, y) in zip(result.caches, expected.caches) {
++                #expect(arrayEqual(x, y).item(Bool.self), "\(slots), then \(later) slots")
++            }
++            #expect(streaming.statistics.read > slots)
++        }
++    }
++
+     @Test func cancelledDrafterPrefillDoesNotSeedPrediction() async throws {
+         try await Task {
+             let model = try predictionModel()

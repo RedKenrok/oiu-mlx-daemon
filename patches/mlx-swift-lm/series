@@ -67,3 +67,6 @@ speed qwen35/symbolic-causal-mask.patch
 speed mistral/sparse-prompt-attention.patch
 speed mistral/8-bit-key-value-cache.patch
 speed mistral/mtp-resume.patch
+speed common/mtp-expert-streaming.patch
+speed qwen4/mtp-expert-streaming.patch
+speed mistral/mtp-expert-streaming.patch

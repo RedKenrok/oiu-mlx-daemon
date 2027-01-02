@@ -121,6 +121,8 @@ public struct Configuration: Sendable {
     /// The most memory for the routed experts of a mixture-of-experts model. The others are read from
     /// the checkpoint file when a step needs them.
     public var expertMemory = ExpertMemory.all
+    /// Whether the experts of an MTP head leave memory together with those of the model. When false, all experts of the head stay in memory.
+    public var mtpExpertStreaming = true
     /// Keeps MLX weight and cache buffers wired up to the GPU working set so macOS does not compress them between requests.
     public var wireMemory = true
     /// Time to keep the GPU awake after the last request so macOS does not unwire buffers. 0 disables keep-warm ticks.
@@ -490,8 +492,8 @@ public struct Configuration: Sendable {
         for key in [
             "context_window", "max_output_tokens", "temperature", "prefill_step_size", "snapshot_interval",
             "memory_cache", "disk_cache", "drafting", "mtp_drafts", "kv_bits", "prefill_bits",
-            "prompt_kernels", "embedding_storage", "expert_memory", "wire_memory", "keep_warm",
-            "keep_warm_on_battery", "preload", "unload_after",
+            "prompt_kernels", "embedding_storage", "expert_memory", "mtp_expert_streaming", "wire_memory",
+            "keep_warm", "keep_warm_on_battery", "preload", "unload_after",
         ] {
             configuration.sources[key] = flags[key] != nil ? "flag" : file[key] != nil ? "file" : "default"
         }
@@ -548,6 +550,12 @@ public struct Configuration: Sendable {
             ?? configuration.embeddingStorage
         configuration.expertMemory =
             try checked("expert_memory").flatMap { ExpertMemory($0) } ?? configuration.expertMemory
+        if let text = string("mtp_expert_streaming") {
+            guard let value = Bool(text) else {
+                throw ConfigurationError(message: "mtp_expert_streaming must be true or false")
+            }
+            configuration.mtpExpertStreaming = value
+        }
         if let text = string("wire_memory") {
             guard let value = Bool(text) else { throw ConfigurationError(message: "wire_memory must be true or false") }
             configuration.wireMemory = value
@@ -672,6 +680,7 @@ public struct Configuration: Sendable {
         if old.promptKernels != new.promptKernels { record("prompt_kernels") }
         if old.embeddingStorage != new.embeddingStorage { record("embedding_storage") }
         if old.expertMemory != new.expertMemory { record("expert_memory") }
+        if old.mtpExpertStreaming != new.mtpExpertStreaming { record("mtp_expert_streaming") }
         if old.wireMemory != new.wireMemory { record("wire_memory") }
         if old.keepWarm != new.keepWarm { record("keep_warm") }
         if old.keepWarmOnBattery != new.keepWarmOnBattery { record("keep_warm_on_battery") }

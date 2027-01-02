@@ -232,7 +232,7 @@ public enum Calibration {
             contextWindow: window, largestPrompt: passing, workingSetBytes: workingSet,
             fingerprint: checkpointFingerprint, mtp: model.mtp, mtpDrafts: model.mtpDrafts,
             prefillStepSize: model.prefillStepSize, wireMemory: model.wireMemory, kvBits: model.kvBits,
-            expertMemory: model.expertMemory
+            expertMemory: model.expertMemory, mtpExpertStreaming: model.mtpExpertStreaming
         )
         .save(folder: model.folderName, cacheDirectory: model.cacheDirectory)
         print("Saved \(key) = \(window) in \(settings.file.path) (was \(model.contextWindow)).")

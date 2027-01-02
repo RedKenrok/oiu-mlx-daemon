@@ -32,6 +32,7 @@ struct FeatureSettingsTests {
         let defaults = Configuration()
         #expect(defaults.embeddingStorage == .auto)
         #expect(defaults.expertMemory == .all)
+        #expect(defaults.mtpExpertStreaming == true)
         #expect(defaults.wireMemory == true)
         #expect(defaults.keepWarm.seconds == 300)
         #expect(defaults.diskCache == .gigabytes(5))
@@ -44,6 +45,7 @@ struct FeatureSettingsTests {
             models_directory = "\(root.path)"
             embedding_storage = "file"
             expert_memory = "auto"
+            mtp_expert_streaming = false
             wire_memory = false
             keep_warm = 120
             disk_cache = 0
@@ -53,6 +55,7 @@ struct FeatureSettingsTests {
             [models."SmallModel"]
             embedding_storage = "memory"
             expert_memory = 2.5
+            mtp_expert_streaming = true
             wire_memory = true
             keep_warm = 0
             disk_cache = 4
@@ -70,6 +73,7 @@ struct FeatureSettingsTests {
         // LargeModel inherits global TOML settings.
         #expect(large.embeddingStorage == .file)
         #expect(large.expertMemory == .automatic)
+        #expect(large.mtpExpertStreaming == false)
         #expect(large.wireMemory == false)
         #expect(large.keepWarm.seconds == 120)
         #expect(large.diskCache == .gigabytes(0))
@@ -80,6 +84,7 @@ struct FeatureSettingsTests {
         // SmallModel overrides every feature setting from its [models."SmallModel"] table.
         #expect(small.embeddingStorage == .memory)
         #expect(small.expertMemory == .atMost(.megabytes(2500)))
+        #expect(small.mtpExpertStreaming == true)
         #expect(small.wireMemory == true)
         #expect(small.keepWarm.seconds == 0)
         #expect(small.diskCache == .gigabytes(4))
@@ -93,6 +98,7 @@ struct FeatureSettingsTests {
                 "--config=\(configFile.path)",
                 "--embedding-storage=auto",
                 "--expert-memory=auto",
+                "--mtp-expert-streaming=false",
                 "--wire-memory", "false",
                 "--keep-warm=45",
                 "--disk-cache=0",
@@ -102,6 +108,7 @@ struct FeatureSettingsTests {
         let flaggedSmall = try #require(try ModelCatalog(withFlags).model(named: "SmallModel"))
         #expect(flaggedSmall.embeddingStorage == .auto)
         #expect(flaggedSmall.expertMemory == .automatic)
+        #expect(flaggedSmall.mtpExpertStreaming == false)
         #expect(flaggedSmall.wireMemory == false)
         #expect(flaggedSmall.keepWarm.seconds == 45)
         #expect(flaggedSmall.diskCache == .gigabytes(0))
@@ -121,6 +128,7 @@ struct FeatureSettingsTests {
             ["expert_memory": "0"],
             ["drafting": "true"],
             ["prefill_bits": "true"],
+            ["mtp_expert_streaming": "auto"],
             ["wire_memory": "yes"],
             ["keep_warm": "-5"],
             ["disk_cache": "-1"],
@@ -134,6 +142,7 @@ struct FeatureSettingsTests {
             ("embedding_storage", "invalid"),
             ("expert_memory", "0"),
             ("drafting", "guess"),
+            ("mtp_expert_streaming", "1"),
             ("wire_memory", "1"),
             ("keep_warm", "-1"),
             ("disk_cache", "-2"),
@@ -162,6 +171,7 @@ struct FeatureSettingsTests {
                 "models.SmallModel.drafting", "copy",
                 "models.SmallModel.mtp_drafts", "4",
                 "models.SmallModel.embedding_storage", "file",
+                "models.SmallModel.mtp_expert_streaming", "false",
                 "models.SmallModel.wire_memory", "false",
                 "models.SmallModel.keep_warm", "0",
                 "models.SmallModel.disk_cache", "0",
@@ -172,6 +182,7 @@ struct FeatureSettingsTests {
             ("models.SmallModel.drafting", "copy"),
             ("models.SmallModel.mtp_drafts", "4"),
             ("models.SmallModel.embedding_storage", "file"),
+            ("models.SmallModel.mtp_expert_streaming", "false"),
             ("models.SmallModel.wire_memory", "false"),
             ("models.SmallModel.keep_warm", "0s"),
             ("models.SmallModel.disk_cache", "0GB"),
@@ -205,6 +216,20 @@ struct FeatureSettingsTests {
         // Explicit overrides win regardless of weight size.
         #expect(Engine.embeddingStorage(for: root, mode: .file, workingSetBytes: 100_000) == .backed)
         #expect(Engine.embeddingStorage(for: root, mode: .memory, workingSetBytes: 100) == .resident)
+    }
+
+    /// The log says why `mtp_expert_streaming` has no effect, and a change of it needs a restart.
+    @Test func headStreamingNeedsAHeadWithStreamedExperts() throws {
+        #expect(Engine.reasonHeadStreamingIsUnused(modelStreams: true, headCanStream: true) == nil)
+        let reasons = [(false, true), (true, nil), (true, false)].map {
+            Engine.reasonHeadStreamingIsUnused(modelStreams: $0.0, headCanStream: $0.1)
+        }
+        #expect(Set(reasons.compactMap { $0 }).count == 3)
+
+        let changed = try Configuration.resolve(values: ["mtp_expert_streaming": false], flags: [:])
+        let changes = Configuration.classifyChanges(
+            from: try Configuration.resolve(values: [:], flags: [:]), to: changed)
+        #expect(changes.restartDaemon == ["mtp_expert_streaming"])
     }
 
     #if !OIU_REQUIRED_PATCHES_ONLY

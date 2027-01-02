@@ -197,9 +197,43 @@ struct CalibrationTests {
             var model = Configuration()
             model.model = directory.path
             model.expertMemory = .atMost(.gigabytes(6))
+            model.mtpExpertStreaming = false
             #expect(
                 record.mismatches(for: model, workingSetBytes: nil, currentFingerprint: nil).count == count,
                 "\(type)")
+        }
+    }
+
+    /// `mtp_expert_streaming` makes a calibration out of date only for a model that streams its experts and drafts with a head. An older record has the head in memory.
+    @Test func headStreamingOnlyMattersWithAHeadAndStreamedExperts() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("oiu-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let weights = directory.appendingPathComponent("model.safetensors")
+        // The weights in this test take 0 bytes, so they are larger than a working set of -1.
+        let (fits, tooLarge) = (24_000_000_000, -1)
+        for (type, memory, drafting, head, workingSet, recorded, count) in [
+            ("qwen4_moe", ExpertMemory.automatic, "mtp", "mtp.a", fits, true, 0),
+            ("qwen4_moe", .automatic, "mtp", "mtp.a", fits, false, 1),
+            ("qwen4_moe", .automatic, "mtp", "mtp.a", fits, nil, 1),
+            ("qwen4_moe", .automatic, "mtp", "a", fits, false, 0),
+            ("qwen4_moe", .automatic, "copy", "mtp.a", fits, false, 0),
+            ("qwen4_moe", .all, "mtp", "mtp.a", fits, nil, 0), ("qwen4_moe", .all, "mtp", "mtp.a", fits, false, 0),
+            ("qwen4_moe", .all, "mtp", "mtp.a", tooLarge, false, 1),
+            ("qwen3_5", .all, "mtp", "mtp.a", fits, false, 0),
+        ] as [(String, ExpertMemory, String, String, Int, Bool?, Int)] {
+            try FeatureSettingsTests.writeMinimalSafetensors(names: [head], to: weights)
+            try Data(#"{"model_type":"\#(type)"}"#.utf8).write(to: directory.appendingPathComponent("config.json"))
+            var model = Configuration()
+            model.model = directory.path
+            model.expertMemory = memory
+            model.drafting = [drafting]
+            let record = Calibration.Record(
+                contextWindow: 65_536, largestPrompt: 70_000, workingSetBytes: workingSet, expertMemory: memory,
+                mtpExpertStreaming: recorded)
+            #expect(
+                record.mismatches(for: model, workingSetBytes: nil, currentFingerprint: nil).count == count,
+                "\(type), \(memory), \(drafting), \(head), \(workingSet), \(String(describing: recorded))")
         }
     }
 

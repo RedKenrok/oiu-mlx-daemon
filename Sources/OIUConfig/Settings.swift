@@ -250,6 +250,8 @@ public struct Settings {
             return (model.embeddingStorage.rawValue, place(model.sources[name]))
         case "expert_memory":
             return (model.expertMemory.description, place(model.sources[name]))
+        case "mtp_expert_streaming":
+            return (model.mtpExpertStreaming, place(model.sources[name]))
         case "wire_memory":
             return (model.wireMemory, place(model.sources[name]))
         case "keep_warm":

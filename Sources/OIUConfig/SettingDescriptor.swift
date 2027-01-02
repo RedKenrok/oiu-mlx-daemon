@@ -426,6 +426,13 @@ public struct SettingDescriptor: Sendable {
                 "Most memory for the routed experts of Qwen4 or Mistral 5 Nano, auto for as many as fit, or all. The others are read from the SSD when needed, which is slower. With all, some still leave memory when the weights are larger than the GPU working set."
         ),
         SettingDescriptor(
+            key: "mtp_expert_streaming", flag: "mtp-expert-streaming", valueType: .bool, defaultDisplay: "true",
+            defaultValue: { Configuration().mtpExpertStreaming }, scopes: [.global, .profile], group: .tuning,
+            reloadBehavior: .restartDaemon,
+            purpose:
+                "Let the experts of the MTP head of Qwen4 or Mistral 5 Nano leave memory together with those of the model. With false, all experts of the head stay in memory. It has no effect while all experts of the model are in memory, or without an MTP head."
+        ),
+        SettingDescriptor(
             key: "wire_memory", flag: "wire-memory", valueType: .bool, defaultDisplay: "true",
             defaultValue: { Configuration().wireMemory }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,

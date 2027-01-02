@@ -6,7 +6,7 @@ At 4 bits, the language model takes 53 GB, and 48 GB of that are routed experts.
 
 ## The change
 
-- The language model lists its 28 expert layers (`ExpertStreamingModel`). The MTP head keeps all of its experts in memory.
+- The language model lists its 28 expert layers (`ExpertStreamingModel`). The MTP head is a model of its own, and [mistral/mtp-expert-streaming](mtp-expert-streaming.md) lists its layer.
 - A few tokens go through `ExpertSlots.outputsByRow`, and a prompt chunk through `ExpertSlots.outputsByExpert`, as for [Qwen4](../qwen4/expert-streaming.md). The layers of this model are not compiled as one trace, so no trace has to end at the router.
 - With all experts in memory, the code runs as before.
 
