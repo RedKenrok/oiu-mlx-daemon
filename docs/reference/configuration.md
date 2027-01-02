@@ -351,8 +351,8 @@ A shared cache also holds models for other programs. `oiu models` and `oiu docto
 | Reason | Meaning |
 |---|---|
 | `incomplete download` | A weight file is missing, or the Hugging Face tools are still downloading. `model.safetensors.index.json` names the weight files. Without that file, a name such as `model-00001-of-00004.safetensors` gives the number of files. Some converted models have an index that names files of the original model. oiu then accepts the `model*.safetensors` files when they are complete by themselves and no download is busy. |
-| `unsupported model type TYPE` | This build cannot load the `model_type` in `config.json` as a chat or embedding model. Image generators and draft models get this reason too. |
-| `no supported tokenizer` | The model has neither `tokenizer.json` nor `tiktoken.model`. |
+| `unsupported model type TYPE` | This build cannot load the `model_type` in `config.json` as a chat or embedding model. Image generators and most draft models get this reason too. |
+| `no supported tokenizer` | The model has neither `tokenizer.json` nor `tiktoken.model`. Some draft models have none, because they use the tokenizer of the large model. |
 | `no safetensors weights` | The model has no `.safetensors` file, for example because it is a GGUF or PyTorch model. |
 | `no config.json`, `unreadable config.json`, `no model_type in config.json` | oiu cannot tell what the model is. A plain folder without `config.json` counts as no model, so oiu does not report it. |
 
