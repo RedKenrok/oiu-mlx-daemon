@@ -63,7 +63,7 @@ The `reused` count in the log is never equal to `prompt`, even for the same requ
 
 The test sorts JSON keys before parsing synthetic and recorded requests. The template includes tool fields in input order, so a change in key order can change the prompt across runs. Live requests keep their original order.
 
-The test also runs the first conversation's entry through the disk cache into an empty cache, and checks the `disk` path the same way. A correct disk cache gives exactly the numbers of the memory path. It skips the `disk` path for a model whose cache layers the disk cache cannot store, because the daemon turns the disk cache off for such a model. Qwen3.5 and Qwen4 both run it.
+The test also runs the first conversation's entry through the disk cache into an empty cache, and checks the `disk` path the same way, once with plain and once with encrypted files. A correct disk cache gives exactly the numbers of the memory path. It skips the `disk` path for a model whose cache layers the disk cache cannot store, because the daemon turns the disk cache off for such a model. Qwen3.5 and Qwen4 both run it.
 
 To run the same check on a real conversation, also set `TEST_RUNNER_OIU_TEST_REQUEST` to a request body that a daemon recorded with `record_requests`. The test then reads the conversation up to its last assistant turn into the cache, and compares the cached and fresh reads of the whole request. A long recording takes a few minutes with the 4B model.
 

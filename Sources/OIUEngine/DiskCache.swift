@@ -1047,6 +1047,9 @@ public final class DiskCache {
                 eval(boundary)
                 track.boundaries[length] = boundary
                 drafter = track.heldTokens == length - 1 ? track : nil
+            } catch let error as DiskCacheError where error.damagedFileURL != nil {
+                // The file stays damaged otherwise, because a later write does not replace a file that exists.
+                throw error
             } catch {
                 log("could not read the MTP head's cache from disk: \(error)")
             }

@@ -24,7 +24,8 @@ Everything oiu writes for its own operation lives in `cache_directory` (`~/Libra
 | Situation | Protected |
 | --- | --- |
 | Someone copies the cache folder to another Mac or disk, or a sync or backup program does | Yes |
-| Old data stays in free space on the SSD or in an APFS snapshot after `oiu cache clear` | Yes, because the key is deleted too |
+| Someone reads old data from free space on the SSD or from an APFS snapshot, on another Mac | Yes |
+| The same on this Mac, after `oiu cache clear` | No. Clearing deletes the key file too, but a snapshot or free space can still hold it |
 | The Mac is stolen while it is off | Yes. FileVault, the disk encryption of macOS, protects against this as well |
 | Another program that runs as your user | No, because it can use the same key |
 | An administrator of the running Mac | No |

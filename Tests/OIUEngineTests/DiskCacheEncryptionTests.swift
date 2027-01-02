@@ -152,6 +152,53 @@ struct DiskCacheEncryptionTests {
         #expect(disk.records.isEmpty)
     }
 
+    /// Tokens that do not open match nothing, and do not stop the writes of other conversations.
+    @Test func damagedTokensLeaveTheOtherConversationsAlone() throws {
+        let directory = try DiskCacheTests.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try Self.open(directory, encrypted: true)
+        try disk.write(Self.entry())
+        try disk.index.execute("UPDATE conversations SET tokens_blob = zeroblob(length(tokens_blob));")
+        #expect(disk.findBestMatch(for: Self.tokens + [1, 2]) == nil)
+        try disk.write(DiskCacheTests.entry(tokens: Array(1...12), snapshots: [12]))
+        #expect(disk.conversationCount == 2)
+        #expect(disk.findBestMatch(for: Array(1...14))?.length == 12)
+    }
+
+    /// A damaged part of the draft head goes with its conversation. It would otherwise stay damaged for good.
+    @Test func aDamagedHeadRemovesTheConversation() throws {
+        let directory = try DiskCacheTests.temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let disk = try Self.open(directory, encrypted: true)
+        try disk.write(Self.entry())
+        for file in Self.files(in: disk.blocksDirectory) {
+            // The arrays are in the order of their names, so the last one belongs to the head.
+            var data = try Data(contentsOf: file)
+            data[data.count - 20] ^= 1
+            try data.write(to: file)
+        }
+        let cache = PromptCache(budget: 1 << 30, disk: disk)
+        let lease = cache.lease(
+            tokens: Self.tokens + [1, 2], key: nil, makeDrafterLayers: { [KVCacheSimple()] },
+            makeLayers: { [KVCacheSimple(), MambaCache()] })
+        #expect(lease.decision == .miss)
+        #expect(disk.records.isEmpty)
+    }
+
+    /// Without a place for the key, the error is one that the load of a model survives.
+    @Test func aKeyThatCannotBeWrittenIsAKeyError() throws {
+        let directory = try DiskCacheTests.temporaryDirectory()
+        let prompts = directory.appendingPathComponent("prompts")
+        let manager = FileManager.default
+        try manager.createDirectory(
+            at: prompts, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o500])
+        defer {
+            try? manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: prompts.path)
+            try? manager.removeItem(at: directory)
+        }
+        #expect(throws: DiskCacheKeyError.self) { try Self.open(directory, encrypted: true) }
+    }
+
     /// A switch in either direction removes the files of all models, not only those of the loaded one.
     @Test func aSwitchRemovesTheFilesOfAllModels() throws {
         let directory = try DiskCacheTests.temporaryDirectory()

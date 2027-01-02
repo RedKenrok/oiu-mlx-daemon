@@ -30,9 +30,8 @@ struct DiskCacheCipher: Sendable {
         nameKey = derive("names")
     }
 
-    /// Reads the keys from `file`, which `prepare` wrote on this Mac. Throws a `DiskCacheKeyError` when the Secure Enclave does not answer.
-    init(file: URL) throws {
-        let data = try Data(contentsOf: file)
+    /// Reads the keys from `data`, the contents of a key file that `prepare` wrote on this Mac. Throws a `DiskCacheKeyError` when the Secure Enclave does not answer.
+    private init(data: Data) throws {
         self = try Self.askingEnclave { try DiskCacheCipher(fileContents: data) }
     }
 
@@ -91,6 +90,17 @@ struct DiskCacheCipher: Sendable {
     ///
     /// The key file exists exactly while the files are encrypted. So a switch in either direction removes all files of all models first, and so does a key from another Mac. When there is no key, this throws and leaves no plain files.
     static func prepare(root: URL, encrypted: Bool) throws -> DiskCacheCipher? {
+        do {
+            return try prepareFiles(root: root, encrypted: encrypted)
+        } catch let error as DiskCacheKeyError {
+            throw error
+        } catch {
+            throw DiskCacheKeyError(reason: error)
+        }
+    }
+
+    /// Does the work of `prepare`, and can also throw the errors of files and keys.
+    private static func prepareFiles(root: URL, encrypted: Bool) throws -> DiskCacheCipher? {
         let file = root.appendingPathComponent(keyFileName)
         let hasKey = FileManager.default.fileExists(atPath: file.path)
         guard encrypted else {
@@ -98,23 +108,28 @@ struct DiskCacheCipher: Sendable {
             return nil
         }
         if hasKey {
-            do {
-                return try DiskCacheCipher(file: file)
-            } catch let error as DiskCacheKeyError {
-                // No answer says nothing about the key, so the files stay for the next time.
-                throw error
-            } catch {
-                log("could not use the key of the disk cache: \(error)", category: .cache)
+            // A key file that cannot be read now may be fine later, so that error leaves the files as well.
+            let data = try Data(contentsOf: file)
+            // Tried twice, because the other way out removes all files.
+            for _ in 1...2 {
+                do {
+                    return try DiskCacheCipher(data: data)
+                } catch let error as DiskCacheKeyError {
+                    // No answer says nothing about the key, so the files stay for the next time.
+                    throw error
+                } catch {
+                    log("could not use the key of the disk cache: \(error)", category: .cache)
+                }
             }
             // When the Secure Enclave cannot make a key either, this throws, and the files stay as well.
-            let data = try makeKeyData()
+            let newData = try makeKeyData()
             try removeAll(in: root, reason: "their key does not work on this Mac")
-            try write(data, to: file)
+            try write(newData, to: file)
         } else {
             try removeAll(in: root, reason: "the encryption was turned on")
             try write(makeKeyData(), to: file)
         }
-        return try DiskCacheCipher(file: file)
+        return try DiskCacheCipher(data: Data(contentsOf: file))
     }
 
     /// Writes the key file, readable by the user only from the start.
@@ -247,10 +262,13 @@ struct SealedArrayFile {
         defer { try? handle.close() }
         var arrays: [String: MLXArray] = [:]
         for item in header.items where item.name.hasPrefix(prefix) {
-            try handle.seek(toOffset: UInt64(dataStart + item.offset))
-            let sealed = try handle.read(upToCount: item.length) ?? Data()
-            let data = try cipher.open(sealed, place: Self.place("array " + item.name, in: url))
-            arrays[item.name] = MLXArray(data, item.shape, dtype: item.type)
+            // Foundation can keep the buffers of a read until the pool ends, which is otherwise after the whole load.
+            arrays[item.name] = try autoreleasepool {
+                try handle.seek(toOffset: UInt64(dataStart + item.offset))
+                let sealed = try handle.read(upToCount: item.length) ?? Data()
+                let data = try cipher.open(sealed, place: Self.place("array " + item.name, in: url))
+                return MLXArray(data, item.shape, dtype: item.type)
+            }
         }
         return arrays
     }
@@ -281,12 +299,14 @@ struct SealedArrayFile {
         try handle.write(contentsOf: header)
         for item in items {
             guard let array = arrays[item.name] else { continue }
-            let sealed = try cipher.seal(
-                array.asData(access: .noCopyIfContiguous).data, place: place("array " + item.name, in: url))
-            guard sealed.count == item.length else {
-                throw DiskCacheError(message: "array \(item.name) has another size than its type and shape")
+            try autoreleasepool {
+                let sealed = try cipher.seal(
+                    array.asData(access: .noCopyIfContiguous).data, place: place("array " + item.name, in: url))
+                guard sealed.count == item.length else {
+                    throw DiskCacheError(message: "array \(item.name) has another size than its type and shape")
+                }
+                try handle.write(contentsOf: sealed)
             }
-            try handle.write(contentsOf: sealed)
         }
     }
 }

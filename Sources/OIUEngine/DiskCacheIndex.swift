@@ -456,7 +456,7 @@ final class DiskCacheIndex {
         return try readSummary(from: statement)
     }
 
-    /// Loads ONLY the binary token list for a single candidate conversation.
+    /// Loads ONLY the binary token list for a single candidate conversation, or nil when it is missing or damaged.
     func conversationTokens(named name: String) throws -> [Int]? {
         let statement = try prepare("SELECT tokens_blob FROM conversations WHERE name = ?;")
         defer { sqlite3_finalize(statement) }
@@ -466,7 +466,9 @@ final class DiskCacheIndex {
         let length = Int(sqlite3_column_bytes(statement, 0))
         guard let pointer, length > 0 else { return [] }
         let stored = Data(bytes: pointer, count: length)
-        return Self.decodeTokens(try cipher?.open(stored, place: "tokens " + name) ?? stored)
+        guard let cipher else { return Self.decodeTokens(stored) }
+        // Tokens that do not open belong to no conversation that can match. An error here would stop the writes of all others.
+        return (try? cipher.open(stored, place: "tokens " + name)).map(Self.decodeTokens)
     }
 
     /// Lists conversation summaries for `model` (or all models when nil), ordered oldest-first by `last_use`,
@@ -590,7 +592,7 @@ final class DiskCacheIndex {
     // MARK: - SQLite helpers
 
     /// Executes a SQL string that returns no rows.
-    private func execute(_ sql: String) throws {
+    func execute(_ sql: String) throws {
         var errorMessage: UnsafeMutablePointer<CChar>?
         if sqlite3_exec(database, sql, nil, nil, &errorMessage) != SQLITE_OK {
             let reason = errorMessage.map { String(cString: $0) } ?? lastErrorMessage()

@@ -146,8 +146,15 @@ actor EngineActor {
                 category: .cache)
             fingerprint = nil
         }
-        let disk = try await Engine.openDiskCache(
-            configuration, fingerprint: fingerprint, container: container, effectiveKVBits: effectiveKVBits)
+        let disk: DiskCache?
+        do {
+            disk = try await Engine.openDiskCache(
+                configuration, fingerprint: fingerprint, container: container, effectiveKVBits: effectiveKVBits)
+        } catch let error as DiskCacheKeyError {
+            // Plain files are no replacement for encrypted ones, and the model works without the cache.
+            log("the disk cache is off until the model loads again: \(error)", category: .cache)
+            disk = nil
+        }
         let drafterBox = NonSendableClosureBox<Void, (any ResumableMTPDrafterModel)?> { _ in nil }
         let extractedDrafter: (any ResumableMTPDrafterModel)?
         if let drafterContainer {

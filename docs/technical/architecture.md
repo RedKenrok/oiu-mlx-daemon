@@ -155,7 +155,7 @@ With `disk_cache_encryption = true`, `DiskCacheCipher` encrypts everything in `p
 - **Files.** `SealedArrayFile` seals the header and each array on its own with AES-256-GCM. So a load decrypts one layer at a time, and its memory stays near the size of the cache. Each part is bound to its folder, file and name, so a part in the place of another does not open. A part that does not open counts as a damaged file. The files keep the extension `.safetensors`, but have a format of their own.
 - **Index.** The tokens in `tokens_blob` are sealed, also in the log file of SQLite. Counts, sizes and times stay readable, because queries need them.
 - **Names.** The hashes that name blocks, points and conversations need the key. Otherwise someone who guesses a text could check whether it was in the cache.
-- **Switching.** The key file exists exactly while the files are encrypted. So a switch in either direction removes the files of all models when the next model loads with the disk cache on. A key that does not work on this Mac does the same, and gives a new key. When the Secure Enclave does not answer, the disk cache stays off until the model loads again, and the files stay. oiu never writes plain files instead.
+- **Switching.** The key file exists exactly while the files are encrypted. So a switch in either direction removes the files of all models when the next model loads with the disk cache on. A key that does not work on this Mac does the same, and gives a new key. When the Secure Enclave does not answer, the disk cache stays off until the model loads again, and encrypted files stay. Plain files go before the new key is made, so they are gone also when that fails. oiu never writes plain files instead.
 
 ### Writes and limits
 

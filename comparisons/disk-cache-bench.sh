@@ -58,8 +58,8 @@ start_server() { # LOG
     comparisons/stream-time.sh "$work/warm.json" "unix:$work/oiu.sock" >/dev/null
 }
 
-# The largest memory that the server has had.
-peak_memory() { footprint -p "$server" 2>/dev/null | sed -nE 's/.*phys_footprint_peak: *(.*)/\1/p' | head -1; }
+# The memory of the server now (phys_footprint), or the most since its start (phys_footprint_peak). The peak includes the load of the model.
+memory() { footprint -p "$server" 2>/dev/null | sed -nE "s/.*$1: *(.*)/\1/p" | head -1; }
 
 comparisons/source-prompt.sh 50000 2000 8 | jq --arg model "$model" '.model = $model' > "$work/warm.json"
 for characters in ${CHARACTERS:-20000 340000}; do
@@ -67,7 +67,9 @@ for characters in ${CHARACTERS:-20000 340000}; do
     jq '.messages += [{role: "assistant", content: "It is part of a library for arrays."}, {role: "user", content: "Which function is the longest? Answer in one sentence."}]' "$work/first.json" > "$work/second.json"
     round=1
     while [ "$round" -le "$rounds" ]; do
-        for encryption in false true; do
+        # The order changes each round, because the Mac gets warmer during a run.
+        if [ $((round % 2)) -eq 1 ]; then order="false true"; else order="true false"; fi
+        for encryption in $order; do
             rm -rf "$work/cache"
             printf 'models_directory = "%s"\nmemory_guard = "aggressive"\ndisk_cache = "20GB"\ndisk_cache_encryption = %s\n[models."%s"]\n%s\n' "$models_dir" "$encryption" "$model" "${EXTRA_CONFIG:-}" > "$work/config.toml"
             if [ ! -f "$models_dir/$model/chat_template.jinja" ]; then
@@ -76,16 +78,18 @@ for characters in ${CHARACTERS:-20000 340000}; do
             start_server "$work/write.log"
             first=$(comparisons/stream-time.sh "$work/first.json" "unix:$work/oiu.sock")
             stop_server
-            write_seconds=$(sed -nE 's/.*wrote the prompt caches to disk in ([0-9.]+) s.*/\1/p' "$work/write.log" | tail -1)
+            write_seconds=$(sed -nE 's/.*wrote [0-9]+ prompt caches to disk in ([0-9.]+) s.*/\1/p' "$work/write.log" | tail -1)
+            [ -n "$write_seconds" ] || { echo "the server wrote no conversation" >&2; cat "$work/write.log" >&2; exit 1; }
             bytes=$(du -sk "$work/cache/prompts" | cut -f 1)
             start_server "$work/read.log"
+            before=$(memory phys_footprint)
             second=$(comparisons/stream-time.sh "$work/second.json" "unix:$work/oiu.sock")
-            peak=$(peak_memory)
+            peak=$(memory phys_footprint_peak)
             reused=$(grep -c 'cache=disk' "$work/read.log" || true)
             stop_server
             jq -cn --arg model "$model" --argjson characters "$characters" --argjson round "$round" --argjson encryption "$encryption" \
-                --argjson first "$first" --argjson second "$second" --arg write "$write_seconds" --argjson kilobytes "$bytes" --arg peak "$peak" --argjson reused "$reused" \
-                '{model: $model, characters: $characters, round: $round, encryption: $encryption, write_seconds: ($write | tonumber? // null), kilobytes: $kilobytes, continued_from_disk: ($reused > 0), peak_memory: $peak, first: $first, second: $second}' | tee -a "$out_file"
+                --argjson first "$first" --argjson second "$second" --arg write "$write_seconds" --argjson kilobytes "$bytes" --arg before "$before" --arg peak "$peak" --argjson reused "$reused" \
+                '{model: $model, characters: $characters, round: $round, encryption: $encryption, write_seconds: ($write | tonumber? // null), kilobytes: $kilobytes, continued_from_disk: ($reused > 0), memory_before: $before, peak_memory: $peak, first: $first, second: $second}' | tee -a "$out_file"
         done
         round=$((round + 1))
     done

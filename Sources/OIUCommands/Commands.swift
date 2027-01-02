@@ -430,11 +430,11 @@ public enum Commands {
                 if clear { try manager.removeItem(at: folder) }
             }
             if clear {
-                // Without the key, encrypted data that is still in free space on the SSD stays unreadable.
+                // The next encrypted cache gets a new key.
                 for indexName in ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm", "key"] {
                     let indexURL = promptsRoot.appendingPathComponent(indexName)
                     if manager.fileExists(atPath: indexURL.path) {
-                        try? manager.removeItem(at: indexURL)
+                        try manager.removeItem(at: indexURL)
                     }
                 }
             }
