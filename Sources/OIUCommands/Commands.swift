@@ -137,7 +137,8 @@ public enum Commands {
                 "help":
                     (["oiu COMMAND", ""] + help.keys.sorted().map { "  " + help[$0]! } + [
                         "", "Use --json for inspection commands. Select a settings file with --config FILE.",
-                        "Default: ~/.config/oiu/config.toml. Without model or models_directory, oiu serves ~/Models.",
+                        "Default: ~/.config/oiu/config.toml.",
+                        "Without model or models_directory, oiu serves the models in the Hugging Face cache, where hf download puts them.",
                         "Example: models_directory = \"~/Models\"",
                     ]).joined(separator: "\n")
             ]
@@ -206,7 +207,8 @@ public enum Commands {
         case "settings":
             if words.first == "set" || words.first == "unset" {
                 let changed = try Settings.edit(
-                    file: settings.file, arguments: Array(words.dropFirst()), unset: words.first == "unset")
+                    file: settings.file, arguments: Array(words.dropFirst()), unset: words.first == "unset",
+                    environment: settings.environment)
                 if !changed {
                     return ["status": "unchanged", "file": settings.file.path]
                 }
@@ -228,7 +230,18 @@ public enum Commands {
         case "cache" where words == ["list"] || words == ["clear"]:
             return try cache(configuration, clear: words == ["clear"])
         case "models" where words.isEmpty, "doctor" where words.isEmpty || words == ["--live"]:
-            let catalog = try ModelCatalog(configuration)
+            let service = serviceConfiguration(for: settings, installed: installed)
+            let catalog: ModelCatalog
+            do {
+                catalog = try ModelCatalog(configuration)
+            } catch let error as ConfigurationError {
+                // The models can be in the cache of this shell, while the LaunchAgent looks in another one.
+                guard
+                    let warning = movedCacheWarning(
+                        service ?? configuration, shell: ProcessInfo.processInfo.environment)
+                else { throw error }
+                throw ConfigurationError(message: "\(error). Also, \(warning)")
+            }
             // Show every accepted name, so a user can see which short, full and lowercase names work.
             let models = catalog.models.map {
                 [
@@ -240,7 +253,8 @@ public enum Commands {
                 ["name": $0.name.fullName, "path": $0.path, "skipped": $0.skipReason ?? ""] as [String: Any]
             }
             if command == "models" { return ["models": models, "skipped": skipped] }
-            let diagnostics = try diagnose(configuration, catalog: catalog, live: words == ["--live"])
+            let diagnostics = try diagnose(
+                configuration, catalog: catalog, service: service, live: words == ["--live"])
             var result: [String: Any] = [
                 "file": settings.file.path, "models": models, "skipped": skipped, "socket": configuration.socket,
                 "cache_directory": configuration.cacheDirectory, "live": !words.isEmpty, "status": "ok",
@@ -345,7 +359,8 @@ public enum Commands {
             }
         }
         let fetched = try await ChatTemplateFetcher.fetch(
-            for: model, settingsFile: settings.file, fromRepository: targetRepository, fetcher: fetcher)
+            for: model, settingsFile: settings.file, fromRepository: targetRepository,
+            environment: settings.environment, fetcher: fetcher)
         let reloaded = reloadIfRunning()
         return [
             "model": fetched.model,

@@ -76,7 +76,7 @@ The daemon writes one line per request to standard error, with sizes and times. 
 
 ## Serve several models
 
-Put each MLX checkpoint in its own folder under one parent. Without `model` or `models_directory`, the daemon serves the folders in `~/Models`, so a checkpoint there needs no settings at all. Try another parent with `oiu serve --models-directory ~/path/to/models`. To keep the selection, replace the top-level `model` and `model_id` in `~/.config/oiu/config.toml` with a directory setting. The [example TOML](examples/models.toml) assumes three matching folder names. Omit any tables for folders you do not have.
+Put each MLX checkpoint in its own folder under one parent. Try it with `oiu serve --models-directory ~/Models`. Without `model` or `models_directory`, the daemon serves the models in the [Hugging Face cache](reference/configuration.md#where-oiu-looks-for-models). To keep the selection, replace the top-level `model` and `model_id` in `~/.config/oiu/config.toml` with a directory setting. The [example TOML](examples/models.toml) assumes three matching folder names. Omit any tables for folders you do not have.
 
 ```toml
 models_directory = "~/Models"
@@ -94,7 +94,7 @@ temperature = 0.2
 enabled = false
 ```
 
-By default, a plain folder appears under its folder name. A model from the Hugging Face cache appears under its repository name. A `model_id` in its table sets an alias, which `/v1/models` lists instead. Requests may use the alias or the name, also in lower case. `models_directory` may also be a Hugging Face cache, such as `~/.cache/huggingface/hub`, where `hf download` puts its models. Those have an owner as well ([names](reference/configuration.md#names)). `oiu models` lists the models, and those that oiu skips with the reason. A table only holds the settings that differ from the global ones. Without a `temperature`, each checkpoint uses its own `generation_config.json`. A context window above the checkpoint's declared limit is lowered to that limit. Use the exact name in the table header, and put quotes around it. Disable any checkpoint that would be too large for this Mac. The daemon lists available models without loading their weights. A chat request chooses a model by ID. Changing models saves the previous prompt caches when disk caching is enabled, releases the old weights and loads the requested model. Switching takes time. All models share one queue.
+By default, a plain folder appears under its folder name. A model from the Hugging Face cache appears under its repository name. A `model_id` in its table sets an alias, which `/v1/models` lists instead. Requests may use the alias or the name, also in lower case. Those models have an owner as well ([names](reference/configuration.md#names)). `oiu models` lists the models, and those that oiu skips with the reason. A table only holds the settings that differ from the global ones. Without a `temperature`, each checkpoint uses its own `generation_config.json`. A context window above the checkpoint's declared limit is lowered to that limit. Use the exact name in the table header, and put quotes around it. Disable any checkpoint that would be too large for this Mac. The daemon lists available models without loading their weights. A chat request chooses a model by ID. Changing models saves the previous prompt caches when disk caching is enabled, releases the old weights and loads the requested model. Switching takes time. All models share one queue.
 
 ```sh
 oiu models --config ~/.config/oiu/config.toml

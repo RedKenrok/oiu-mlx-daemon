@@ -127,7 +127,9 @@ public enum ModelDiscovery {
         }
         guard let snapshot = found else {
             throw ConfigurationError(
-                message: "no model \(name.fullName) in \(directory). Start the value with ./ if it is a path")
+                message:
+                    "no model \(name.fullName) in \(directory). Download it first, or start the value with ./ if it is a path"
+            )
         }
         if let missing = snapshot.missingPart {
             throw ConfigurationError(message: "cannot use \(name.fullName) in \(directory): \(missing)")

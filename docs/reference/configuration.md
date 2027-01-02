@@ -49,9 +49,9 @@ SETTINGS: [--config FILE] [--model DIR | --models-directory DIR] [--model-id NAM
 | `unload` | Stops a running daemon (`SIGTERM`, then `SIGUSR1` after `--timeout` seconds, 60 by default) so macOS reclaims all model memory without waking a waiting service. Add `--weights-only` (and optionally `--if-idle`) to call `POST /v1/oiu/unload` on the Unix socket instead, persisting caches and dropping weights while keeping the daemon running. See [unload behaviour](#unload-behaviour) below. |
 | `reload` | Validates the settings file, model catalog, TLS files and API keys, then sends `SIGHUP` to a running LaunchAgent daemon. API keys, renewed TLS certificates, the model list and live settings apply immediately without dropping active requests; model-level changes finish any running request and exit cleanly so launchd starts a fresh daemon; listener address or port changes require `oiu install`. `settings set`, `remote renew` and `models template` trigger a reload automatically when a daemon is running. |
 | `models` | List each checkpoint offline: the ID that `/v1/models` lists, every name a request may use, the path and the served context limit. Models that oiu [skips](#models-that-oiu-skips) follow, with the reason. With `template NAME`, reads `base_model` from the checkpoint's `README.md`, downloads only its published `chat_template.jinja` from Hugging Face (with a 15-second timeout and 1 MiB size limit) into the config directory's `templates/` folder (leaving the checkpoint folder unchanged), and sets `models.NAME.chat_template`. |
-| `doctor` | Check model files, writable directories, socket path length, HTTPS/HTTP files, resolved addresses, stale fixed IPs, certificate days left, sibling `oiud` parity (`sibling_daemon`), and whether the installed LaunchAgent program matches this `oiu` binary. This does not load weights. Add `--live` to request `/health` and `/v1/models` through the socket. This can wake the service. |
+| `doctor` | Check model files, writable directories, socket path length, HTTPS/HTTP files, resolved addresses, stale fixed IPs, certificate days left, sibling `oiud` parity (`sibling_daemon`), whether the installed LaunchAgent program matches this `oiu` binary, and whether the LaunchAgent and this shell use the same [Hugging Face cache](#where-oiu-looks-for-models). This does not load weights. Add `--live` to request `/health` and `/v1/models` through the socket. This can wake the service. |
 | `remote` | Enable HTTPS (`--local`, `--lan [--bonjour]`, or `--tailscale`), inspect active listeners and certificate metadata (`status`, never printing keys), renew the certificate in place (`renew`), manage per-device named keys (`keys list`, `keys add LABEL`, `keys revoke LABEL`), or turn off all network listeners (`disable`). If reinstalling the LaunchAgent fails, the previous settings file is restored when nothing else edited it meanwhile. |
-| `settings` | List settings and their sources. Each checkpoint also gets rows with its effective `model_id`, `context_window`, `temperature`, `draft_model` and `chat_template`. The source names the place the value came from: `LaunchAgent` (a saved flag), the settings file, a `[models."NAME"]` table, `checkpoint limit in config.json`, `generation_config.json`, `checkpoint` (a file in the checkpoint), `folder name`, `repository name` (the name of a cache entry), `default for large dense models` or `default`. A checkpoint also gets a row for `prefill_step_size` when its default differs from that of the Mac. `describe` adds explanations. `get KEY` shows one setting. |
+| `settings` | List settings and their sources. Each checkpoint also gets rows with its effective `model_id`, `context_window`, `temperature`, `draft_model` and `chat_template`. The source names the place the value came from: `LaunchAgent` (a saved flag), the settings file, a `[models."NAME"]` table, `checkpoint limit in config.json`, `generation_config.json`, `checkpoint` (a file in the checkpoint), `folder name`, `repository name` (the name of a cache entry), `default for large dense models` or `default`. For `models_directory`, it can also be an environment variable, such as `HF_HOME`. A checkpoint also gets a row for `prefill_step_size` when its default differs from that of the Mac. `describe` adds explanations. `get KEY` shows one setting. |
 | `settings set`, `settings unset` | Edit plain single-line TOML settings atomically. Per-model profile keys are validated in both single-model and directory mode; model discovery runs only when `model`, `models_directory` or a `models.*` key is edited. Symlinked config files and config folders are preserved when the link and its target path are owned by the user or root and not writable by group or others. Setting a key to its current value leaves the file untouched and reports `unchanged`. Use multiple key and value pairs to set the HTTPS port and required files together. Edit legacy JSON, quoted keys and multiline values by hand. |
 | `cache list`, `cache clear` | Report bytes by model fingerprint (plus recorded requests and derived tokenizers) or delete stored prompt caches, recorded requests, and derived tokenizers for all models. Clearing requires the daemon lock so it never races an active daemon. |
 | `env` | Print shell export lines for `eval "$(oiu env)"`: `OIU_SOCKET`, plus `OPENAI_BASE_URL` and `ANTHROPIC_BASE_URL` when loopback HTTP is enabled. Without loopback HTTP it prints `OIU_SOCKET` and a comment explaining how HTTP clients can connect. With `--json`, returns the structured values and `endpoint_file` path. |
@@ -114,7 +114,7 @@ The tables below are generated from `SettingDescriptor.all` (`make docs` updates
 | Key | Flag | Default | Reload | Meaning |
 |---|---|---|---|---|
 | `model` | `--model` | none | restart | Path to one MLX checkpoint folder, or OWNER/NAME of an entry of the Hugging Face cache in models_directory. |
-| `models_directory` | `--models-directory` | `~/Models` when `model` is unset | restart | Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset. |
+| `models_directory` | `--models-directory` | the Hugging Face cache, `~/.cache/huggingface/hub` | restart | Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset. |
 | `model_id` | `--model-id` | none | restart | Alias listed by /v1/models instead of the name of the checkpoint. |
 | `context_window` | `--context-window` | 32768, or 65536 on a Mac with 32 GB or more | restart | Maximum prompt and answer tokens combined, capped at the checkpoint's limit. |
 | `max_output_tokens` | `--max-output-tokens` | 16384 | live | Default output token limit for requests that send no max_tokens or max_output_tokens. |
@@ -305,7 +305,23 @@ It takes 3 to 7 minutes for a large model, and up to 25 minutes when the first e
 
 ## Directory settings
 
-The daemon scans the visible entries of `models_directory` at startup, and again when something in it changed ([new downloads](#new-downloads)). The folder may hold plain checkpoint folders, entries of the Hugging Face cache, or both. The cache is the folder where `hf download` and mlx-lm put their models, normally `~/.cache/huggingface/hub`. oiu only reads it. A command-line model selection replaces the file selection.
+The daemon scans the visible entries of `models_directory` at startup, and again when something in it changed ([new downloads](#new-downloads)). The folder may hold plain checkpoint folders, entries of the Hugging Face cache, or both. oiu only reads it. A command-line model selection replaces the file selection.
+
+### Where oiu looks for models
+
+Without `model` and `models_directory`, oiu serves the models in the Hugging Face cache. That is the folder where `hf download` and mlx-lm put their models. oiu finds it in the same way as they do, and uses the first line that applies:
+
+1. `$HF_HUB_CACHE`
+2. `$HUGGINGFACE_HUB_CACHE`, its old name
+3. `$HF_HOME/hub`
+4. `$XDG_CACHE_HOME/huggingface/hub`
+5. `~/.cache/huggingface/hub`
+
+An empty variable counts as not set. A value can hold `~` and other variables, such as `$HOME/models`. `oiu settings get models_directory` shows the folder and the variable that it comes from.
+
+launchd does not pass on the variables of the shell. So `oiu install` saves these four in the LaunchAgent when they are set. Commands such as `oiu models` and `oiu settings` then look in the folder of the LaunchAgent too, unless `--config` names a settings file. Run `oiu install` again after you move the cache. `oiu doctor` warns when the shell uses another folder than the LaunchAgent, also with `--config` when the LaunchAgent uses the same settings file. `oiu remote` keeps the saved variables.
+
+`serve` and `install` stop with an error when they find no model to serve. The error names the folder, the command that downloads a model, and the reason for each model that oiu [skips](#models-that-oiu-skips).
 
 ### Which version of a cache entry
 

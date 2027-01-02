@@ -215,11 +215,12 @@ public enum ChatTemplateFetcher {
 
     /// Downloads `chat_template.jinja` from a pinned commit of the checkpoint's `base_model` (or explicit `--from`
     /// repository), stores the template and its `.meta.json` sidecar outside the checkpoint directory, and records
-    /// `models.NAME.chat_template` in `settingsFile`.
+    /// `models.NAME.chat_template` in `settingsFile`. `environment` decides where the Hugging Face cache is.
     public static func fetch(
         for model: Configuration,
         settingsFile: URL,
         fromRepository: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         fetcher: DataFetcher = defaultFetch
     ) async throws -> FetchResult {
         let base = try resolveRepository(for: model, fromRepository: fromRepository)
@@ -326,7 +327,8 @@ public enum ChatTemplateFetcher {
         try PrivateFile.write(metadataData, to: metadataPath)
 
         let settingKey = "models.\(model.settingsName).chat_template"
-        try Settings.edit(file: settingsFile, arguments: [settingKey, destination.path], unset: false)
+        try Settings.edit(
+            file: settingsFile, arguments: [settingKey, destination.path], unset: false, environment: environment)
         return FetchResult(
             model: model.resolvedModelID,
             baseModel: base,

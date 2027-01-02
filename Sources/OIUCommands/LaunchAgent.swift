@@ -24,11 +24,13 @@ public enum LaunchAgent {
     ///
     /// Every path is absolute, because launchd does not expand `~`. The arguments
     /// are the settings flags given to `oiu install`, so the daemon reads the same
-    /// configuration file and flags that were checked at installation.
+    /// configuration file and flags that were checked at installation. launchd does not
+    /// pass on the variables of the shell, so `variables` adds those that the daemon needs.
     static func propertyList(
         configuration: Configuration,
         program: String,
         arguments: [String],
+        variables: [String: String] = [:],
         runTailscale: NetworkAddressResolver.TailscaleCommand = NetworkAddressResolver.defaultRunTailscale
     ) throws -> [String: Any] {
         var sockets: [String: Any] = [
@@ -45,7 +47,7 @@ public enum LaunchAgent {
             sockets[LaunchdSocketNames.httpName] = socketEntries(
                 addresses: addresses, port: http.port, bonjour: false)
         }
-        return [
+        var contents: [String: Any] = [
             "Label": label,
             "ProgramArguments": [program, "serve"] + arguments,
             // Relative paths in the arguments then mean what they meant at installation.
@@ -64,6 +66,8 @@ public enum LaunchAgent {
             // listeners, queued connections, and SSD segment reads can exhaust.
             "SoftResourceLimits": ["NumberOfFiles": 4096],
         ]
+        if !variables.isEmpty { contents["EnvironmentVariables"] = variables }
+        return contents
     }
 
     /// Formats one or more resolved IP addresses into a launchd Sockets entry (dictionary or array of dictionaries).
@@ -98,6 +102,8 @@ public enum LaunchAgent {
         var sleepMilliseconds: (Int) -> Void = { usleep(UInt32($0) * 1000) }
         var unloadTimeoutSeconds: Int = Commands.defaultUnloadTimeout
         var cutShortGraceSeconds: Int = Commands.defaultCutShortGraceSeconds
+        /// The environment variables of the shell, of which the installation saves those that can move the Hugging Face cache.
+        var variables: [String: String] = ProcessInfo.processInfo.environment
 
         /// Default production environment using the current user's Library folders and /bin/launchctl.
         static var live: Environment {
@@ -136,9 +142,20 @@ public enum LaunchAgent {
         try install(arguments: arguments, environment: .live)
     }
 
+    /// Installs again for a change of the listeners. The daemon keeps the variables of its first installation, because the user did not ask for another folder with models.
+    static func reinstall(arguments: [String], environment: Environment = .live) throws {
+        let saved = (try? Data(contentsOf: environment.propertyListFile)).flatMap {
+            try? PropertyListSerialization.propertyList(from: $0, format: nil) as? [String: Any]
+        }
+        var environment = environment
+        environment.variables = saved?["EnvironmentVariables"] as? [String: String] ?? [:]
+        try install(arguments: arguments, environment: environment)
+    }
+
     /// Testable implementation of `install` using an explicit `Environment`.
     static func install(arguments: [String], environment: Environment) throws {
-        let configuration = try Configuration.load(arguments: arguments)
+        let variables = HuggingFaceCache.variables(in: environment.variables)
+        let configuration = try Configuration.load(arguments: arguments, environment: variables)
         _ = try ModelCatalog(configuration)
         let fileManager = FileManager.default
 
@@ -180,7 +197,7 @@ public enum LaunchAgent {
 
         let program = environment.programDirectory.appending(path: hasDaemonBinary ? "oiud" : "oiu")
         let contents = try propertyList(
-            configuration: configuration, program: program.path, arguments: arguments,
+            configuration: configuration, program: program.path, arguments: arguments, variables: variables,
             runTailscale: environment.runTailscale)
         let newPropertyListData = try PropertyListSerialization.data(
             fromPropertyList: contents, format: .xml, options: 0)

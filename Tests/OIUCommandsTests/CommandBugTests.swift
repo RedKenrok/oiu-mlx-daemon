@@ -104,7 +104,7 @@ struct CommandBugTests {
     }
 
     /// `settings set` validates per-model profile keys in single-model mode, allows unrelated edits
-    /// when `~/Models` is empty, preserves symlinks (file and folder), refuses group-writable symlink
+    /// when the models directory is empty, preserves symlinks (file and folder), refuses group-writable symlink
     /// targets, and leaves the file byte-for-byte unchanged when values already match.
     @Test func settingsValidationSymlinksAndUnchangedNoOp() throws {
         let directory = try Self.temporaryDirectory("settings-bugs")

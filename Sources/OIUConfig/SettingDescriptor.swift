@@ -218,8 +218,8 @@ public struct SettingDescriptor: Sendable {
             placeholderOverride: "DIR|OWNER/NAME"),
         SettingDescriptor(
             key: "models_directory", flag: "models-directory", valueType: .string(allowEmpty: true),
-            defaultDisplay: "`~/Models` when `model` is unset",
-            defaultValue: { Configuration.defaultModelsDirectory }, scopes: [.global], group: .basic,
+            defaultDisplay: "the Hugging Face cache, `~/.cache/huggingface/hub`",
+            defaultValue: { "" }, scopes: [.global], group: .basic,
             reloadBehavior: .restartDaemon,
             purpose:
                 "Folder with MLX checkpoint folders, entries of the Hugging Face cache, or both. oiu serves all of them when model is unset.",

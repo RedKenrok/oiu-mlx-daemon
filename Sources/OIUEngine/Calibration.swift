@@ -226,7 +226,8 @@ public enum Calibration {
             print("Dry run: \(key) stays at \(model.contextWindow).")
             return
         }
-        try Settings.edit(file: settings.file, arguments: [key, String(window)], unset: false)
+        try Settings.edit(
+            file: settings.file, arguments: [key, String(window)], unset: false, environment: settings.environment)
         let checkpointFingerprint = try? checkpointFingerprintForCalibration(for: model)
         try Calibration.Record(
             contextWindow: window, largestPrompt: passing, workingSetBytes: workingSet,
