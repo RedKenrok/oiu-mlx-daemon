@@ -94,7 +94,7 @@ public struct Settings {
         var keys =
             globalDescriptors.filter { $0.group == .basic }.map(\.key)
             + globalDescriptors.filter { $0.group == .tuning }.map(\.key)
-        let effective = ["model_id", "context_window", "temperature", "draft_model"]
+        let effective = ["model_id", "context_window", "temperature", "draft_model", "chat_template"]
         for folder in Set(profiles.keys).union(catalog.map(\.folderName)).sorted() {
             let model = catalog.first { $0.folderName == folder }
             var fields = Set(profiles[folder]?.keys.map { $0 } ?? []).union(model == nil ? [] : effective)
@@ -191,7 +191,11 @@ public struct Settings {
             let value = model.temperature ?? ModelCatalog.declaredTemperature(modelDirectory: folder) ?? 0.7
             return (value, place(model.sources[name]))
         case "chat_template":
-            guard let chatTemplate = model.chatTemplate else { return nil }
+            guard let chatTemplate = model.chatTemplate else {
+                let folder = URL(fileURLWithPath: model.model)
+                let found = try? ChatTemplateLookup.find(in: folder, configuredPath: nil)
+                return (found?.file.path ?? "", found == nil ? "none" : "checkpoint")
+            }
             let expanded = Configuration.expand(chatTemplate)
             let metadataURL = URL(fileURLWithPath: expanded + ".meta.json")
             if let data = try? Data(contentsOf: metadataURL),

@@ -113,8 +113,15 @@ public enum CacheDirectorySupport {
                 "oiu prompt cache \(diskCacheFormat) code=\(code) kv=\(kvBits ?? 16)\(int8)\n".utf8)
         )
         try hashSemanticDirectoryFiles(modelDirectory, into: &hasher)
-        if let chatTemplateFile {
-            let resolved = chatTemplateFile.resolvingSymlinksInPath()
+        // The files above are only those at the top of the checkpoint, so a template in a folder below counts separately, when it is the one in use. It gets the same label as a configured file, because the same text gives the same prompts.
+        var templateFile = chatTemplateFile
+        if templateFile == nil, let found = try? ChatTemplateLookup.find(in: modelDirectory, configuredPath: nil),
+            found.source == .compatibilityFile
+        {
+            templateFile = found.file
+        }
+        if let templateFile {
+            let resolved = templateFile.resolvingSymlinksInPath()
             if let data = try? Data(contentsOf: resolved) {
                 hasher.update(data: Data("chat-template-override\n".utf8))
                 hasher.update(data: data)

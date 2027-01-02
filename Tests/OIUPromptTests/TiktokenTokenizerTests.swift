@@ -1,6 +1,7 @@
 import Foundation
 import Testing
 import Tokenizers
+import os
 
 @testable import OIUConfig
 @testable import OIUPrompt
@@ -217,6 +218,49 @@ struct TiktokenTokenizerTests {
         #expect(renderError?.message.contains("oiu models template TestTiktoken") == true)
         #expect(renderError?.message.contains("ExampleOrg/Example-Model") == true)
         #expect(renderError?.message.contains("models.TestTiktoken.chat_template") == true)
+    }
+
+    /// The template in `tokenizer-compat/` gives the same prompt as the same file in the `chat_template` setting.
+    @Test func compatibilityTemplateGivesTheSamePrompt() throws {
+        let root = try Self.makeTiktokenCheckpoint(includeReadme: true, includeTemplate: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("TestTiktoken")
+        let template =
+            "{% for message in messages %}{{ message.role }}: {{ message.content }}\n{% endfor %}{% if add_generation_prompt %}assistant: {% endif %}"
+        let published = folder.appendingPathComponent(ChatTemplateLookup.compatibilityPath)
+        let configured = root.appendingPathComponent("own.jinja")
+        try FileManager.default.createDirectory(
+            at: published.deletingLastPathComponent(), withIntermediateDirectories: true)
+        for file in [published, configured] { try Data(template.utf8).write(to: file) }
+        let tokenizer = UpstreamPromptTokenizer(upstream: try TiktokenTokenizer.deriveTokenizer(from: folder))
+        let request = try ChatRequest.parse(
+            Data(#"{"model":"test","messages":[{"role":"user","content":"hello"}]}"#.utf8))
+        let fromCheckpoint = try PromptRenderer(modelDirectory: folder, tokenizer: tokenizer).render(request)
+        let fromSetting = try PromptRenderer(
+            modelDirectory: folder, tokenizer: tokenizer, chatTemplate: configured.path
+        ).render(request)
+        #expect(!fromCheckpoint.tokens.isEmpty)
+        #expect(fromCheckpoint.tokens == fromSetting.tokens)
+        #expect(ChatTemplateFetcher.hasChatTemplate(in: folder, configuredPath: nil))
+    }
+
+    /// A client on another machine learns which setting is wrong, and only the log has the local path.
+    @Test func aMissingTemplateFileStaysOutOfTheAnswer() throws {
+        let root = try Self.makeTiktokenCheckpoint(includeReadme: false, includeTemplate: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let folder = root.appendingPathComponent("TestTiktoken")
+        let tokenizer = UpstreamPromptTokenizer(upstream: try TiktokenTokenizer.deriveTokenizer(from: folder))
+        let missing = root.appendingPathComponent("gone.jinja").path
+        let lines = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let observer: @Sendable (String) -> Void = { line in lines.withLock { $0.append(line) } }
+        let error = LogContext.$observer.withValue(observer) {
+            #expect(throws: APIError.self) {
+                try PromptRenderer(modelDirectory: folder, tokenizer: tokenizer, chatTemplate: missing)
+            }
+        }
+        #expect(error?.message.contains("models.TestTiktoken.chat_template") == true)
+        #expect(error?.message.contains(root.path) == false)
+        #expect(lines.withLock { $0.contains { $0.contains(missing) } })
     }
 }
 

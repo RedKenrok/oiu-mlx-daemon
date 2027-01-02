@@ -130,7 +130,16 @@ curl --unix-socket ~/run/oiu.sock http://localhost/v1/embeddings \
 
 Some checkpoints ship `tiktoken.model` instead of `tokenizer.json`, and render chats with Python code instead of a Jinja template. oiu derives the tokenizer directly from `tiktoken.model` and `tokenizer_config.json` without running Python, and caches the derived data in its cache directory.
 
-The daemon itself never downloads files from the network. When a checkpoint has no Jinja chat template, run:
+oiu uses the first chat template that it finds:
+
+1. The file that `models."FOLDER".chat_template` names in your settings
+2. `chat_template.jinja` in the checkpoint
+3. `chat_template` in `tokenizer_config.json`
+4. `tokenizer-compat/chat_template.jinja` in the checkpoint
+
+Qwen publishes the last one for programs that do not run its Python code, so a recent download of Qwen4 needs no extra step. oiu takes only the template from that folder. `oiu settings get models.FOLDER.chat_template` shows which file is in use.
+
+The daemon itself never downloads files from the network. When a checkpoint has none of these templates, such as an older download of Qwen4, run:
 
 ```sh
 oiu models template MODEL_NAME
