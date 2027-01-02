@@ -21,7 +21,7 @@ For agent work, choose the largest model that fits. Smaller models are faster, b
 ## What limits the speed
 
 - **Decode waits for memory.** Each token reads all weights that it uses. So a dense model writes at about the same speed in every engine, and a mixture-of-experts model writes several times as fast.
-- **Drafts help most on repeated text.** A changed file or a copy is several times as fast, and new prose gains less. Copies from the conversation work for every model, also without a draft model.
+- **Drafts help most on repeated text.** A changed file or a copy is several times as fast, and new prose gains less. Copies from the conversation work for every model, also without a draft model. Only Mistral 5 does not copy while it uses its draft head.
 - **A long prompt waits for the GPU.** M5 and newer have tensor units (parts of the GPU for matrix products), which oiu uses.
 - **The second turn of a conversation is short,** because oiu reads only what is new. After a restart, it continues from the disk cache, almost as fast as from memory.
 - **The first request after a start waits for the load of the model.** Later requests do not, as long as the model stays in memory (`unload_after`).

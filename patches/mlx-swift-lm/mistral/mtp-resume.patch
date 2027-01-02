@@ -1,0 +1,156 @@
+diff --git a/Libraries/MLXLMCommon/MTPDrafterModel.swift b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+index 3c943d6..d0b9d00 100644
+--- a/Libraries/MLXLMCommon/MTPDrafterModel.swift
++++ b/Libraries/MLXLMCommon/MTPDrafterModel.swift
+@@ -363,7 +363,14 @@ package func finalizeShiftedMTPDrafterState(
+     state.seedToken = nil
+     state.seedHidden = nil
+     return state.nextPosition == targetProcessedTokenCount - 1
+-        && state.cache.allSatisfy { $0.offset == state.nextPosition }
++        && shiftedMTPDrafterCacheIsAligned(state)
++}
++
++/// Whether every cache of the drafter ends at `nextPosition`. A `CacheList` reports an offset of 0,
++/// so this looks at the caches inside it.
++package func shiftedMTPDrafterCacheIsAligned(_ state: MTPDrafterState) -> Bool {
++    KVCacheTree.leaves(in: state.cache, includingAuxiliary: true)
++        .allSatisfy { $0.cache.offset == state.nextPosition }
+ }
+ 
+ /// Iterator-owned MTP continuation carried atomically with a ChatSession's
+diff --git a/Libraries/MLXVLM/Models/NemoChonkMTP.swift b/Libraries/MLXVLM/Models/NemoChonkMTP.swift
+index e5762d5..c509c67 100644
+--- a/Libraries/MLXVLM/Models/NemoChonkMTP.swift
++++ b/Libraries/MLXVLM/Models/NemoChonkMTP.swift
+@@ -10,7 +10,7 @@ import MLXNN
+ /// The head lives in the target's checkpoint under `language_model.mtp.*`. This drafter reads
+ /// only those tensors, and the target's input embeddings and output projection do the rest of
+ /// the work, so pass the same loaded model to the iterator as the target.
+-final class NemoChonkMTPDraftModel: Module, StatefulMTPDrafterModel {
++final class NemoChonkMTPDraftModel: Module, ResumableMTPDrafterModel {
+     private let checkpoint: NemoChonkCheckpoint
+ 
+     @ModuleInfo(key: "mtp") var head: NemoPredictionHead
+@@ -119,6 +119,44 @@ final class NemoChonkMTPDraftModel: Module, StatefulMTPDrafterModel {
+         state.nextPosition += tokens.dim(1)
+     }
+ 
++    /// Ends the head's caches one token before the target's, so a later `resumeDrafterState` can
++    /// pair the next token with the target's last output.
++    func finalizeDrafterState(
++        target _: any LanguageModel, targetBoundaryHidden _: MLXArray,
++        targetProcessedTokenCount: Int, discardedTargetTokens: Int, positionDeltas _: MLXArray?,
++        state: inout MTPDrafterState
++    ) -> Bool {
++        finalizeShiftedMTPDrafterState(
++            targetProcessedTokenCount: targetProcessedTokenCount,
++            discardedTargetTokens: discardedTargetTokens, state: &state)
++    }
++
++    /// Adds a prompt suffix to caches that end at a kept boundary, and drafts the token after
++    /// `firstBonus`. The first suffix token pairs with `targetBoundaryHidden`.
++    func resumeDrafterState(
++        target: any LanguageModel, suffixTokens: MLXArray, suffixTargetHidden: MLXArray,
++        targetBoundaryHidden: MLXArray, firstBonus: MLXArray, positionDeltas _: MLXArray?,
++        state: inout MTPDrafterState, sampler: any LogitSampler
++    ) -> Bool {
++        let suffix = normalizedMTPTokenBatch(suffixTokens)
++        let length = suffix.dim(1)
++        guard length > 0, suffixTargetHidden.dim(1) >= length, targetBoundaryHidden.dim(1) == 1,
++            shiftedMTPDrafterCacheIsAligned(state)
++        else { return false }
++        let tokens = concatenated([suffix, normalizedMTPColumn(firstBonus)], axis: 1)
++        let hidden = concatenated(
++            [targetBoundaryHidden, suffixTargetHidden[0..., ..<length, 0...]], axis: 1)
++        // A cancelled prefill throws and leaves half a suffix in the caches.
++        guard
++            let seed = try? language(of: target).prefillPrediction(
++                head, tokens: tokens, hidden: hidden, cache: state.cache,
++                prefill: state.promptPrefill, sampler: sampler)
++        else { return false }
++        state.seedToken = seed
++        state.nextPosition += tokens.dim(1)
++        return true
++    }
++
+     var excludedCheckpointNamespaces: [String] {
+         ["language_model.model", "language_model.lm_head", "vision_tower", "multi_modal_projector"]
+     }
+diff --git a/Tests/MLXLMTests/NemoChonkVisionTests.swift b/Tests/MLXLMTests/NemoChonkVisionTests.swift
+index c3ed9ab..02490da 100644
+--- a/Tests/MLXLMTests/NemoChonkVisionTests.swift
++++ b/Tests/MLXLMTests/NemoChonkVisionTests.swift
+@@ -1,10 +1,10 @@
+ import Foundation
+ import MLX
+-import MLXLMCommon
+ import MLXNN
+ import Testing
+ import os
+ 
++@testable import MLXLMCommon
+ @testable import MLXVLM
+ 
+ struct NemoChonkVisionTests {
+@@ -609,6 +609,61 @@ struct NemoChonkVisionTests {
+         #expect(state.nextPosition == fresh.nextPosition)
+     }
+ 
++    /// A second turn that continues the caches of the first writes the greedy tokens, keeps
++    /// drafting, and ends with the same head caches as a run over the whole sequence.
++    @Test func predictionContinuesAWarmCache() throws {
++        final class Handoff: @unchecked Sendable {
++            var continuation: MTPDrafterContinuation?
++        }
++        let model = try predictionModel()
++        model.train(false)
++        let drafter = try predictionDrafter()
++        drafter.train(false)
++        let parameters = GenerateParameters(
++            maxTokens: 8, temperature: 0, prefill: .init(stepSize: 4))
++        func run(_ tokens: [Int], cache: [KVCache], continuing: MTPDrafterContinuation?) throws
++            -> (answer: [Int], proposed: Int, continuation: MTPDrafterContinuation)
++        {
++            let handoff = Handoff()
++            var iterator = try MTPSpeculativeTokenIterator(
++                input: LMInput(tokens: MLXArray(tokens.map(Int32.init)).reshaped(1, -1)),
++                mainModel: model, drafter: drafter, mainCache: cache, mtpContinuation: continuing,
++                parameters: parameters, blockSize: 2
++            ) { handoff.continuation = $0 }
++            let answer = Array(AnyIterator { iterator.next() })
++            iterator.finalizeGeneration()
++            #expect(iterator.passthroughReason == nil)
++            return (answer, iterator.proposedCount, try #require(handoff.continuation))
++        }
++        let prompt = (0 ..< 9).map { 20 + $0 * 17 }
++        let cache = try model.newCache(parameters: nil)
++        let first = try run(prompt, cache: cache, continuing: nil)
++        let held = first.continuation.targetProcessedTokenCount
++        #expect(held == prompt.count + first.answer.count - 1)
++
++        let sequence = prompt + first.answer + [77, 78, 79, 80, 81, 82]
++        let warm = try run(
++            Array(sequence[held...]), cache: cache, continuing: first.continuation)
++        let cold = try run(
++            sequence, cache: try model.newCache(parameters: nil), continuing: nil)
++        #expect(warm.answer == cold.answer)
++        #expect(warm.proposed > 0)
++        #expect(
++            warm.continuation.targetProcessedTokenCount
++                == cold.continuation.targetProcessedTokenCount)
++        let leaves = [warm, cold].map {
++            KVCacheTree.leaves(in: $0.continuation.state.cache, includingAuxiliary: true)
++        }
++        try #require(leaves[0].count == 2 && leaves[1].count == 2)
++        for (left, right) in zip(leaves[0], leaves[1]) {
++            #expect(left.cache.offset == right.cache.offset)
++            for (x, y) in zip(left.cache.state, right.cache.state) {
++                #expect(
++                    abs(x - y).max().item(Float.self) < MatmulPrecision.splitTolerance * 10)
++            }
++        }
++    }
++
+     @Test func cancelledDrafterPrefillDoesNotSeedPrediction() async throws {
+         try await Task {
+             let model = try predictionModel()

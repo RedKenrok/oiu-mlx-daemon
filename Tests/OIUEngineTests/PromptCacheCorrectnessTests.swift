@@ -46,7 +46,6 @@ enum TestCheckpoint {
     /// Whether the checkpoint declares or ships an MTP head, or the test names a draft model.
     static var hasMTPHead: Bool {
         if draftModel != nil { return true }
-        if family?.supportsOwnMTPHead == false { return false }
         let text = configuration["text_config"] as? [String: Any]
         let layers = (text?["mtp_num_hidden_layers"] ?? configuration["mtp_num_hidden_layers"]) as? NSNumber
         return (layers?.intValue ?? 0) > 0 || directory.map(ModelCatalog.hasMTPHead) ?? false

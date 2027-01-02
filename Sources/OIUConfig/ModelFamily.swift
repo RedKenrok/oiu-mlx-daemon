@@ -118,8 +118,8 @@ public protocol ModelFamily: Sendable {
     var usesFastEightBitAttention: Bool { get }
     /// Whether oiu can prepare images for this family.
     var readsImages: Bool { get }
-    /// Whether oiu can draft with the MTP head in a checkpoint of this family.
-    var supportsOwnMTPHead: Bool { get }
+    /// Whether oiu drafts with the MTP head in a checkpoint of this family when `drafting` is not set.
+    var choosesOwnMTPHead: Bool { get }
     /// Parts of the names of the weights that oiu does not load for this family.
     var unusedWeightNames: [String] { get }
     /// Whether `expert_memory` works for this family.
@@ -207,8 +207,8 @@ extension ModelFamily {
     /// oiu prepares images for most families with a vision encoder.
     public var readsImages: Bool { true }
 
-    /// oiu can use the MTP head of most families that have one.
-    public var supportsOwnMTPHead: Bool { true }
+    /// For most families, measurements show that drafting with the head is a good default.
+    public var choosesOwnMTPHead: Bool { true }
 
     /// oiu loads all weights of most families.
     public var unusedWeightNames: [String] { [] }

@@ -233,6 +233,13 @@ public struct ModelCatalog: Sendable {
             model.prefillStepSize = Configuration.largeDensePrefillStepSize
             model.sources["prefill_step_size"] = "large dense model"
         }
+        // A draft model that the user set is a choice for drafts.
+        if (model.sources["drafting"] ?? "default") == "default", model.draftModel == nil,
+            !ModelFamilyRegistry.detect(in: folder).choosesOwnMTPHead
+        {
+            model.drafting.removeAll { $0 == "mtp" }
+            model.sources["drafting"] = "default for this model"
+        }
         if model.mtp, (model.sources["mtp_drafts"] ?? "default") == "default", let draftPath = model.draftModel,
             let drafts = declaredDraftsPerBlock(URL(fileURLWithPath: Configuration.expand(draftPath)))
         {
@@ -345,7 +352,6 @@ public struct ModelCatalog: Sendable {
         if let configuredDraftModel, !configuredDraftModel.isEmpty {
             return .configured(directory: URL(fileURLWithPath: Configuration.expand(configuredDraftModel)))
         }
-        guard ModelFamilyRegistry.detect(in: directory).supportsOwnMTPHead else { return .none }
         if hasTopLevelMTPWeights(directory) {
             return .embedded(directory: directory)
         }

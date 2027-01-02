@@ -323,6 +323,16 @@ struct ModelDefaultsTests {
         #expect(Configuration.classifyChanges(from: set, to: set).immediate.isEmpty)
     }
 
+    /// A reload reports a set `drafting` that equals the general default, because Mistral 5 then loads its head.
+    @Test func reportsSetDraftingThatEqualsTheDefault() {
+        let unset = Configuration()
+        var set = unset
+        set.sources["drafting"] = "file"
+        #expect(Configuration.classifyChanges(from: unset, to: set).restartDaemon == ["drafting"])
+        #expect(Configuration.classifyChanges(from: set, to: unset).restartDaemon == ["drafting"])
+        #expect(Configuration.classifyChanges(from: set, to: set).restartDaemon.isEmpty)
+    }
+
     /// Request zero wins over every default, and each checkpoint keeps its own default after a switch.
     @Test func resolvesTemperatures() throws {
         let root = try Self.directory()

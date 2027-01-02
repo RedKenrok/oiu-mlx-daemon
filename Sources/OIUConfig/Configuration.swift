@@ -638,6 +638,12 @@ public struct Configuration: Sendable {
             }
         }
 
+        /// Whether `key` has a set value on one side only.
+        func changesBetweenDefaultAndSet(_ key: String) -> Bool {
+            let isDefault = [old, new].map { ($0.sources[key] ?? "default") == "default" }
+            return isDefault[0] != isDefault[1]
+        }
+
         if old.model != new.model { record("model") }
         if old.modelsDirectory != new.modelsDirectory { record("models_directory") }
         if old.modelID != new.modelID { record("model_id") }
@@ -647,9 +653,9 @@ public struct Configuration: Sendable {
         if old.queueSize != new.queueSize { record("queue_size") }
         if old.socket != new.socket { record("socket") }
         // A set value also replaces the shorter default of large dense models, and stops the daemon from choosing longer steps with streamed experts. So setting the general default changes something.
-        let wasDefault = (old.sources["prefill_step_size"] ?? "default") == "default"
-        let isDefault = (new.sources["prefill_step_size"] ?? "default") == "default"
-        if old.prefillStepSize != new.prefillStepSize || wasDefault != isDefault { record("prefill_step_size") }
+        if old.prefillStepSize != new.prefillStepSize || changesBetweenDefaultAndSet("prefill_step_size") {
+            record("prefill_step_size")
+        }
         if old.exitAfter != new.exitAfter { record("exit_after") }
         if old.unloadAfter != new.unloadAfter { record("unload_after") }
         if old.preload != new.preload { record("preload") }
@@ -658,7 +664,8 @@ public struct Configuration: Sendable {
         if old.snapshotInterval != new.snapshotInterval { record("snapshot_interval") }
         if old.diskCache != new.diskCache { record("disk_cache") }
         if old.recordRequests != new.recordRequests { record("record_requests") }
-        if old.drafting != new.drafting { record("drafting") }
+        // A set value also replaces the default of Mistral 5, which leaves out its head.
+        if old.drafting != new.drafting || changesBetweenDefaultAndSet("drafting") { record("drafting") }
         if old.mtpDrafts != new.mtpDrafts { record("mtp_drafts") }
         if old.kvBits != new.kvBits { record("kv_bits") }
         if old.prefillBits != new.prefillBits { record("prefill_bits") }
