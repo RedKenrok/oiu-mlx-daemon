@@ -1,8 +1,7 @@
-# Each visible checkpoint folder is enabled unless its table disables it.
-models_directory = "~/Models"
+# oiu serves every supported model in the Hugging Face cache, unless its table turns it off.
 context_window = 32_768
 
-# Quote folder names containing dots. Remove tables for folders you do not have.
+# Put quotes around the name of a model. The full name, such as "mlx-community/Qwen3.5-0.8B-OptiQ-4bit", works too. Remove the tables for models that you do not have.
 [models."Qwen3.5-0.8B-OptiQ-4bit"]
 model_id = "small"
 

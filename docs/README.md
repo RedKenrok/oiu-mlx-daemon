@@ -6,8 +6,9 @@ oiu is a local model server for Apple silicon Macs, created alongside [uio](http
 
 | Task | Guide |
 | --- | --- |
-| Build oiu, run a model and connect uio on the same Mac | [Getting started](getting-started.md) |
-| Serve several checkpoints from a directory | [Directory setup](getting-started.md#serve-several-models) and [example TOML](examples/models.toml) |
+| Install oiu, run a model and connect uio on the same Mac | [Getting started](getting-started.md) |
+| Serve several models, each with its own settings | [Several models](getting-started.md#serve-several-models) and [example TOML](examples/models.toml) |
+| Serve models that are not in the Hugging Face cache | [A folder of your own](getting-started.md#use-a-folder-of-your-own) |
 | Inspect the service, change settings and manage the disk cache | [Commands](reference/configuration.md#commands) |
 | Start the daemon on demand, and give its memory back when it is idle | [Run on demand](getting-started.md#run-on-demand) |
 | Enable HTTPS, Tailscale, LAN or local plain HTTP access (`oiu remote`) | [Network and remote access](remote-access.md) |

@@ -28,7 +28,7 @@ Add `--port PORT` to change the port from the default `8443`. Each command print
 Put the `[tls]` table after the top-level settings in `~/.config/oiu/config.toml`:
 
 ```toml
-model = "~/Models/Qwen3.5-4B-OptiQ-4bit"
+model = "mlx-community/Qwen3.5-4B-OptiQ-4bit"
 
 [tls]
 address = "tailscale"

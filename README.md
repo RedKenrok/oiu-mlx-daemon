@@ -6,19 +6,28 @@ It is built on [mlx-swift-lm](https://github.com/ml-explore/mlx-swift-lm) and in
 
 ## Get started
 
-Install oiu with Homebrew on macOS 26 (Tahoe) or newer (Apple silicon only) and serve a local MLX checkpoint directory:
+Install oiu with Homebrew on macOS 26 (Tahoe) or newer (Apple silicon only). Also install `hf`, the command-line tool of Hugging Face that downloads models:
 
 ```sh
 brew tap RedKenrok/tap
 brew trust --formula RedKenrok/tap/oiu
 brew install RedKenrok/tap/oiu
-oiu serve --models-directory ~/Models
+brew install hf
 ```
+
+Then download a model and start the server. This model is a download of about 4 GB:
+
+```sh
+hf download mlx-community/Qwen3.5-4B-OptiQ-4bit
+oiu serve
+```
+
+oiu serves every supported MLX model in the Hugging Face cache, the folder where `hf download` puts models. It needs no settings for this, and a later download appears without a restart. `oiu models` lists the models. Your models can also be [in another folder](docs/getting-started.md#use-a-folder-of-your-own).
 
 To run on demand with launchd so the daemon starts on the first request and exits when idle:
 
 ```sh
-oiu install --models-directory ~/Models
+oiu install
 oiu status
 ```
 
@@ -73,7 +82,7 @@ Not all experts of Mistral 5 Nano fit in memory, so both programs read the other
 
 ## Learn more
 
-- [User guides](docs/README.md) cover directory mode, commands, on-demand running, and remote access.
+- [User guides](docs/README.md) cover serving several models, commands, on-demand running, and remote access.
 - [Reference](docs/reference/README.md) covers the exact HTTP API, settings, CLI flags, and log line format.
 - [Technical documentation](docs/technical/README.md) covers architecture, memory management, correctness checks, development, and measurements, including [building from source](docs/technical/development.md).
 - [Patches](patches/README.md) documents every change applied to mlx-swift-lm and MLX.

@@ -4,7 +4,7 @@ oiu runs local MLX models on your Mac and never sends prompts, answers, or telem
 
 ## What stays on your Mac
 
-- **Model loading.** oiu loads checkpoints from local folders only. It refuses to download models or files from the network at run time.
+- **Model loading.** oiu loads models from local folders only, by default from the Hugging Face cache. It reads that cache and never writes to it. oiu downloads no models: you do that with a tool such as `hf download`. Only the command `oiu models template` downloads a file, a chat template. It asks first, unless you name the repository with `--from` or pass `--yes`.
 - **No prompt, image or answer logging.** Operational logs go to the macOS unified log (`os_log`, subsystem `local.oiu`) and, when running `oiu serve` by hand, to standard error. They record only timing, token counts, cache decisions, HTTP status codes, error codes and short random request IDs (`req=ID`). Prompt text, answer text, image bytes, tool call payloads and client-supplied strings are never written to logs.
 
 ## What is written to disk
