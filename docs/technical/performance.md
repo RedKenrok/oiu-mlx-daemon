@@ -33,8 +33,9 @@ For agent work, choose the largest model that fits. Smaller models are faster, b
 - **Answer:** a story of 400 tokens.
 - **File edit:** four changes in a Swift file of 154 lines. The model writes the whole file, without reasoning.
 - **Prompt of 32k tokens:** the time to the first token after 110,000 characters of source code. That is 34,951 tokens for Qwen4, 31,585 for Muse Glimmer and 32,100 for Mistral 5 Nano.
+- **Answer after it:** the speed of an answer of 256 tokens after that prompt. The next comparison adds this column.
 - **Next agent turn:** the time to the first token of the second turn of a made-up uio conversation (`Tests/Fixtures/qwen4-session/`).
-- **Max. context:** the longest prompt of source code that gets an answer of 64 tokens. The length doubles until a prompt fails, and then the gap is halved until 25,000 characters (about 8,000 tokens) are left. A prompt also fails when swap grows by more than 2 GB. Each try has a new server, and each row is searched once. The search stops at 900,000 characters, about 260,000 tokens, and the table then says "≥" instead of "≈".
+- **Max. context:** the longest prompt of source code that gets an answer of 64 tokens. The length doubles until a prompt fails, and then the gap is halved until 25,000 characters (about 8,000 tokens) or 5% of the length are left. A prompt also fails when swap grows by more than 2 GB. Each try has a new server, and each row is searched once. The search of the current tables stopped at 900,000 characters, about 260,000 tokens, and the table then says "≥" instead of "≈". The script now searches up to 3,500,000 characters, close to the longest context that the models allow.
 - **Memory:** the least and the most physical footprint of the server, read after each request of the speed runs. It is not the peak during a request.
 
 The setup of the current tables:
@@ -47,7 +48,7 @@ The setup of the current tables:
 | Checkpoints | `Qwen4-35B-A3B-oQ4e-mtp`, `Muse-Glimmer-1.5-30B-oQ4e` and `NemoChonk-Nano-95B-A7B-Preview-oQ4e-mtp` (Mistral 5 Nano) |
 | Both programs | The memory guard is `aggressive`. No run finds a prompt of an earlier run in a disk cache |
 
-The settings of each row. Everything else has its default, apart from a higher context limit (300,000 tokens) in the context search:
+The settings of each row. Everything else has its default, apart from a higher context limit in the context search:
 
 | Model | Row | Settings |
 | --- | --- | --- |

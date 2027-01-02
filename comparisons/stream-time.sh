@@ -16,12 +16,12 @@ trace=$(mktemp)
 trap 'rm -f "$trace"' EXIT
 case $target in
 unix:*)
-    curl -sN --max-time 7200 --unix-socket "${target#unix:}" http://localhost/v1/chat/completions \
+    curl -sN --unix-socket "${target#unix:}" http://localhost/v1/chat/completions \
         -H 'content-type: application/json' --data-binary "@$body" \
         --trace-ascii "$trace" --trace-time -o /dev/null
     ;;
 *)
-    curl -sN --max-time 7200 "$target/v1/chat/completions" \
+    curl -sN "$target/v1/chat/completions" \
         -H "Authorization: Bearer $OMLX_API_KEY" -H 'content-type: application/json' \
         --data-binary "@$body" --trace-ascii "$trace" --trace-time -o /dev/null
     ;;

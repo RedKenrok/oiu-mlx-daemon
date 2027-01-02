@@ -29,7 +29,7 @@ All inference runs locally on your Mac. The Unix socket uses mode `0600` inside 
 
 ## Performance
 
-Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per second. The rows of oiu and oMLX without a note use settings that match as closely as possible: the same checkpoint, prompts read in 16 bits, a 16-bit cache, and the same way of drafting (guessing several tokens ahead). For oiu these are the defaults, apart from the draft model of Muse Glimmer. One difference remains: oiu also drafts by copying repeated text from the conversation, which helps with file edits. The long prompt has 31,600 to 35,000 tokens, depending on the model, and each speed is the mean of two runs.
+Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per second. The rows of oiu and oMLX without a note use settings that match as closely as possible: the same checkpoint, prompts read in 16 bits, a 16-bit cache, and the same way of drafting (guessing several tokens ahead). In oiu, the 16-bit cache of Qwen4 and Muse Glimmer and the draft model of Muse Glimmer are set by hand. On this Mac, the default for both is an 8-bit cache. One difference remains: oiu also drafts by copying repeated text from the conversation, which helps with file edits. The long prompt has 31,600 to 35,000 tokens, depending on the model, and each speed is the mean of two runs.
 
 **Qwen4-35B-A3B** (mixture of experts, fits in memory, drafts with its own MTP head)
 
@@ -49,7 +49,7 @@ Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per se
 | oMLX | 15.5 tps | 57.0 tps | 123.6s | 4.29s | ≥262k tokens | 20GB |
 | oMLX, optimised <sup>[2]</sup> | 21.1 tps | 55.5 tps | 73.5s | 2.82s | ≥262k tokens | 21GB to 22GB |
 
-**Mistral 5 Nano 95B** (mixture of experts, larger than the memory, no draft model)
+**Mistral 5 Nano 95B** (mixture of experts, larger than the memory, draft head off)
 
 | Program | Answer | File edit | Prompt of 32k tokens | Next agent turn | Max. context | Memory |
 |---|---|---|---|---|---|---|
@@ -58,10 +58,10 @@ Measured on a Mac mini (M6, 32 GB) at temperature 0, and tps means tokens per se
 
 Not all experts of Mistral 5 Nano fit in memory, so both programs read the others from the SSD. In oMLX, the share in memory is a setting, here 35%, and oMLX only frees some of it while it reads a prompt. In oiu, the share changes by itself (26% to 39% in these runs): oiu keeps as many experts as fit, frees some to read a long prompt in fewer steps, and takes them back after the answer. So its memory changes too.
 
-<sup>[1]</sup> Reads prompts in 8 bits (`prefill_bits = 8`), and stores the conversation in 8 bits (`kv_bits = 8`). The answers change a little:
+<sup>[1]</sup> Reads prompts in 8 bits (`prefill_bits = 8`), and stores the conversation in 8 bits (`kv_bits = 8`). This changes the answers of oiu a little. To show how much, oiu reads the same text twice, with the settings of its two rows, and the list counts at how many places it expects another next token. These numbers do not compare oiu with oMLX, and do not say which token is better:
 
-- **Qwen4** picks the same next token at 98.4% of the places. Only reading the prompt in shorter steps, with the default settings, gives 98.8%.
-- **Muse Glimmer** picks the same next token at 99.4% of the places. Only reading the prompt in shorter steps, with the default settings, gives 99.6%.
+- **Qwen4** expects another token at 8 of 512 places. Part of that is rounding: when only the length of the prompt steps changes, it is 6 of 512.
+- **Muse Glimmer** expects another token at 3 of 512 places. Part of that is rounding: when only the length of the prompt steps changes, it is 2 of 512.
 
 <sup>[2]</sup> The same two choices in oMLX: `a8_prefill_enabled`, and `turboquant_kv_enabled` with the scheme `affine8` and 8 bits. oMLX keeps the last layer of the cache in 16 bits. How much its answers change was not measured.
 
