@@ -112,8 +112,8 @@ public protocol ModelFamily: Sendable {
     var int8PrefillPaths: Set<Int8PrefillPath> { get }
     /// Whether `kv_bits = 8` needs the speed patches, because only their kernels read 8-bit rows for this family.
     var eightBitCacheNeedsSpeedPatches: Bool { get }
-    /// Whether `kv_bits = 8` works for this family.
-    var supportsEightBitCache: Bool { get }
+    /// Whether `kv_bits = "auto"` may give 8 bits for this family.
+    var choosesEightBitCache: Bool { get }
     /// Whether the attention of this family can use the fast kernels for an 8-bit cache.
     var usesFastEightBitAttention: Bool { get }
     /// Whether oiu can prepare images for this family.
@@ -198,8 +198,8 @@ extension ModelFamily {
     /// Most families read an 8-bit cache with MLX's own attention.
     public var eightBitCacheNeedsSpeedPatches: Bool { false }
 
-    /// The attention of most families can read an 8-bit cache.
-    public var supportsEightBitCache: Bool { true }
+    /// For most families, measurements show that 8 bits are a good default.
+    public var choosesEightBitCache: Bool { true }
 
     /// Most families share the attention that picks a fast kernel.
     public var usesFastEightBitAttention: Bool { true }

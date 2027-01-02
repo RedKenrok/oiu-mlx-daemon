@@ -86,7 +86,7 @@ test: vendor metal-toolchain test-scripts
 	$(XCODEBUILD) -derivedDataPath $(TEST_DERIVED_DATA) -scheme oiu-Package test GCC_OPTIMIZATION_LEVEL=2 \
 		$(if $(EXTRA_SWIFT_FLAGS),"OTHER_SWIFT_FLAGS=\$$(inherited) $(EXTRA_SWIFT_FLAGS)")
 
-# Generates tiny random Qwen3.5, Qwen4, and Gemma3 checkpoints and runs the model-backed
+# Generates tiny random Qwen3.5, Qwen4, Mistral 5, and Gemma3 checkpoints and runs the model-backed
 # correctness suites against all three without needing any downloaded model.
 test-engine: vendor metal-toolchain
 	sh scripts/test-engine.sh

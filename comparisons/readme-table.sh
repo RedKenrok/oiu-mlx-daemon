@@ -44,7 +44,7 @@ heading_of() {
     esac
 }
 
-# Prints the rows of a model. Mistral 5 Nano has no optimised rows, because INT8 prefill and the 8-bit cache do not work for it in either program.
+# Prints the rows of a model. Mistral 5 Nano has no optimised rows, because INT8 prefill does not work for it in either program, and oMLX has no 8-bit cache for it.
 rows_of() {
     [ -z "${ROWS:-}" ] || { echo "$ROWS"; return; }
     case $1 in

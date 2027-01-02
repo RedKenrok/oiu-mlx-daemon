@@ -52,13 +52,14 @@ enum TestCheckpoint {
         return (layers?.intValue ?? 0) > 0 || directory.map(ModelCatalog.hasMTPHead) ?? false
     }
 
-    /// Whether `kv_bits = 8` has a layer to store in 8 bits. Qwen4 pairs its keys and values with a
-    /// second cache, and its kernels that read 8-bit rows are part of the speed patches.
+    /// Whether `kv_bits = 8` has a layer to store in 8 bits. Qwen4 and Mistral 5 pair their keys and values with a
+    /// second cache, and their kernels that read 8-bit rows are part of the speed patches.
     static var hasEightBitCache: Bool {
         #if OIU_REQUIRED_PATCHES_ONLY
-            if modelType.hasPrefix("qwen4") { return false }
+            return !(family?.eightBitCacheNeedsSpeedPatches ?? false)
+        #else
+            return true
         #endif
-        return family?.supportsEightBitCache ?? true
     }
 
     /// Whether experts can leave memory, which needs the speed patches.
@@ -455,12 +456,21 @@ struct PromptCacheCorrectnessTests {
                 return (plain.tokens, copies.tokens, accepted)
             }
             #expect(accepted > 0)
-            // On a real model, the rounding of a wider step can change a token.
-            if TestCheckpoint.isTiny { #expect(copied == expected) }
-
             let next = try renderer.render(try Self.request(Self.toolStep))
             let (difference, noise) = try await Self.followUpDifference(of: next, on: engine)
             #expect(difference <= 2 * max(noise, 1e-3), "difference \(difference), noise \(noise)")
+            // The rounding of a wider step can change a token, but only when two tokens are almost equally likely.
+            if let changed = zip(copied, expected).enumerated().first(where: { $1.0 != $1.1 }) {
+                let (position, tokens) = changed
+                let gap = try await engine.performForTesting { context, _, _ -> Float in
+                    let reference = try Self.answerLogProbabilities(
+                        model: context.model, cache: try context.model.newCache(parameters: nil), state: nil, from: 0,
+                        prompt: prompt, answer: Array(expected[...position]), stepSize: 512)
+                    return (reference[position, tokens.1] - reference[position, tokens.0]).item(Float.self)
+                }
+                #expect(
+                    abs(gap) <= 2 * max(noise, 1e-3), "token \(position) changed over a gap of \(gap), noise \(noise)")
+            }
             print("copies without a head: accepted=\(accepted) difference=\(difference) noise=\(noise)")
         }
     #endif

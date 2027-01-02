@@ -384,7 +384,7 @@ public struct SettingDescriptor: Sendable {
             defaultValue: { "auto" }, scopes: [.global, .profile], group: .tuning,
             reloadBehavior: .restartDaemon,
             purpose:
-                "Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs when the model supports it, and otherwise 16."
+                "Bit width of the attention KV caches. 8 fits more context, with small measured drift. auto takes 8 on M5 and newer GPUs, except for Mistral 5, and otherwise 16."
         ),
         SettingDescriptor(
             key: "prefill_bits", flag: "prefill-bits", valueType: .intSet([8, 16]), defaultDisplay: "16",
