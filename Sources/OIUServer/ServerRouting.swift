@@ -147,11 +147,10 @@ extension Server {
                 case (.GET, _) where path.hasPrefix("/v1/models/"):
                     let rawIdentifier = String(path.dropFirst("/v1/models/".count))
                     let decodedIdentifier = rawIdentifier.removingPercentEncoding ?? rawIdentifier
-                    var activeCatalog = catalog
+                    var activeCatalog = refreshCatalogIfNeeded(force: false)
                     var selected = activeCatalog.model(named: decodedIdentifier)
-                    if selected == nil {
-                        activeCatalog = refreshCatalogIfNeeded(
-                            force: activeCatalog.ambiguousNames[decodedIdentifier] == nil)
+                    if selected == nil, activeCatalog.ambiguousNames[decodedIdentifier] == nil {
+                        activeCatalog = refreshCatalogIfNeeded(force: true)
                         selected = activeCatalog.model(named: decodedIdentifier)
                     }
                     if let selected {
@@ -159,7 +158,9 @@ extension Server {
                     } else if let names = activeCatalog.ambiguousNames[decodedIdentifier] {
                         await writer.error(.ambiguousModel(decodedIdentifier, names: names), format: format)
                     } else {
-                        await writer.error(.modelNotFound(decodedIdentifier), format: format)
+                        let error: APIError =
+                            activeCatalog.models.isEmpty ? .noModels : .modelNotFound(decodedIdentifier)
+                        await writer.error(error, format: format)
                     }
                     return
                 case (.POST, "/v1/chat/completions"):
@@ -399,35 +400,53 @@ extension Server {
         return matched
     }
 
-    /// Reads the modification timestamp of `modelsDirectory` when directory mode is active.
-    static func directoryModificationDate(for configuration: Configuration) -> Date? {
-        guard let directory = configuration.modelsDirectory else { return nil }
-        return (try? FileManager.default.attributesOfItem(atPath: directory)[.modificationDate]) as? Date
-    }
-
-    /// Re-scans `models_directory` when its modification timestamp changed or when a request asks for an
-    /// unknown model, updating the live catalog without disturbing any loaded engine.
+    /// Scans the models directory again when something in it changed, or always with `force`, and updates the live catalog without disturbing a loaded engine.
+    ///
+    /// Every request calls this, so it must stay cheap when nothing changed.
     @discardableResult
     func refreshCatalogIfNeeded(force: Bool) -> ModelCatalog {
-        let snapshot = liveSettings.withLockedValue { ($0.configuration, $0.catalog, $0.modelsDirectoryMTime) }
-        guard snapshot.0.modelsDirectory != nil else { return snapshot.1 }
-        let currentMTime = Server.directoryModificationDate(for: snapshot.0)
-        if !force, currentMTime == snapshot.2 {
-            return snapshot.1
+        let previous = liveSettings.withLockedValue { $0 }
+        guard let state = ModelCatalog.directoryState(for: previous.configuration) else { return previous.catalog }
+        if !force, state == previous.catalog.directoryState || state == previous.unusableDirectoryState {
+            return previous.catalog
         }
-        guard let refreshed = try? ModelCatalog(snapshot.0) else {
-            return snapshot.1
+        let refreshed: ModelCatalog
+        do {
+            refreshed = try ModelCatalog(previous.configuration, replacing: previous.catalog)
+        } catch {
+            // An unknown name forces a scan of the same folder, so only the first failure for its state is news.
+            let isNews = liveSettings.withLockedValue { current in
+                guard current.reloads == previous.reloads, current.unusableDirectoryState != state else { return false }
+                current.unusableDirectoryState = state
+                return true
+            }
+            if isNews {
+                log(
+                    "the models directory changed, but the new list of models has an error, so the old list stays: \(error)",
+                    category: .config)
+            }
+            return catalog
         }
-        let oldIDs = snapshot.1.models.map(\.resolvedModelID)
+        // Parallel requests can scan the same change, so the catalog that this one replaces decides what is news.
+        let replaced = liveSettings.withLockedValue { current -> ModelCatalog? in
+            guard current.reloads == previous.reloads else { return nil }
+            defer { current.catalog = refreshed }
+            current.unusableDirectoryState = nil
+            return current.catalog
+        }
+        guard let replaced else { return catalog }
+        if let reason = refreshed.emptyReason, reason != replaced.emptyReason {
+            log(reason, category: .config)
+        }
         let newIDs = refreshed.models.map(\.resolvedModelID)
-        liveSettings.withLockedValue { current in
-            current.catalog = refreshed
-            current.modelsDirectoryMTime = currentMTime
-        }
-        if oldIDs != newIDs {
+        if !newIDs.isEmpty, replaced.models.map(\.resolvedModelID) != newIDs {
             log("refreshed model catalog: \(newIDs.joined(separator: ", "))")
         }
-        if refreshed.warnings != snapshot.1.warnings {
+        for model in refreshed.models
+        where replaced.models.contains(where: { $0.name == model.name && $0.model != model.model }) {
+            log("found another version of \(model.name.fullName), which the next request uses")
+        }
+        if refreshed.warnings != replaced.warnings {
             for warning in refreshed.warnings { log(warning, category: .config) }
         }
         return refreshed
@@ -546,7 +565,6 @@ extension Server {
     private func makeRequestCoordinator() -> RequestCoordinator {
         RequestCoordinator(
             configuration: configuration,
-            catalog: catalog,
             host: host,
             scheduler: scheduler,
             preparationLimiter: preparationLimiter,

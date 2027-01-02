@@ -10,7 +10,7 @@ import Testing
 @testable import OIUServer
 
 /// Deterministic fake embedding engine used to verify `/v1/embeddings` routing and co-residence with chat models.
-private final class FakeHostedEmbeddingEngine: HostedEmbeddingEngine, @unchecked Sendable {
+final class FakeHostedEmbeddingEngine: HostedEmbeddingEngine, @unchecked Sendable {
     let modelName: String
     let estimatedMemoryBytes: Int
     let callCount = NIOLockedValueBox(0)

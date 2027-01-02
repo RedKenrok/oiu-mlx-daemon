@@ -121,7 +121,6 @@ final class RequestCoordinator: Sendable {
     }
 
     private let configuration: Configuration
-    private let catalog: ModelCatalog
     private let host: ModelHost
     private let scheduler: Scheduler
     private let preparationLimiter: PreparationLimiter
@@ -133,7 +132,7 @@ final class RequestCoordinator: Sendable {
     private let keepAlivePollInterval: Duration
     private let stoppingError: @Sendable () -> APIError?
     private let recordBody: @Sendable (Data) -> Void
-    /// Gives the current catalog. With `true`, it scans `models_directory` even when nothing seems to have changed.
+    /// Gives the current catalog, after a new scan when something in the models directory changed. With `true`, it always scans.
     private let refreshCatalog: @Sendable (_ force: Bool) -> ModelCatalog
     private let refuseNeverFit: @Sendable (RenderedPrompt, Configuration) async throws -> Void
     private let checkExactMemory: @Sendable (RenderedPrompt, String?, Configuration) async throws -> Void
@@ -141,7 +140,6 @@ final class RequestCoordinator: Sendable {
     /// Creates a request coordinator backed by the server's queues, model host, and memory checks.
     init(
         configuration: Configuration,
-        catalog: ModelCatalog,
         host: ModelHost,
         scheduler: Scheduler,
         preparationLimiter: PreparationLimiter,
@@ -153,12 +151,11 @@ final class RequestCoordinator: Sendable {
         keepAlivePollInterval: Duration,
         stoppingError: @escaping @Sendable () -> APIError?,
         recordBody: @escaping @Sendable (Data) -> Void,
-        refreshCatalog: (@Sendable (_ force: Bool) -> ModelCatalog)? = nil,
+        refreshCatalog: @escaping @Sendable (_ force: Bool) -> ModelCatalog,
         refuseNeverFit: @escaping @Sendable (RenderedPrompt, Configuration) async throws -> Void,
         checkExactMemory: @escaping @Sendable (RenderedPrompt, String?, Configuration) async throws -> Void
     ) {
         self.configuration = configuration
-        self.catalog = catalog
         self.host = host
         self.scheduler = scheduler
         self.preparationLimiter = preparationLimiter
@@ -170,25 +167,23 @@ final class RequestCoordinator: Sendable {
         self.keepAlivePollInterval = keepAlivePollInterval
         self.stoppingError = stoppingError
         self.recordBody = recordBody
-        self.refreshCatalog = refreshCatalog ?? { _ in catalog }
+        self.refreshCatalog = refreshCatalog
         self.refuseNeverFit = refuseNeverFit
         self.checkExactMemory = checkExactMemory
     }
 
-    /// Resolves `modelName` in the current catalog, re-scanning `models_directory` once if unknown.
+    /// Finds the model that a request means with `modelName`. An unknown name always causes one new scan of the models directory.
     private func resolveModel(named modelName: String) throws -> (model: Configuration, catalog: ModelCatalog) {
-        if let selected = catalog.model(named: modelName) {
-            return (selected, catalog)
-        }
+        var catalog = refreshCatalog(false)
         // A name that is known to fit several models needs no scan. Otherwise each request with it would read the whole folder.
-        let refreshed = refreshCatalog(catalog.ambiguousNames[modelName] == nil)
-        if let selected = refreshed.model(named: modelName) {
-            return (selected, refreshed)
+        if catalog.model(named: modelName) == nil, catalog.ambiguousNames[modelName] == nil {
+            catalog = refreshCatalog(true)
         }
-        if let names = refreshed.ambiguousNames[modelName] {
+        if let selected = catalog.model(named: modelName) { return (selected, catalog) }
+        if let names = catalog.ambiguousNames[modelName] {
             throw APIError.ambiguousModel(modelName, names: names)
         }
-        throw APIError.modelNotFound(modelName)
+        throw catalog.models.isEmpty ? APIError.noModels : APIError.modelNotFound(modelName)
     }
 
     /// Counts rendered prompt tokens for `POST /v1/messages/count_tokens` without queueing or loading weights.
@@ -495,7 +490,8 @@ final class RequestCoordinator: Sendable {
             if let requestedModel {
                 (selected, activeCatalog) = try resolveModel(named: requestedModel)
             } else {
-                let currentCatalog = refreshCatalog(true)
+                let currentCatalog = refreshCatalog(false)
+                if currentCatalog.models.isEmpty { throw APIError.noModels }
                 guard currentCatalog.models.count == 1, let only = currentCatalog.models.first else {
                     throw APIError.invalidRequest("Missing \"model\".")
                 }
@@ -532,16 +528,14 @@ final class RequestCoordinator: Sendable {
                     if let error = self.stoppingError() { throw error }
                     let started: ContinuousClock.Instant = .now
                     if isEmbedding {
-                        let alreadyLoaded = (await self.host.loadedEmbeddingModel) == identifier
-                        if !alreadyLoaded {
-                            _ = try await self.host.loadEmbedding(for: selected)
-                        }
+                        let alreadyLoaded = await self.host.hasLoadedEmbedding(selected)
+                        // Also for a loaded model, which then gets its present name.
+                        _ = try await self.host.loadEmbedding(for: selected)
                         return (alreadyLoaded, alreadyLoaded ? 0 : started.duration(to: .now).secondsDouble)
                     } else {
-                        let alreadyLoaded = (await self.host.loadedModel) == identifier
-                        if !alreadyLoaded {
-                            _ = try await self.loadModelForTurn(selected, identifier: identifier)
-                        }
+                        let alreadyLoaded = await self.host.hasLoaded(selected)
+                        // Also for a loaded model, which then gets its present name.
+                        _ = try await self.loadModelForTurn(selected, identifier: identifier)
                         return (alreadyLoaded, alreadyLoaded ? 0 : started.duration(to: .now).secondsDouble)
                     }
                 }
@@ -701,7 +695,7 @@ final class RequestCoordinator: Sendable {
     private func loadModelForTurn(_ model: Configuration, identifier: String) async throws -> any HostedEngine {
         try Task.checkCancellation()
         let previousLoaded = await host.loadedModel
-        let needsLoad = previousLoaded != identifier
+        let needsLoad = await !host.hasLoaded(model)
         let loadStarted: ContinuousClock.Instant = .now
         let engine: any HostedEngine
         do {

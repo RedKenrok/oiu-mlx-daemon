@@ -21,7 +21,10 @@ public final class Server: Sendable {
     struct LiveSettings {
         var configuration: Configuration
         var catalog: ModelCatalog
-        var modelsDirectoryMTime: Date?
+        /// The state of the models directory for which the last scan gave an error, such as an ambiguous name. The daemon then keeps its catalog, and does not scan again until something changes.
+        var unusableDirectoryState: ModelsDirectoryState?
+        /// How often `oiu reload` replaced the settings. A scan that started before a reload must not undo it.
+        var reloads = 0
         var tlsAPIKeys: [APIKeyEntry]?
         var httpAPIKeys: [APIKeyEntry]?
         var tlsContext: NIOSSLContext?
@@ -253,13 +256,11 @@ public final class Server: Sendable {
     ) throws {
         self.host = host
         let initialCatalog = try ModelCatalog(configuration)
-        let initialDirectoryMTime = Server.directoryModificationDate(for: configuration)
         let initialTLSKeys = try configuration.tls.map { try Server.readAPIKeys(at: $0.apiKeyFile) }
         let initialHTTPKeys = try configuration.http.map { try Server.readAPIKeys(at: $0.apiKeyFile) }
         self.liveSettings = NIOLockedValueBox(
             LiveSettings(
                 configuration: configuration, catalog: initialCatalog,
-                modelsDirectoryMTime: initialDirectoryMTime,
                 tlsAPIKeys: initialTLSKeys, httpAPIKeys: initialHTTPKeys, tlsContext: nil))
         self.authRateLimiter = AuthRateLimiter()
         self.reloadArguments = reloadArguments
@@ -761,11 +762,11 @@ public final class Server: Sendable {
         }
 
         // Apply all live-reloadable state immediately while preserving active connections/streams.
-        let refreshedDirectoryMTime = Server.directoryModificationDate(for: newConfiguration)
         liveSettings.withLockedValue { current in
             current.configuration = newConfiguration
             current.catalog = newCatalog
-            current.modelsDirectoryMTime = refreshedDirectoryMTime
+            current.unusableDirectoryState = nil
+            current.reloads += 1
             current.tlsAPIKeys = newTLSKeys
             current.httpAPIKeys = newHTTPKeys
             if let newTLSContext {

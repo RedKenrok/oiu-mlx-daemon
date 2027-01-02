@@ -305,11 +305,28 @@ It takes 3 to 7 minutes for a large model, and up to 25 minutes when the first e
 
 ## Directory settings
 
-The daemon scans the visible entries of `models_directory` at startup. The folder may hold plain checkpoint folders, entries of the Hugging Face cache, or both. The cache is the folder where `hf download` and mlx-lm put their models, normally `~/.cache/huggingface/hub`. oiu only reads it. A command-line model selection replaces the file selection.
+The daemon scans the visible entries of `models_directory` at startup, and again when something in it changed ([new downloads](#new-downloads)). The folder may hold plain checkpoint folders, entries of the Hugging Face cache, or both. The cache is the folder where `hf download` and mlx-lm put their models, normally `~/.cache/huggingface/hub`. oiu only reads it. A command-line model selection replaces the file selection.
 
 ### Which version of a cache entry
 
 A cache entry, such as `models--mlx-community--Qwen3.5-4B-OptiQ-4bit`, can hold several versions (snapshots). oiu uses the one that `refs/main` names when it is complete. Otherwise it uses the complete one that changed last. So an update that is still downloading does not hide the version that works, and a download with `--revision` works too. oiu ignores an entry without any snapshot.
+
+A new version can have all its weights before its small files, because the Hugging Face tools link unchanged files at once. So a version that lacks a small file of the previous version, such as the chat template, `tokenizer_config.json` or `generation_config.json`, has to wait:
+
+- A running daemon keeps the version that it uses until the file arrives. The log names the file.
+- A newly started daemon, `oiu reload` and the offline commands take the new version, unless the `blobs` folder of the entry holds an unfinished file (`.incomplete`). `oiu doctor` shows a version that waits. `oiu settings set` also reloads the daemon, so do not change a setting during a download.
+
+A publisher can also remove such a file on purpose. Nothing in the cache tells the difference, so run `oiu reload` after the download to use that version. Otherwise the daemon uses it after its next start. An unfinished file of a download that you stopped also keeps the version waiting. Finish that download, or remove its unfinished files with `hf cache prune`.
+
+### New downloads
+
+On each request, the daemon checks whether something in the folder changed. It compares the names and dates of the folders, the commit in `refs/main`, and for a plain folder also the date and size of `config.json` and of the files that can hold the template. It reads no model files when they are the same. So a new model appears without a restart as soon as its download is complete. Datasets and spaces in the cache do not count.
+
+A new version of a model replaces the old one in the same way, also when `model` selects it by its full name. Requests that came before finish on the old version. The next request loads the new one. A small file, such as `optiq/mtp.safetensors`, can arrive after the model is complete. When the model is loaded by then, it uses that file after the next load.
+
+When the last model is gone, `/v1/models` gives an empty list, and a request gets HTTP 404 (`model_not_found`). The log and `oiu doctor` give the reason. When the new list has an error, such as an alias that is also the name of a new folder, the daemon logs the error once and keeps the old list until the folder changes again.
+
+A name can move to another model, for example when a second owner has the same short name. The daemon does not load a model again because only its name changed. Its settings then change at the next load.
 
 ### Models that oiu skips
 
