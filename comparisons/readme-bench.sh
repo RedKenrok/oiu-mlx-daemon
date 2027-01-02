@@ -24,8 +24,12 @@
 #                       user saved other settings for this model
 #   SERVER_LOG_FILE     when set, the log lines about memory, experts and errors are added to this file
 #   TOKENIZER_FILE      when set, the tokenizer.json that oiu derives for the checkpoint is copied to this file
-#   MEASURE             speed (default), or context for the longest prompt that gets an answer. The program must accept
-#                       long prompts, so set context_window for oiu and max_context_window for oMLX
+#   MEASURE             speed (default), context for the longest prompt that gets an answer, or writing for the speed of
+#                       an answer after long prompts. The program must accept long prompts, so set context_window for
+#                       oiu and max_context_window for oMLX
+#   WRITING_CHARS       lengths of the prompts of "writing" in characters (default "104000 420000 900000", about 30,000,
+#                       120,000 and 260,000 tokens)
+#   WRITING_TOKENS      length of their answers in tokens (default 256)
 #
 # For omlx, the temporary server gets a random API key, so no stored key is needed. The script backs
 # up and restores ~/.omlx settings.
@@ -103,7 +107,7 @@ omlx_backup="$HOME/.omlx/oiu-bench-backup"
 # Keeps the lines that explain a run. The whole server log goes away with the temporary folder.
 save_server_log() {
     [ -n "${SERVER_LOG_FILE:-}" ] && [ -f "$work/server-$run.log" ] || return 0
-    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "experts per layer|expert offload|MoE offload|memory guard|forced to SSD|error|A8 |KV cache compression|cache layers" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
+    { echo "=== $model / $program run $run: $omlx_model_settings"; grep -iE "experts per layer|expert offload|MoE offload|memory guard|forced to SSD|error|A8 |KV cache compression|cache layers|request queue=|KV cache quantization|above what it leaves" "$work/server-$run.log" | cut -c1-400; } >> "$SERVER_LOG_FILE" || true
 }
 
 stop_server() {
@@ -343,6 +347,28 @@ measure_context() {
         fi
     done
 }
+
+# Times an answer after prompts of several lengths. Each prompt gets a new server, so that the one before takes no memory.
+measure_writing() {
+    for size in ${WRITING_CHARS:-104000 420000 900000}; do
+        start_server
+        comparisons/stream-time.sh "$work/warm.json" "$target" >/dev/null
+        prepare_source_body 0 "$size" "${WRITING_TOKENS:-256}" "$work/writing.json"
+        if timing=$(comparisons/stream-time.sh "$work/writing.json" "$target" 2>"$work/timing-error"); then
+            emit_record "writing" "$size" "$run" "$timing" "$(footprint_json)"
+        else
+            timing="failed: $(cat "$work/timing-error")"
+        fi
+        echo "  writing/$size characters: $timing"
+        stop_server
+    done
+}
+
+if [ "${MEASURE:-speed}" = writing ]; then
+    measure_writing
+    echo "wrote JSONL results to $out_file"
+    exit 0
+fi
 
 if [ "${MEASURE:-speed}" = context ]; then
     measure_context

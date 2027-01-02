@@ -313,7 +313,7 @@ func sequence(_ arguments: Arguments) async throws {
 /// the chunk size from the last prompt token on. A size of 1 reads the answer
 /// one token at a time, as decoding does, so kernels that only run for a few
 /// tokens are part of the check. "kv-bits 8" stores the keys and values in 8 bits, as the
-/// daemon does with `kv_bits = 8`.
+/// daemon does with `kv_bits = 8`. `CacheAccuracy` describes the options for other ways to store them.
 func logits(_ arguments: Arguments) async throws {
     let context = try await loadForcingModel(arguments)
     let input = try JSONSerialization.jsonObject(
@@ -324,12 +324,9 @@ func logits(_ arguments: Arguments) async throws {
     let answerChunk = arguments.int("answer-chunk", default: chunk)
 
     var cache = try context.model.newCache(parameters: nil)
-    if arguments.int("kv-bits", default: 16) == 8 {
-        for index in cache.indices where type(of: cache[index]) == KVCacheSimple.self {
-            cache[index] = QuantizedKVCache(groupSize: 64, bits: 8)
-        }
-        quantizeListedKeyValueCaches(cache)
-    }
+    let accuracy = CacheAccuracy(arguments)
+    let reducedLayers = accuracy.reducedLayers(of: cache)
+    accuracy.prepare(&cache, layers: reducedLayers)
     var state: LMOutput.State? = nil
     var topIds: [[Int]] = [], topLogprobs: [[Float]] = [], targetLogprobs: [Float] = []
     var offset = 0
@@ -358,9 +355,9 @@ func logits(_ arguments: Arguments) async throws {
                 topLogprobs.append(Array(valueFlat[row * 5 ..< row * 5 + 5]))
             }
             targetLogprobs += targetValues.asArray(Float.self)
-        } else {
-            eval(cache.flatMap { $0.state })
         }
+        accuracy.round(cache, layers: reducedLayers, from: offset)
+        eval(cache.flatMap { $0.state })
         offset = end
     }
     try writeJSON(
